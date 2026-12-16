@@ -49,6 +49,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
     validate_tart_oci_ref,
 )
+from simbox.fabric.redaction import redact_sensitive_text
 
 _PROC_MEMINFO = Path("/proc/meminfo")
 _MAX_MEMINFO_BYTES = 256 * 1024  # 256 KiB cap for /proc/meminfo
@@ -251,14 +252,7 @@ def sanitize_single_line(text: str, *, max_len: int = 1024) -> str:
     return cleaned
 
 
-def sanitize_warning(text: str, *, max_len: int = 1024) -> str:
-    """Sanitize a warning string so it always satisfies ``NodeCapabilityManifest.warnings``."""
-    cleaned = sanitize_single_line(text, max_len=max_len)
-    return cleaned or "Unknown driver warning"
-
-
-def sanitize_detail(text: str, *, max_len: int = MAX_DETAIL_LENGTH) -> str:
-    """Sanitize multiline action details for ``DriverActionResult.detail``."""
+def _sanitize_multiline_unbounded(text: str) -> str:
     chars: list[str] = []
     for ch in text:
         code = ord(ch)
@@ -270,7 +264,18 @@ def sanitize_detail(text: str, *, max_len: int = MAX_DETAIL_LENGTH) -> str:
         if code < 0x20 or code == 0x7F:
             continue
         chars.append(ch)
-    cleaned = "".join(chars)
+    return redact_sensitive_text("".join(chars))
+
+
+def sanitize_warning(text: str, *, max_len: int = 1024) -> str:
+    """Sanitize a warning string so it always satisfies ``NodeCapabilityManifest.warnings``."""
+    cleaned = sanitize_single_line(_sanitize_multiline_unbounded(text), max_len=max_len)
+    return cleaned or "Unknown driver warning"
+
+
+def sanitize_detail(text: str, *, max_len: int = MAX_DETAIL_LENGTH) -> str:
+    """Sanitize multiline action details for ``DriverActionResult.detail``."""
+    cleaned = _sanitize_multiline_unbounded(text)
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3].rstrip() + "..."
     return cleaned
@@ -579,12 +584,22 @@ def capture_app_preferences_defaults(
 
 
 def is_keychain_artifact(name: str) -> bool:
-    """Exclude Keychain directories, databases, journals and standalone stores at capture."""
+    """Exclude Keychain directories, databases, journals, backups and standalone stores."""
     folded = name.casefold()
-    return (
-        folded in {"keychains", "keychain"}
-        or folded.endswith((".keychain", ".keychain-db"))
-        or (folded.startswith("keychain") and ".db" in folded)
+    for suffix in ("-shm", "-wal", "-journal"):
+        if folded.endswith(suffix):
+            folded = folded.removesuffix(suffix)
+            break
+    if folded in {"keychains", "keychain"}:
+        return True
+    if ".keychain" in folded and (
+        folded.endswith((".keychain", ".keychain-db"))
+        or ".keychain." in folded
+        or ".keychain-db." in folded
+    ):
+        return True
+    return folded.startswith("keychain") and (
+        folded.endswith(".db") or ".db." in folded or ".db-" in folded
     )
 
 
