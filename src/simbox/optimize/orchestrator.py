@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import platform
 import shutil
@@ -13,7 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from simbox.core.fs import MAX_TOML_BYTES, read_bounded_regular_bytes, vm_lifecycle_lock
+from simbox.core.fs import (
+    MAX_TOML_BYTES,
+    read_bounded_regular_bytes,
+    vm_config_lock,
+    vm_lifecycle_lock,
+)
 from simbox.core.host import detect_btrfs_nocomp, read_host_cpuinfo_flags
 from simbox.core.validate import (
     MAX_VM_CPUS,
@@ -650,6 +654,7 @@ def _step_stopped_vm_config(
     shader_cache: bool,
     enable_jemalloc: bool,
     disable_legacy_hda: bool,
+    proc_root: Path,
     cpuinfo_path: Path,
     steps: list[OptimizeStep],
     notes: list[str],
@@ -709,23 +714,26 @@ def _step_stopped_vm_config(
                 )
         return
 
-    _apply_reims_ctl_settings(
-        vm_manager,
-        ctx,
-        cpus=cpus,
-        memory_gb=memory_gb,
-        disk_controller=disk_controller,
-        tune_log_level=tune_log_level,
-        shader_cache=shader_cache,
-        steps=steps,
-    )
-    _apply_cpuid_flags_step(ctx, cpuid=cpuid, cpuinfo_path=cpuinfo_path, steps=steps)
-    _apply_extra_env_tuning_step(
-        ctx,
-        enable_jemalloc=enable_jemalloc,
-        disable_legacy_hda=disable_legacy_hda,
-        steps=steps,
-    )
+    with vm_config_lock(ctx.vm_dir, action=f"optimize VM {ctx.clean_name!r}"):
+        if resolve_live_vm_pid(ctx.vm_dir, proc_root=proc_root) is not None:
+            raise VmError(f"Refusing offline configuration: VM {ctx.clean_name!r} is running")
+        _apply_reims_ctl_settings(
+            vm_manager,
+            ctx,
+            cpus=cpus,
+            memory_gb=memory_gb,
+            disk_controller=disk_controller,
+            tune_log_level=tune_log_level,
+            shader_cache=shader_cache,
+            steps=steps,
+        )
+        _apply_cpuid_flags_step(ctx, cpuid=cpuid, cpuinfo_path=cpuinfo_path, steps=steps)
+        _apply_extra_env_tuning_step(
+            ctx,
+            enable_jemalloc=enable_jemalloc,
+            disable_legacy_hda=disable_legacy_hda,
+            steps=steps,
+        )
 
 
 def _apply_reims_ctl_settings(
@@ -739,21 +747,43 @@ def _apply_reims_ctl_settings(
     shader_cache: bool,
     steps: list[OptimizeStep],
 ) -> None:
+    cur_log_level = ctx.cur_log_level
+    cur_extra_env: dict[str, Any] = ctx.extra_env_tbl
+    cur_shader_cache = ctx.cur_shader_cache
+    try:
+        fresh_toml = read_bounded_regular_bytes(ctx.toml_path, MAX_TOML_BYTES).decode("utf-8")
+        fresh_doc = tomllib.loads(fresh_toml)
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ):
+        pass
+    else:
+        raw_logs = fresh_doc.get("logs")
+        logs_tbl: dict[str, Any] = raw_logs if isinstance(raw_logs, dict) else {}
+        cur_log_level = logs_tbl.get("level")
+        raw_extra_env = fresh_doc.get("extra_env")
+        cur_extra_env = raw_extra_env if isinstance(raw_extra_env, dict) else {}
+        cur_shader_cache = cur_extra_env.get("MESA_SHADER_CACHE_MAX_SIZE")
+
     req_log_level = (
         OPTIMAL_REIMS_VGPU_LOG_LEVEL
-        if (tune_log_level and ctx.cur_log_level != OPTIMAL_REIMS_VGPU_LOG_LEVEL)
+        if (tune_log_level and cur_log_level != OPTIMAL_REIMS_VGPU_LOG_LEVEL)
         else None
     )
     req_env: dict[str, str] | None = None
     if shader_cache:
         env_updates: dict[str, str] = {}
-        if ctx.cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE:
+        if cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE:
             env_updates["MESA_SHADER_CACHE_MAX_SIZE"] = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
         if "nvidia" in detect_host_gpu_vendors():
-            if ctx.extra_env_tbl.get("__GL_SHADER_DISK_CACHE") != "1":
+            if cur_extra_env.get("__GL_SHADER_DISK_CACHE") != "1":
                 env_updates["__GL_SHADER_DISK_CACHE"] = "1"
             if (
-                ctx.extra_env_tbl.get("__GL_SHADER_DISK_CACHE_SIZE")
+                cur_extra_env.get("__GL_SHADER_DISK_CACHE_SIZE")
                 != RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
             ):
                 env_updates["__GL_SHADER_DISK_CACHE_SIZE"] = RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
@@ -881,117 +911,106 @@ def _apply_extra_env_tuning_step(
     steps: list[OptimizeStep],
 ) -> None:
     jemalloc_path = detect_host_jemalloc() if enable_jemalloc else None
-    need_extra_env_lock = (enable_jemalloc and jemalloc_path is not None) or (
-        disable_legacy_hda and ctx.profile == "q35-x86_64"
-    )
-    extra_env_lock_ctx = (
-        vm_lifecycle_lock(ctx.vm_dir, action=f"update [extra_env] for VM {ctx.clean_name!r}")
-        if need_extra_env_lock
-        else contextlib.nullcontext()
-    )
-    with extra_env_lock_ctx:
-        cur_extra_env: dict[str, Any] = ctx.extra_env_tbl
-        try:
-            fresh_toml = read_bounded_regular_bytes(ctx.toml_path, MAX_TOML_BYTES).decode("utf-8")
-            fresh_doc = tomllib.loads(fresh_toml)
-            if isinstance(fresh_doc.get("extra_env"), dict):
-                cur_extra_env = fresh_doc["extra_env"]
-        except (
-            OSError,
-            tomllib.TOMLDecodeError,
-            UnicodeDecodeError,
-            ValueError,
-            RecursionError,
-        ):
-            pass
+    # The caller holds the lifecycle lock across all offline edits.
+    cur_extra_env: dict[str, Any] = ctx.extra_env_tbl
+    try:
+        fresh_toml = read_bounded_regular_bytes(ctx.toml_path, MAX_TOML_BYTES).decode("utf-8")
+        fresh_doc = tomllib.loads(fresh_toml)
+        if isinstance(fresh_doc.get("extra_env"), dict):
+            cur_extra_env = fresh_doc["extra_env"]
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ):
+        pass
 
-        batched_extra_env: dict[str, str] = {}
-        pending_env_steps: list[OptimizeStep] = []
+    batched_extra_env: dict[str, str] = {}
+    pending_env_steps: list[OptimizeStep] = []
 
-        if not enable_jemalloc:
-            pending_env_steps.append(
-                OptimizeStep(name="jemalloc", status="skipped", detail="Disabled via --no-jemalloc")
+    if not enable_jemalloc:
+        pending_env_steps.append(
+            OptimizeStep(name="jemalloc", status="skipped", detail="Disabled via --no-jemalloc")
+        )
+    elif jemalloc_path is None:
+        pending_env_steps.append(
+            OptimizeStep(
+                name="jemalloc",
+                status="skipped",
+                detail="Host libjemalloc.so.2 not found in trusted system library paths",
             )
-        elif jemalloc_path is None:
+        )
+    else:
+        jemalloc_str = str(jemalloc_path)
+        cur_ld_preload = cur_extra_env.get("LD_PRELOAD")
+        if cur_ld_preload == jemalloc_str:
+            pending_env_steps.append(
+                OptimizeStep(
+                    name="jemalloc",
+                    status="already_optimal",
+                    detail=f"LD_PRELOAD already set to {jemalloc_str}",
+                )
+            )
+        elif cur_ld_preload is not None and not is_jemalloc_preload(cur_ld_preload):
             pending_env_steps.append(
                 OptimizeStep(
                     name="jemalloc",
                     status="skipped",
-                    detail="Host libjemalloc.so.2 not found in trusted system library paths",
+                    detail=f"Preserved existing non-jemalloc LD_PRELOAD={cur_ld_preload!r}",
                 )
             )
         else:
-            jemalloc_str = str(jemalloc_path)
-            cur_ld_preload = cur_extra_env.get("LD_PRELOAD")
-            if cur_ld_preload == jemalloc_str:
-                pending_env_steps.append(
-                    OptimizeStep(
-                        name="jemalloc",
-                        status="already_optimal",
-                        detail=f"LD_PRELOAD already set to {jemalloc_str}",
-                    )
-                )
-            elif cur_ld_preload is not None and not is_jemalloc_preload(cur_ld_preload):
-                pending_env_steps.append(
-                    OptimizeStep(
-                        name="jemalloc",
-                        status="skipped",
-                        detail=f"Preserved existing non-jemalloc LD_PRELOAD={cur_ld_preload!r}",
-                    )
-                )
-            else:
-                batched_extra_env["LD_PRELOAD"] = jemalloc_str
-                pending_env_steps.append(
-                    OptimizeStep(
-                        name="jemalloc",
-                        status="applied",
-                        detail=f"Set LD_PRELOAD={jemalloc_str} in [extra_env]",
-                    )
-                )
-
-        if not disable_legacy_hda:
+            batched_extra_env["LD_PRELOAD"] = jemalloc_str
             pending_env_steps.append(
                 OptimizeStep(
-                    name="legacy_hda",
-                    status="skipped",
-                    detail="Preserved via --keep-legacy-hda",
-                )
-            )
-        elif ctx.profile != "q35-x86_64":
-            pending_env_steps.append(
-                OptimizeStep(
-                    name="legacy_hda",
-                    status="skipped",
-                    detail=(
-                        f"Legacy HDA opt-out only applies to q35-x86_64 VMs "
-                        f"(profile={ctx.profile!r})"
-                    ),
-                )
-            )
-        elif cur_extra_env.get("REIMS_NO_LEGACY_HDA") == "1":
-            pending_env_steps.append(
-                OptimizeStep(
-                    name="legacy_hda",
-                    status="already_optimal",
-                    detail="REIMS_NO_LEGACY_HDA=1 already set (virtio-sound-pci active)",
-                )
-            )
-        else:
-            batched_extra_env["REIMS_NO_LEGACY_HDA"] = "1"
-            pending_env_steps.append(
-                OptimizeStep(
-                    name="legacy_hda",
+                    name="jemalloc",
                     status="applied",
-                    detail=(
-                        "Set REIMS_NO_LEGACY_HDA=1 in [extra_env] (virtio-sound-pci preserved)"
-                    ),
+                    detail=f"Set LD_PRELOAD={jemalloc_str} in [extra_env]",
                 )
             )
 
-        if batched_extra_env:
-            update_vm_toml_extra_env(ctx.vm_dir, batched_extra_env, _locked=True)
+    if not disable_legacy_hda:
+        pending_env_steps.append(
+            OptimizeStep(
+                name="legacy_hda",
+                status="skipped",
+                detail="Preserved via --keep-legacy-hda",
+            )
+        )
+    elif ctx.profile != "q35-x86_64":
+        pending_env_steps.append(
+            OptimizeStep(
+                name="legacy_hda",
+                status="skipped",
+                detail=(
+                    f"Legacy HDA opt-out only applies to q35-x86_64 VMs (profile={ctx.profile!r})"
+                ),
+            )
+        )
+    elif cur_extra_env.get("REIMS_NO_LEGACY_HDA") == "1":
+        pending_env_steps.append(
+            OptimizeStep(
+                name="legacy_hda",
+                status="already_optimal",
+                detail="REIMS_NO_LEGACY_HDA=1 already set (virtio-sound-pci active)",
+            )
+        )
+    else:
+        batched_extra_env["REIMS_NO_LEGACY_HDA"] = "1"
+        pending_env_steps.append(
+            OptimizeStep(
+                name="legacy_hda",
+                status="applied",
+                detail=("Set REIMS_NO_LEGACY_HDA=1 in [extra_env] (virtio-sound-pci preserved)"),
+            )
+        )
 
-        steps.extend(pending_env_steps)
+    if batched_extra_env:
+        update_vm_toml_extra_env(ctx.vm_dir, batched_extra_env)
+
+    steps.extend(pending_env_steps)
 
 
 def _step_vcpu_pinning(
@@ -1174,6 +1193,7 @@ def optimize_vm(
         shader_cache=shader_cache,
         enable_jemalloc=enable_jemalloc,
         disable_legacy_hda=disable_legacy_hda,
+        proc_root=proc_root,
         cpuinfo_path=cpuinfo_path,
         steps=steps,
         notes=notes,

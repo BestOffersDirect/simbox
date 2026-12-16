@@ -107,7 +107,10 @@ class _MockQmpServer:
         if cmd == "cont":
             self.running = True
             return [{"event": "RESUME", "timestamp": {"seconds": 2}}, {"return": {}}]
-        if cmd in ("system_powerdown", "screendump", "send-key", "input-send-event"):
+        if cmd == "screendump":
+            Path(req["arguments"]["filename"]).write_bytes(b"image")
+            return [{"return": {}}]
+        if cmd in ("system_powerdown", "send-key", "input-send-event"):
             return [{"return": {}}]
         return [{"error": {"class": "CommandNotFound", "desc": f"Unknown command {cmd}"}}]
 
@@ -241,8 +244,12 @@ class TestQmpClient:
 
                 dump_calls = [m for m in server.received if m["execute"] == "screendump"]
                 assert len(dump_calls) == 1
+                staged = Path(dump_calls[0]["arguments"].pop("filename"))
+                assert out_png.parent not in staged.parents
+                assert staged.parent != out_png.parent
+                assert not staged.parent.exists()
+                assert saved.read_bytes() == b"image"
                 assert dump_calls[0]["arguments"] == {
-                    "filename": str(out_png.resolve()),
                     "format": "png",
                     "device": "reims-gpu0",
                     "head": 0,
@@ -259,6 +266,40 @@ class TestQmpClient:
 
         with pytest.raises(QmpError, match="Invalid socket_path"):
             QmpClient(Path("/tmp/bad\x00.sock"))
+
+    def test_screendump_allows_dotdot_and_symlinked_parent_but_rejects_symlink_leaf(
+        self, tmp_path: Path
+    ) -> None:
+        real_parent = tmp_path / "real_parent"
+        real_parent.mkdir()
+        link_parent = tmp_path / "link_parent"
+        link_parent.symlink_to(real_parent)
+        secret = tmp_path / "secret.txt"
+        secret.write_bytes(b"keep")
+        leaf_link = real_parent / "evil.png"
+        leaf_link.symlink_to(secret)
+
+        with _short_tmp_dir() as td:
+            sock_path = td / "q.sock"
+            with _MockQmpServer(sock_path), QmpClient(sock_path) as qmp:
+                dotdot_out = tmp_path / "a" / "b" / ".." / "dotdot.png"
+                saved_dotdot = qmp.screendump(dotdot_out)
+                assert saved_dotdot == (tmp_path / "a" / "dotdot.png").resolve()
+                assert saved_dotdot.read_bytes() == b"image"
+
+                via_link = link_parent / "nested" / "via_link.png"
+                saved_link = qmp.screendump(via_link)
+                assert saved_link == (real_parent / "nested" / "via_link.png").resolve()
+                assert saved_link.read_bytes() == b"image"
+
+                with pytest.raises(QmpError, match="Unsafe screendump target"):
+                    qmp.screendump(leaf_link)
+                assert secret.read_bytes() == b"keep"
+
+                with pytest.raises(QmpError, match="Invalid screendump output path"):
+                    qmp.screendump(Path("/tmp/dir/.."))
+                with pytest.raises(QmpError, match="Invalid screendump output path"):
+                    qmp.screendump(Path("/"))
 
     def test_send_key_and_send_text(self) -> None:
         with _short_tmp_dir() as td:
