@@ -397,7 +397,7 @@ def install_prebuilt_engine(
                     cached_manifest_ok = False
                 else:
                     if not isinstance(cached_doc, dict) or (
-                        cached_doc.get("archive") not in (None, release.archive_asset.name)
+                        cached_doc.get("archive_name") not in (None, release.archive_asset.name)
                     ):
                         cached_manifest_ok = False
             if (
@@ -433,6 +433,7 @@ def install_prebuilt_engine(
         backup_dir: Path | None = None
         failed_dir: Path | None = None
         committed = False
+        exchange_attempted = False
 
         try:
             checksums_path = _download_to_file(
@@ -491,7 +492,6 @@ def install_prebuilt_engine(
             staged_identity = _path_identity(normalized_root)
             had_existing = os.path.lexists(release_dir)
             existing_identity = _path_identity(release_dir) if had_existing else None
-            exchange_attempted = False
             exchanged = False
             moved_to_backup = False
 
