@@ -274,13 +274,18 @@ def _run_checked(
     env: dict[str, str] | None = None,
     timeout: float = 300.0,
 ) -> subprocess.CompletedProcess[str]:
-    rc, stdout, stderr, _, _ = run_process_group_bounded(
+    rc, stdout, stderr, stdout_trunc, stderr_trunc = run_process_group_bounded(
         cmd,
         cwd=cwd if cwd is not None else Path.cwd(),
         env=env if env is not None else os.environ,
         timeout_seconds=timeout,
         max_stream_bytes=_MAX_CHECKED_STREAM_BYTES,
+        keep_tail=True,
     )
+    if stdout_trunc:
+        stdout = f"[earlier output truncated]\n{stdout}"
+    if stderr_trunc:
+        stderr = f"[earlier output truncated]\n{stderr}"
     if rc != 0:
         detail = stderr.strip() or stdout.strip() or "no output"
         raise SubprocessError(

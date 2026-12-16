@@ -17,8 +17,9 @@ import pytest
 from simbox import doctor, drivers, profiles
 from simbox import paths as paths_mod
 from simbox.core import archive, fs, host, net, subproc, validate
+from simbox.engine import patches, prebuilt, source_build
 from simbox.engine.lock import engine_install_lock
-from simbox.errors import DriverError, EngineInstallError, ProfileError
+from simbox.errors import DriverError, EngineInstallError, ProfileError, SubprocessError
 from simbox.paths import SimboxPaths
 
 
@@ -254,3 +255,62 @@ def test_guest_scripts_hardening_guards() -> None:
     bootstrap = (repo_root / "src/simbox/guest/bootstrap-simulator.sh").read_text(encoding="utf-8")
     assert "available_ios_runtime_ids" in bootstrap
     assert '"bootstatus", sim_udid, "-b"' in bootstrap
+
+
+def test_run_bounded_preserves_original_exception_when_sigterm_wait_times_out() -> None:
+    script = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        subproc.run_bounded(
+            [sys.executable, "-c", script],
+            timeout=0.35,
+            env=None,
+            cwd=None,
+            max_bytes=4096,
+        )
+    assert exc_info.value.timeout == pytest.approx(0.35)
+
+
+def test_patches_scanner_handles_echo_esac_and_nested_case_in_cmd_subst() -> None:
+    script = (
+        'case "$OS/$ARCH" in\n'
+        "  Linux/x86_64)\n"
+        "    echo esac\n"
+        '    probe=$(case "$x" in x) echo ok ;; esac)\n'
+        "    QEMU_CONFIGURE=(--enable-kvm --enable-spice)\n"
+        "    ;;\n"
+        "esac\n"
+    )
+    patched, changed = patches.patch_install_ctl_disable_spice(script)
+    assert changed is True
+    assert "--disable-spice" in patched
+
+
+def test_prebuilt_rejects_non_linux_host(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    with (
+        patch("simbox.engine.prebuilt.platform.system", return_value="Darwin"),
+        pytest.raises(EngineInstallError, match="Linux-only"),
+    ):
+        prebuilt.install_prebuilt_engine(paths)
+
+
+def test_prebuilt_unlink_source_manifest_warns_instead_of_raising(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    (paths.engine_dir / "source-manifest.json").mkdir(parents=True)
+    prebuilt._unlink_source_manifest(paths)
+
+
+def test_source_build_run_checked_retains_tail_and_marks_truncation(tmp_path: Path) -> None:
+    script = (
+        "import sys; "
+        "sys.stderr.write('x' * 50000); "
+        "sys.stderr.write('FINAL_COMPILER_ERROR\\n'); "
+        "sys.exit(1)"
+    )
+    with (
+        patch.object(source_build, "_MAX_CHECKED_STREAM_BYTES", 4096),
+        pytest.raises(SubprocessError) as exc_info,
+    ):
+        source_build._run_checked([sys.executable, "-c", script], cwd=tmp_path)
+    assert "[earlier output truncated]" in exc_info.value.stderr
+    assert "FINAL_COMPILER_ERROR" in exc_info.value.stderr

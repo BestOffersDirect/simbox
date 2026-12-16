@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import platform
 import secrets
@@ -50,6 +51,8 @@ from simbox.engine.models import (
 from simbox.engine.status import get_engine_status, source_manifest_path
 from simbox.errors import EngineInstallError
 from simbox.paths import SimboxPaths
+
+logger = logging.getLogger("simbox.engine")
 
 _source_manifest_path = source_manifest_path
 
@@ -126,10 +129,11 @@ def _unlink_source_manifest(paths: SimboxPaths) -> None:
     try:
         manifest.unlink(missing_ok=True)
     except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to remove stale source engine manifest {manifest}: {exc}",
-            hint="Check permissions under SIMBOX_HOME/engine and retry.",
-        ) from exc
+        logger.warning(
+            "Could not remove stale source engine manifest %s after activation: %s",
+            manifest,
+            exc,
+        )
 
 
 def _extract_release_assets(
@@ -331,6 +335,11 @@ def install_prebuilt_engine(
     include_prerelease: bool = False,
 ) -> EngineStatus:
     """Download, SHA-256 verify, safely extract, and atomically activate a reims-vgpu release."""
+    if platform.system() != "Linux":
+        raise EngineInstallError(
+            f"Prebuilt reims-vgpu releases are Linux-only; host OS is {platform.system()!r}.",
+            hint="Run 'simbox engine install --from-source' to build natively.",
+        )
     host_arch = _normalize_host_arch()
     if host_arch not in ("x86_64", "aarch64"):
         raise EngineInstallError(
@@ -379,6 +388,18 @@ def install_prebuilt_engine(
             )
 
         if os.path.lexists(release_dir) and not force:
+            cached_manifest_ok = True
+            cached_manifest_path = release_dir / "engine-manifest.json"
+            if cached_manifest_path.is_file() and not cached_manifest_path.is_symlink():
+                try:
+                    cached_doc = json.loads(cached_manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cached_manifest_ok = False
+                else:
+                    if not isinstance(cached_doc, dict) or (
+                        cached_doc.get("archive") not in (None, release.archive_asset.name)
+                    ):
+                        cached_manifest_ok = False
             if (
                 release_dir.is_dir()
                 and not release_dir.is_symlink()
@@ -387,6 +408,7 @@ def install_prebuilt_engine(
                 and (release_dir / "bin" / "reims-ctl").is_file()
                 and not (release_dir / "bin" / "reims-ctl").is_symlink()
                 and os.access(release_dir / "bin" / "reims-ctl", os.X_OK)
+                and cached_manifest_ok
             ):
                 _atomic_update_symlink(
                     paths.engine_current_link, Path("releases") / release.version
@@ -459,18 +481,24 @@ def install_prebuilt_engine(
             had_prev_current_link = paths.engine_current_link.is_symlink()
             prev_current_target: Path | None = None
             if had_prev_current_link:
-                with contextlib.suppress(OSError):
+                try:
                     prev_current_target = Path(os.readlink(paths.engine_current_link))
+                except OSError as exc:
+                    raise EngineInstallError(
+                        f"Failed to read current engine link {paths.engine_current_link}: {exc}"
+                    ) from exc
 
             staged_identity = _path_identity(normalized_root)
             had_existing = os.path.lexists(release_dir)
             existing_identity = _path_identity(release_dir) if had_existing else None
+            exchange_attempted = False
             exchanged = False
             moved_to_backup = False
 
             try:
                 if had_existing:
                     if release_dir.is_dir() and not release_dir.is_symlink():
+                        exchange_attempted = True
                         exchanged = _try_atomic_dir_exchange(normalized_root, release_dir)
                     if exchanged:
                         # normalized_root now holds the previous release_dir contents.
@@ -486,6 +514,13 @@ def install_prebuilt_engine(
                 _atomic_update_symlink(paths.engine_current_link, target_link)
                 committed = True
             except BaseException:
+                if exchange_attempted and backup_dir is None and os.path.lexists(normalized_root):
+                    norm_id = _path_identity(normalized_root)
+                    if norm_id is None or (
+                        existing_identity is not None and norm_id == existing_identity
+                    ):
+                        backup_dir = normalized_root
+                        exchanged = True
                 if (
                     backup_dir is not None
                     and (exchanged or moved_to_backup or os.path.lexists(backup_dir))
@@ -541,6 +576,8 @@ def install_prebuilt_engine(
                         failed_dir = backup_dir
                         backup_dir = None
                     else:
+                        if exchanged:
+                            staging_dir = None
                         backup_dir = None
                 elif (
                     not had_existing
@@ -579,6 +616,11 @@ def install_prebuilt_engine(
             if failed_dir is not None:
                 _remove_path_force(failed_dir)
             if staging_dir is not None:
-                _remove_path_force(staging_dir)
+                if committed or not exchange_attempted or not os.path.lexists(normalized_root):
+                    _remove_path_force(staging_dir)
+                else:
+                    norm_id = _path_identity(normalized_root)
+                    if staged_identity is not None and norm_id == staged_identity:
+                        _remove_path_force(staging_dir)
 
         return get_engine_status(paths)

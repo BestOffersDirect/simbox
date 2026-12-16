@@ -261,12 +261,11 @@ def run_bounded(
                             proc.terminate()
                         try:
                             proc.wait(timeout=0.2)
-                        except BaseException:
+                        except subprocess.TimeoutExpired:
                             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                                 os.killpg(pgid, signal.SIGKILL)
                             with contextlib.suppress(ProcessLookupError, OSError):
                                 proc.kill()
-                            raise
                 finally:
                     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                         os.killpg(pgid, signal.SIGKILL)
@@ -310,6 +309,7 @@ def run_process_group_bounded(
     env: Mapping[str, str],
     timeout_seconds: float,
     max_stream_bytes: int,
+    keep_tail: bool = False,
 ) -> tuple[int, str, str, bool, bool]:
     """Run ``argv`` in a dedicated session/process group with bounded pipe capture.
 
@@ -379,13 +379,19 @@ def run_process_group_bounded(
                         continue
                     idx = int(key.data)
                     buf = buffers[idx]
-                    rem = max_stream_bytes - len(buf)
-                    if rem > 0:
-                        buf.extend(chunk[:rem])
-                        if len(chunk) > rem:
+                    if keep_tail:
+                        buf.extend(chunk)
+                        if len(buf) > max_stream_bytes:
                             truncated[idx] = True
+                            del buf[:-max_stream_bytes]
                     else:
-                        truncated[idx] = True
+                        rem = max_stream_bytes - len(buf)
+                        if rem > 0:
+                            buf.extend(chunk[:rem])
+                            if len(chunk) > rem:
+                                truncated[idx] = True
+                        else:
+                            truncated[idx] = True
                 if timed_out:
                     break
 

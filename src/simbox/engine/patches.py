@@ -1013,25 +1013,45 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
     quote = ""
     line_start = False
     boundary = True
+    cmd_pos = True
     case_depth = 0
-    paren_depth = 0
+    sub_frames: list[list[int]] = []
     brace_depth = 0
     word_chars: list[str] = []
 
     def _flush_word() -> bool:
-        nonlocal case_depth
+        nonlocal case_depth, cmd_pos
         if not word_chars:
             return False
         tok = "".join(word_chars)
         word_chars.clear()
-        if paren_depth == 0 and brace_depth == 0:
+        if brace_depth > 0:
+            cmd_pos = False
+            return False
+        if sub_frames:
+            frame = sub_frames[-1]
+            if cmd_pos and tok == "case":
+                frame[0] += 1
+                frame[1] = 0
+            elif cmd_pos and tok == "esac" and frame[0] > 0:
+                frame[0] -= 1
+                frame[1] = 0
+            elif tok == "in" and frame[0] > 0 and not frame[1]:
+                frame[1] = 1
+            cmd_pos = False
+            return False
+        if cmd_pos:
             if tok == "case":
                 case_depth += 1
+                cmd_pos = False
             elif tok == "esac":
+                cmd_pos = False
                 if case_depth > 0:
                     case_depth -= 1
                 else:
                     return True
+            elif tok not in ("then", "do", "else", "elif", "!"):
+                cmd_pos = False
         return False
 
     while i < n:
@@ -1042,7 +1062,7 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                 continue
             if (
                 line_start
-                and paren_depth == 0
+                and not sub_frames
                 and brace_depth == 0
                 and script_text.startswith("QEMU_CONFIGURE=(", i)
             ):
@@ -1052,6 +1072,7 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                     return None
                 line_start = True
                 boundary = True
+                cmd_pos = True
                 i += 1
                 continue
             if boundary and ch == "#":
@@ -1063,25 +1084,38 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                 i = nl + 1
                 line_start = True
                 boundary = True
+                cmd_pos = True
                 continue
             if (
-                paren_depth == 0
+                not sub_frames
                 and brace_depth == 0
                 and case_depth == 0
                 and script_text.startswith((";;&", ";;", ";&"), i)
             ):
                 _flush_word()
                 return None
+            if sub_frames and brace_depth == 0 and script_text.startswith((";;&", ";;", ";&"), i):
+                _flush_word()
+                if sub_frames[-1][0] > 0:
+                    sub_frames[-1][1] = 1
+                line_start = False
+                boundary = True
+                cmd_pos = True
+                i += 3 if script_text.startswith(";;&", i) else 2
+                continue
             if ch in " \t;&|<>":
                 if _flush_word():
                     return None
                 line_start = False
                 boundary = True
+                if ch in ";&|":
+                    cmd_pos = True
                 i += 1
                 continue
             if ch == "\\" and i + 1 < n:
                 line_start = False
                 boundary = False
+                cmd_pos = False
                 word_chars.clear()
                 i += 2
                 continue
@@ -1090,6 +1124,7 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                 quote = "$'"
                 line_start = False
                 boundary = False
+                cmd_pos = False
                 i += 2
                 continue
             if ch in "'\"":
@@ -1097,6 +1132,7 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                 quote = ch
                 line_start = False
                 boundary = False
+                cmd_pos = False
                 i += 1
                 continue
             if ch == "`":
@@ -1107,12 +1143,14 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                 i = end + 1 if end < n else n
                 line_start = False
                 boundary = False
+                cmd_pos = False
                 continue
             if script_text.startswith("${", i):
                 _flush_word()
                 brace_depth += 1
                 line_start = False
                 boundary = False
+                cmd_pos = False
                 i += 2
                 continue
             if ch == "}" and brace_depth > 0:
@@ -1123,19 +1161,29 @@ def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | Non
                 continue
             if script_text.startswith("$(", i):
                 _flush_word()
-                paren_depth += 1
+                sub_frames.append([0, 0])
                 line_start = False
                 boundary = True
+                cmd_pos = True
                 i += 2
                 continue
-            if ch == "(" and paren_depth > 0:
-                paren_depth += 1
+            if ch == "(" and sub_frames:
+                _flush_word()
+                if not sub_frames[-1][1]:
+                    sub_frames.append([0, 0])
+                    cmd_pos = True
                 line_start = False
                 boundary = True
                 i += 1
                 continue
-            if ch == ")" and paren_depth > 0:
-                paren_depth -= 1
+            if ch == ")" and sub_frames:
+                _flush_word()
+                if sub_frames[-1][1]:
+                    sub_frames[-1][1] = 0
+                    cmd_pos = True
+                else:
+                    sub_frames.pop()
+                    cmd_pos = False
                 line_start = False
                 boundary = False
                 i += 1
