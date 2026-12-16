@@ -351,6 +351,13 @@ run_with_timeout() {
   local flag_file="${TIMEOUT_WORK_DIR}/flag.${TIMEOUT_SEQ}"
   TIMEOUT_FLAG_TMP="$flag_file"
 
+  # Defer HUP/INT/TERM across background spawns so neither $cmd_pid nor
+  # $wd_pid can be orphaned if a signal lands before PID registration.
+  PENDING_SIGNAL=0
+  trap 'PENDING_SIGNAL=129' HUP
+  trap 'PENDING_SIGNAL=130' INT
+  trap 'PENDING_SIGNAL=143' TERM
+
   "$@" &
   local cmd_pid=$!
   TIMEOUT_CMD_PID="$cmd_pid"
@@ -432,6 +439,14 @@ run_with_timeout() {
   ) </dev/null >/dev/null 2>&1 &
   local wd_pid=$!
   TIMEOUT_WD_PID="$wd_pid"
+
+  install_signal_traps
+  if [[ "$PENDING_SIGNAL" -ne 0 ]]; then
+    local sig_exit="$PENDING_SIGNAL"
+    PENDING_SIGNAL=0
+    cleanup_temps
+    exit "$sig_exit"
+  fi
 
   local cmd_rc=0
   wait "$cmd_pid" || cmd_rc=$?

@@ -174,6 +174,9 @@ class TestSshConfigRenderAndGuestScripts:
             'if [ "$2" = "boot" ]; then\n'
             "  exit 0\n"
             "fi\n"
+            'if [ "$2" = "bootstatus" ]; then\n'
+            "  exit 0\n"
+            "fi\n"
             "exit 1\n",
             encoding="utf-8",
         )
@@ -204,6 +207,7 @@ class TestSshConfigRenderAndGuestScripts:
         assert calls.count("simctl list runtimes --json") == 1
         assert not any("devicetypes" in c for c in calls)
         assert any("iPhone-17-Pro" in c for c in calls)
+        assert f"simctl bootstatus {SAMPLE_UDID} -b" in calls
 
     def test_bootstrap_script_strict_supported_device_types_does_not_create_incompatible_iphone(
         self, tmp_path: Path
@@ -305,6 +309,9 @@ class TestSshConfigRenderAndGuestScripts:
             "EOF\n"
             "  exit 0\n"
             "fi\n"
+            'if [ "$2" = "bootstatus" ]; then\n'
+            "  exit 0\n"
+            "fi\n"
             "exit 1\n",
             encoding="utf-8",
         )
@@ -329,6 +336,7 @@ class TestSshConfigRenderAndGuestScripts:
         assert parsed["simulator"]["boot_status"] == "already_booted"
         calls = call_log.read_text(encoding="utf-8").splitlines()
         assert not any("create " in c for c in calls)
+        assert f"simctl bootstatus {SAMPLE_UDID} -b" in calls
 
     def test_app_bundle_rejects_escape_and_reenter_and_symlink_loop_and_normalizes_0555(
         self, tmp_path: Path

@@ -243,7 +243,7 @@ def safe_extract_tar_gz(
         raise
     except tarfile.FilterError as exc:
         raise UnsafeArchiveError(f"Tar safety filter rejected archive: {exc}") from exc
-    except (tarfile.TarError, OSError) as exc:
+    except (tarfile.TarError, EOFError, OSError) as exc:
         raise EngineInstallError(f"Failed to extract archive {archive_path}: {exc}") from exc
 
     return dest_root

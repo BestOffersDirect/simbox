@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from simbox.core.validate import safe_num_repr
 from simbox.errors import ProfileError
 
 _VALID_PROTOCOLS = ("tcp", "udp")
@@ -27,13 +28,16 @@ class Accelerator(StrEnum):
 
 def _validate_port(port: int, field_name: str) -> None:
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
-        raise ProfileError(f"{field_name} must be an integer between 1 and 65535, got {port!r}")
+        raise ProfileError(
+            f"{field_name} must be an integer between 1 and 65535, got {safe_num_repr(port)}"
+        )
 
 
 def _validate_positive_int(value: int, field_name: str, profile_name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ProfileError(
-            f"Profile {profile_name!r} {field_name} must be an integer >= 1, got {value!r}"
+            f"Profile {profile_name!r} {field_name} must be an integer >= 1, "
+            f"got {safe_num_repr(value)}"
         )
 
 
@@ -485,14 +489,17 @@ def recommend_resources(
 ) -> ResourceRecommendation:
     """Clamp profile vCPUs and RAM so the Linux host always retains safe headroom."""
     if isinstance(host_cpus, bool) or not isinstance(host_cpus, int) or host_cpus < 1:
-        raise ProfileError(f"host_cpus must be an integer >= 1, got {host_cpus!r}")
-    if (
-        isinstance(host_ram_gb, bool)
-        or not isinstance(host_ram_gb, (int, float))
-        or not math.isfinite(host_ram_gb)
-        or host_ram_gb <= 0
-    ):
-        raise ProfileError(f"host_ram_gb must be a finite number > 0, got {host_ram_gb!r}")
+        raise ProfileError(f"host_cpus must be an integer >= 1, got {safe_num_repr(host_cpus)}")
+    is_finite_ram = False
+    if not isinstance(host_ram_gb, bool) and isinstance(host_ram_gb, (int, float)):
+        try:
+            is_finite_ram = math.isfinite(host_ram_gb)
+        except OverflowError:
+            is_finite_ram = False
+    if not is_finite_ram or host_ram_gb <= 0:
+        raise ProfileError(
+            f"host_ram_gb must be a finite number > 0, got {safe_num_repr(host_ram_gb)}"
+        )
 
     notes: list[str] = []
 

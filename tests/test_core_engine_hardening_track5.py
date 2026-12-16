@@ -1,0 +1,256 @@
+"""Regression tests for v0.2.0 Track 5 (Domain 1: Core, Engine, Guest, Doctor)."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from simbox import doctor, drivers, profiles
+from simbox import paths as paths_mod
+from simbox.core import archive, fs, host, net, subproc, validate
+from simbox.engine.lock import engine_install_lock
+from simbox.errors import DriverError, EngineInstallError, ProfileError
+from simbox.paths import SimboxPaths
+
+
+def test_safe_extract_tar_gz_wraps_truncated_gzip_eof(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as gz, tarfile.open(fileobj=gz, mode="w") as tf:
+        info = tarfile.TarInfo("hello.txt")
+        payload = os.urandom(65536)
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    truncated = tmp_path / "truncated.tar.gz"
+    truncated.write_bytes(buf.getvalue()[: len(buf.getvalue()) // 2])
+
+    with pytest.raises(EngineInstallError, match="Failed to extract archive"):
+        archive.safe_extract_tar_gz(truncated, tmp_path / "out")
+
+
+def test_atomic_write_suppresses_cleanup_oserror_without_masking_primary(tmp_path: Path) -> None:
+    target = tmp_path / "file.txt"
+
+    with (
+        patch("os.replace", side_effect=OSError("disk full")),
+        patch.object(Path, "unlink", side_effect=OSError("unlink failed")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        fs.atomic_write_text(target, "abc")
+
+    with (
+        patch("os.replace", side_effect=OSError("disk full bytes")),
+        patch.object(Path, "unlink", side_effect=OSError("unlink failed")),
+        pytest.raises(OSError, match="disk full bytes"),
+    ):
+        fs.atomic_write_bytes(target, b"abc")
+
+
+def test_parse_mounts_table_and_is_hardware_vulkan_gpu() -> None:
+    table = host.parse_mounts_table(
+        "/dev/sda1 / ext4 rw 0 0\n/dev/nvme0n1p2 /var/lib/simbox btrfs rw 0 0\n"
+    )
+    assert host.lookup_mount_fstype(table, Path("/var/lib/simbox/vms/a.img")) == "btrfs"
+    assert host.lookup_mount_fstype(table, Path("/tmp/a.img")) == "ext4"
+
+    assert host.is_hardware_vulkan_gpu(
+        {
+            "device_name": "AMD Radeon RX 7900 XTX",
+            "device_type": "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+        }
+    )
+    assert not host.is_hardware_vulkan_gpu(
+        {"device_name": "llvmpipe", "device_type": "PHYSICAL_DEVICE_TYPE_CPU"}
+    )
+    assert not host.is_hardware_vulkan_gpu(
+        {"device_name": "", "device_type": "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"}
+    )
+    assert not host.is_hardware_vulkan_gpu(
+        {"device_name": "MysteryGPU", "device_type": "PHYSICAL_DEVICE_TYPE_OTHER"}
+    )
+
+
+def test_fetch_github_releases_rejects_non_dict_entries() -> None:
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: object, timeout: float = 0.0) -> _FakeResp:
+            return _FakeResp()
+
+    with (
+        patch(
+            "simbox.core.net.build_url_opener",
+            return_value=_FakeOpener(),
+        ),
+        patch(
+            "simbox.core.net.read_bounded_stream",
+            return_value=b'[{"tag_name": "v1"}, "not-a-dict"]',
+        ),
+        pytest.raises(EngineInstallError, match="expected list of JSON objects"),
+    ):
+        net.fetch_github_releases("https://api.github.com/repos/owner/repo/releases")
+
+
+def test_run_bounded_terminates_process_group_on_timeout() -> None:
+    with pytest.raises(subprocess.TimeoutExpired):
+        subproc.run_bounded(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            timeout=0.15,
+            env=None,
+            cwd=None,
+            max_bytes=4096,
+        )
+
+
+def test_strict_json_loads_wraps_recursion_error() -> None:
+    with (
+        patch.object(json, "loads", side_effect=RecursionError("maximum recursion depth")),
+        pytest.raises(ValueError, match="JSON nesting too deep"),
+    ):
+        validate.strict_json_loads("[]")
+
+
+def test_doctor_vulkan_prefers_discrete_and_fails_on_nonzero_exit() -> None:
+    nonzero_proc = subprocess.CompletedProcess(
+        ["vulkaninfo", "--summary"],
+        1,
+        stdout="deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\ndeviceName = Fake\n",
+        stderr="driver crash",
+    )
+    with (
+        patch("shutil.which", return_value="/usr/bin/vulkaninfo"),
+        patch("subprocess.run", return_value=nonzero_proc),
+    ):
+        res, gpus = doctor._check_vulkan()
+    assert res.severity is doctor.Severity.FAIL
+    assert gpus == ()
+
+    multi_out = (
+        "Devices:\n"
+        "========\n"
+        "GPU0:\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
+        "\tdeviceName = Intel Iris\n"
+        "GPU1:\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "\tdeviceName = NVIDIA RTX 5090\n"
+    )
+    ok_proc = subprocess.CompletedProcess(
+        ["vulkaninfo", "--summary"], 0, stdout=multi_out, stderr=""
+    )
+    with (
+        patch("shutil.which", return_value="/usr/bin/vulkaninfo"),
+        patch("subprocess.run", return_value=ok_proc),
+    ):
+        res_ok, gpus_ok = doctor._check_vulkan()
+    assert res_ok.severity is doctor.Severity.OK
+    assert "NVIDIA RTX 5090" in res_ok.summary
+    assert len(gpus_ok) == 2
+
+
+def test_doctor_downgrades_kvm_fail_to_warn_for_tcg_profile(tmp_path: Path) -> None:
+    tcg_profile = profiles.get_profile("macos27-arm64")
+    assert tcg_profile.accelerator is profiles.Accelerator.TCG
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    fake_kvm_fail = doctor.CheckResult(
+        name="kvm",
+        severity=doctor.Severity.FAIL,
+        summary="/dev/kvm not found",
+        detail="Missing /dev/kvm.",
+    )
+    fake_ok = doctor.CheckResult(name="ok", severity=doctor.Severity.OK, summary="ok")
+    with (
+        patch("simbox.doctor._check_device_rw", side_effect=[fake_kvm_fail, fake_ok]),
+        patch("simbox.doctor._check_vulkan", return_value=(fake_ok, ())),
+        patch("simbox.doctor._check_vm_storage", return_value=fake_ok),
+    ):
+        report = doctor.run_doctor(paths, profile_name="macos27-arm64")
+    kvm_res = next(c for c in report.checks if c.name == "kvm")
+    assert kvm_res.severity is doctor.Severity.WARN
+    assert "not required for TCG profile" in kvm_res.summary
+
+
+def test_drivers_read_set_toml_wraps_value_error(tmp_path: Path) -> None:
+    toml_path = tmp_path / "set.toml"
+    toml_path.write_text('name = "ok"\n', encoding="utf-8")
+    with (
+        patch("tomllib.loads", side_effect=ValueError("int digits exceeded")),
+        pytest.raises(DriverError, match="Failed to parse"),
+    ):
+        drivers._read_set_toml_min_kernels(toml_path)
+
+
+def test_paths_rejects_control_chars_and_handles_resolve_runtime_error(tmp_path: Path) -> None:
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "vms.toml").write_text(
+        '[[vm]]\nname = "bad"\ndir = "/tmp/vm\\u0007bell"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="control characters"):
+        paths_mod.lookup_reims_vm_dir("bad", config_dir=cfg, data_dir=tmp_path / "data")
+
+    sim_paths = SimboxPaths(home=tmp_path / "simbox")
+    fake_ctl = tmp_path / "loop" / "bin" / "reims-ctl"
+    fake_ctl.parent.mkdir(parents=True)
+    fake_ctl.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_ctl.chmod(0o755)
+    with (
+        patch("simbox.paths.find_reims_ctl", return_value=fake_ctl),
+        patch.object(Path, "resolve", side_effect=RuntimeError("symlink loop")),
+    ):
+        assert paths_mod.find_engine_tool("nonexistent-tool-xyz", sim_paths) is None
+
+
+def test_profiles_recommend_resources_handles_huge_int_ram_overflow() -> None:
+    prof = profiles.get_profile("macos26-x64")
+    with pytest.raises(ProfileError, match="host_ram_gb must be a finite number > 0"):
+        profiles.recommend_resources(prof, host_cpus=8, host_ram_gb=10**400)
+
+
+def test_engine_install_lock_blocks_concurrent_and_rejects_symlink(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    paths.engine_dir.mkdir(parents=True)
+    with (
+        engine_install_lock(paths),
+        pytest.raises(EngineInstallError, match="already in progress"),
+        engine_install_lock(paths),
+    ):
+        pass
+
+    real_dir = tmp_path / "real_engine"
+    real_dir.mkdir()
+    sym_paths = SimboxPaths(home=tmp_path / "sym_simbox")
+    sym_paths.engine_dir.parent.mkdir(parents=True)
+    os.symlink(real_dir, sym_paths.engine_dir)
+    with (
+        pytest.raises(EngineInstallError, match="Refusing symlinked engine directory"),
+        engine_install_lock(sym_paths),
+    ):
+        pass
+
+
+def test_guest_scripts_hardening_guards() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    debloat = (repo_root / "src/simbox/guest/debloat-macos.sh").read_text(encoding="utf-8")
+    assert "PENDING_SIGNAL=0" in debloat
+    assert "trap 'PENDING_SIGNAL=143' TERM" in debloat
+
+    bootstrap = (repo_root / "src/simbox/guest/bootstrap-simulator.sh").read_text(encoding="utf-8")
+    assert "available_ios_runtime_ids" in bootstrap
+    assert '"bootstatus", sim_udid, "-b"' in bootstrap

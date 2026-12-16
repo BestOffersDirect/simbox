@@ -11,7 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -79,12 +79,12 @@ def _normalize_posix_parts(path: Path | str) -> tuple[str, ...]:
     return tuple(parts)
 
 
-def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
-    """Find the filesystem type for target_path via longest mountpoint prefix match."""
-    target_parts = _normalize_posix_parts(target_path)
-    best_len = -1
-    best_fstype: str | None = None
+MountTableEntry = tuple[tuple[str, ...], str]
 
+
+def parse_mounts_table(mounts_content: str) -> tuple[MountTableEntry, ...]:
+    """Parse /proc/mounts content once into normalized (mount_parts, fstype) entries."""
+    entries: list[MountTableEntry] = []
     for line in mounts_content.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -94,8 +94,17 @@ def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
             continue
         mountpoint = _unescape_mount_path(fields[1])
         fstype = fields[2]
-        mount_parts = _normalize_posix_parts(mountpoint)
+        entries.append((_normalize_posix_parts(mountpoint), fstype))
+    return tuple(entries)
 
+
+def lookup_mount_fstype(mounts_table: Sequence[MountTableEntry], target_path: Path) -> str | None:
+    """Find the filesystem type for target_path from a pre-parsed mounts table."""
+    target_parts = _normalize_posix_parts(target_path)
+    best_len = -1
+    best_fstype: str | None = None
+
+    for mount_parts, fstype in mounts_table:
         if len(mount_parts) > len(target_parts):
             continue
         if target_parts[: len(mount_parts)] != mount_parts:
@@ -106,6 +115,11 @@ def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
             best_fstype = fstype
 
     return best_fstype
+
+
+def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
+    """Find the filesystem type for target_path via longest mountpoint prefix match."""
+    return lookup_mount_fstype(parse_mounts_table(mounts_content), target_path)
 
 
 def detect_btrfs_nocomp(path: Path) -> bool | None:
@@ -227,6 +241,15 @@ def parse_vulkaninfo_summary(output: str) -> list[dict[str, str]]:
     return gpus
 
 
+def is_hardware_vulkan_gpu(gpu: Mapping[str, str]) -> bool:
+    """Return True if a parsed vulkaninfo GPU entry is a recognized hardware GPU."""
+    return (
+        not is_software_vulkan_gpu(gpu)
+        and bool(gpu.get("device_name", "").strip())
+        and gpu.get("device_type") in _HARDWARE_VULKAN_DEVICE_TYPES
+    )
+
+
 @dataclass(frozen=True)
 class HostVulkanGpuProbe:
     """Outcome of probing the host Vulkan GPU stack via ``vulkaninfo --summary``."""
@@ -296,13 +319,7 @@ def probe_host_vulkan_gpu(*, timeout: float = 5.0) -> HostVulkanGpuProbe:
             warning="No Vulkan GPUs detected by vulkaninfo --summary.",
         )
 
-    hw_gpus = [
-        gpu
-        for gpu in gpus
-        if not is_software_vulkan_gpu(gpu)
-        and bool(gpu.get("device_name", "").strip())
-        and gpu.get("device_type") in _HARDWARE_VULKAN_DEVICE_TYPES
-    ]
+    hw_gpus = [gpu for gpu in gpus if is_hardware_vulkan_gpu(gpu)]
     if hw_gpus:
         primary = next(
             (

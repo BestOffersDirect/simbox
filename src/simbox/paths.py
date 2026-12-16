@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from simbox.core.fs import (
+    MAX_TOML_BYTES,
     atomic_write_json,
     atomic_write_text,
     fsync_dir,
+    read_bounded_regular_bytes,
 )
 from simbox.core.validate import has_control_chars, is_executable_file
 from simbox.errors import SimboxError
@@ -143,7 +145,8 @@ def lookup_reims_vm_dir(
     cfg_root = Path(config_dir).expanduser() if config_dir is not None else reims_config_dir()
     registry_path = cfg_root / "vms.toml"
     if registry_path.is_file():
-        doc = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+        raw_bytes = read_bounded_regular_bytes(registry_path, max_bytes=MAX_TOML_BYTES)
+        doc = tomllib.loads(raw_bytes.decode("utf-8"))
         raw_vms = doc.get("vm", [])
         if isinstance(raw_vms, list):
             for entry in raw_vms:
@@ -151,6 +154,10 @@ def lookup_reims_vm_dir(
                     continue
                 raw_dir = entry.get("dir")
                 if isinstance(raw_dir, str) and bool(raw_dir.strip()):
+                    if has_control_chars(raw_dir):
+                        raise ValueError(
+                            f"VM directory path for {vm_name!r} contains control characters"
+                        )
                     return Path(raw_dir).expanduser()
 
     data_root = Path(data_dir).expanduser() if data_dir is not None else reims_data_dir()
@@ -403,7 +410,11 @@ def _non_generic_reims_ctl_roots(resolved_paths: SimboxPaths) -> list[Path]:
     reims_ctl = find_reims_ctl(resolved_paths)
     if reims_ctl is None:
         return roots
-    for ctl_path in (reims_ctl, reims_ctl.resolve()):
+    try:
+        resolved_ctl = reims_ctl.resolve()
+    except (OSError, RuntimeError):
+        resolved_ctl = reims_ctl
+    for ctl_path in (reims_ctl, resolved_ctl):
         root = ctl_path.parent.parent
         if not is_generic_system_root(root):
             _append_unique(roots, root)
@@ -467,7 +478,11 @@ def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path |
 
     reims_ctl = find_reims_ctl(resolved_paths)
     if reims_ctl is not None:
-        for ctl_path in (reims_ctl, reims_ctl.resolve()):
+        try:
+            resolved_ctl = reims_ctl.resolve()
+        except (OSError, RuntimeError):
+            resolved_ctl = reims_ctl
+        for ctl_path in (reims_ctl, resolved_ctl):
             _append_unique(candidates, ctl_path.parent / tool_name)
             root = ctl_path.parent.parent
             if not is_generic_system_root(root):
@@ -484,7 +499,11 @@ def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path |
         qemu_bin = find_qemu_binary(arch, resolved_paths)
         if qemu_bin is not None:
             _append_unique(candidates, qemu_bin.parent / tool_name)
-            _append_unique(candidates, qemu_bin.resolve().parent / tool_name)
+            try:
+                resolved_qemu = qemu_bin.resolve()
+            except (OSError, RuntimeError):
+                resolved_qemu = qemu_bin
+            _append_unique(candidates, resolved_qemu.parent / tool_name)
 
     home = _safe_home()
     if home is not None:

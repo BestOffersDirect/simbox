@@ -160,6 +160,9 @@ if rt_doc is not None:
     )
     selected_rt_obj = ios_runtimes[0] if ios_runtimes else None
     selected_runtime = str(selected_rt_obj.get("identifier", "")) if selected_rt_obj else ""
+    available_ios_runtime_ids = {
+        str(r.get("identifier", "")) for r in ios_runtimes if r.get("identifier")
+    }
 
     existing_udid = ""
     existing_state = ""
@@ -173,7 +176,7 @@ if rt_doc is not None:
     devices_discovered = dev_doc is not None and isinstance(dev_doc.get("devices"), dict)
     if devices_discovered and dev_doc is not None:
         for _rt, devs in dev_doc["devices"].items():
-            if not isinstance(devs, list):
+            if str(_rt) not in available_ios_runtime_ids or not isinstance(devs, list):
                 continue
             for d in devs:
                 if (
@@ -250,15 +253,35 @@ if rt_doc is not None:
             boot_status = "no_supported_iphone_devicetype"
 
     if do_boot and sim_udid:
+        bootstatus_timeout = 120.0
+        raw_bs_timeout = os.environ.get("SIMBOX_BOOTSTATUS_TIMEOUT", "").strip()
+        if raw_bs_timeout:
+            try:
+                parsed_bs = float(raw_bs_timeout)
+                if 1.0 <= parsed_bs <= 600.0:
+                    bootstatus_timeout = parsed_bs
+            except ValueError:
+                pass
         if existing_state == "Booted":
-            sim_booted = True
-            boot_status = "already_booted"
+            bs_proc = run_simctl(["bootstatus", sim_udid, "-b"], timeout=bootstatus_timeout)
+            if bs_proc is not None and bs_proc.returncode == 0:
+                sim_booted = True
+                boot_status = "already_booted"
+            else:
+                sim_booted = False
+                boot_status = "bootstatus_failed"
         else:
             boot_proc = run_simctl(["boot", sim_udid])
             if boot_proc is not None and boot_proc.returncode == 0:
-                sim_booted = True
-                boot_status = "booted"
+                bs_proc = run_simctl(["bootstatus", sim_udid, "-b"], timeout=bootstatus_timeout)
+                if bs_proc is not None and bs_proc.returncode == 0:
+                    sim_booted = True
+                    boot_status = "booted"
+                else:
+                    sim_booted = False
+                    boot_status = "bootstatus_failed"
             else:
+                sim_booted = False
                 boot_status = "boot_failed"
 
     simulator_info = {
