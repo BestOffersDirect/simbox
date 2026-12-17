@@ -4800,6 +4800,36 @@ class TestLinuxX86SimDriver:
 
 
 class TestLinuxKvmVmDriver:
+    @pytest.fixture(autouse=True)
+    def qemu_version(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+        probe = MagicMock(return_value=(0, "QEMU emulator version 11.1.90", "", False, False))
+        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm.run_process_group_bounded", probe)
+        return probe
+
+    def test_unloadable_qemu_is_not_routable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qemu_version: MagicMock
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
+            lambda _: _make_engine_status(installed=True, with_qemu=True, version="0.9.1"),
+        )
+        driver = LinuxKvmVmDriver(paths=_make_paths(tmp_path))
+        bad = (127, "", "private path: missing libsndio.so.7", False, False)
+        qemu_version.side_effect = [bad, qemu_version.return_value, bad, SubprocessError("timeout")]
+        partial = driver.probe_capabilities()
+        assert "macos26-x64" not in partial.supported_runtimes
+        assert "macos27-arm64" in partial.supported_runtimes
+        assert StepKind.BOOT in partial.supported_steps
+        assert "private path" not in str(partial.warnings)
+        blocked = driver.probe_capabilities()
+        assert not blocked.supported_steps and not blocked.supported_runtimes
+        assert blocked.status is NodeStatus.DEGRADED
+        assert all(
+            call.args[0][-1] == "--version" and call.kwargs["env"]["LC_ALL"] == "C"
+            for call in qemu_version.call_args_list
+        )
+
     def test_probe_non_linux_returns_unsupported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
