@@ -51,9 +51,10 @@ The generated `verify-pr` checks project references and expands the sweep into *
 | [Run iOS regression tests from a Linux controller](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) | A trusted console and a Mac worker with prebuilt XCTest products. |
 | [Build once and replay on Linux and Mac](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) | A self-hosted console, an opted-in Mac worker and a Linux runtime, or run the fixture test on one machine. |
 | [Run a named test or visual sweep](#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up) | A compatible test workspace or simulator app. Android verification and sweeps take APKs. |
+| [Check one revision across six backends](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) | Build SimboxProbe for each platform. The offline acceptance matrix flags missing live evidence. |
 | [Choose a driver](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Check the operations and hardware each driver supports. Signing, archiving, releasing, Kotlin/Native linking and Xcode asset compilation require Apple hardware. |
 
-Tart manages VM lifecycle. Paired iPhones support installation and launch but lack driver screenshots. The native Mac driver lacks accessibility tree capture, and Linux x86sim lacks appearance, locale and Dynamic Type controls. Review driver support before selecting sweep axes.
+The Tart driver manages VM lifecycle. The acceptance command needs a separate pinned guest session. Physical iPhone install and launch have mock coverage only. The Linux USB controller requires an existing pairing and a signed development export. It cannot capture phone screenshots. The native Mac driver lacks accessibility tree capture, and Linux x86sim lacks appearance, locale and Dynamic Type controls. Review driver support before selecting sweep axes.
 
 ## Optional Linux simulator setup
 

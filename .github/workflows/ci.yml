@@ -86,7 +86,7 @@ jobs:
       - name: Check local runner and guest scripts
         run: |
           bash -n scripts/check-local.sh
-          shellcheck scripts/check-local.sh src/simbox/guest/*.sh
+          shellcheck scripts/check-local.sh src/simbox/guest/*.sh examples/physical-ios/android/build.sh
 
   wheel-smoke:
     runs-on: ubuntu-latest
@@ -114,6 +114,7 @@ jobs:
           uv pip install --python /tmp/simbox-wheel-venv/bin/python --no-deps dist/*.whl
           /tmp/simbox-wheel-venv/bin/simbox --version
           /tmp/simbox-wheel-venv/bin/simbox --help >/dev/null
+          /tmp/simbox-wheel-venv/bin/simbox acceptance --help >/dev/null
           /tmp/simbox-wheel-venv/bin/simbox completion bash | bash -n
           /tmp/simbox-wheel-venv/bin/python - <<'PY'
           import importlib.resources

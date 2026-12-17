@@ -41,3 +41,7 @@ snapshots/
 *.p8
 xcuserdata/
 DerivedData/
+*.apk
+*.apk.idsig
+*.jks
+*.keystore

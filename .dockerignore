@@ -18,3 +18,9 @@ deploy
 **/*.mobileprovision
 **/*.p12
 **/*.p8
+**/*.apk
+**/*.apk.idsig
+**/*.jks
+**/*.keystore
+**/xcuserdata
+**/DerivedData
