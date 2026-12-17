@@ -2443,7 +2443,8 @@ def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
     state_file = paths.native_freeze_dir / "phone.json"
     state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
 
-    (tmp_path / "_isolated_proc").mkdir(exist_ok=True)
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
     effects: list[str] = []
     monkeypatch.setattr(
         turbo_pool,
@@ -2455,12 +2456,31 @@ def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
         "_open_verified_pidfd",
         lambda *_a, **_kw: os.open(os.devnull, os.O_RDONLY),
     )
-    monkeypatch.setattr(
-        signal,
-        "pidfd_send_signal",
-        lambda _fd, sig: effects.append("0" if sig == signal.SIGCONT else "1"),
-        raising=False,
-    )
+    if method == "sigstop":
+        pid_dir = proc_root / "4242"
+        pid_dir.mkdir()
+        (pid_dir / "cmdline").write_bytes(b"/var/device-a64-phone/simhost\0")
+        (pid_dir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\0".encode())
+        (pid_dir / "status").write_text(f"Uid:\t{os.geteuid()}\n", encoding="utf-8")
+
+        def set_state(state: str) -> None:
+            (pid_dir / "stat").write_text(
+                f"4242 (sim) {state} " + "0 " * 18 + "9876\n", encoding="utf-8"
+            )
+
+        def send_signal(_fd: int, sig: int) -> None:
+            assert sig in (signal.SIGCONT, signal.SIGSTOP)
+            effects.append("0" if sig == signal.SIGCONT else "1")
+            set_state("R" if sig == signal.SIGCONT else "T")
+
+        set_state("T")
+        monkeypatch.setattr(signal, "pidfd_send_signal", send_signal, raising=False)
+        # Rollback must verify the simulated stop without probing a host PID.
+        monkeypatch.setattr(
+            turbo_pool,
+            "probe_pid_liveness_independent",
+            lambda pid: pytest.fail(f"unexpected host liveness probe for {pid}"),
+        )
     orig_unlink = Path.unlink
 
     def _deny_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
@@ -2480,7 +2500,7 @@ def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
 
     client = NativeTurboClient(paths=paths)
     with pytest.raises(IphoneBridgeError):
-        client.thaw_device("phone")
+        client.thaw_device("phone", proc_root=proc_root)
 
     if writable:
         assert effects == ["0"]
