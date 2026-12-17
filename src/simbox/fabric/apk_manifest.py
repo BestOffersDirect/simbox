@@ -41,6 +41,8 @@ def inspect_apk_package(fd: int, *, probe_revision: str | None = None) -> str:
                 stamps = [e for e in apk.infolist() if e.filename == "assets/revision"]
                 if (
                     len(stamps) != 1
+                    or stamps[0].orig_filename != "assets/revision"
+                    or stat.S_IFMT(stamps[0].external_attr >> 16) not in (0, stat.S_IFREG)
                     or stamps[0].file_size != len(probe_revision)
                     or stamps[0].compress_size > 256
                     or stamps[0].flag_bits & 1

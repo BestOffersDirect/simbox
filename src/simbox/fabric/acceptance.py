@@ -52,13 +52,19 @@ class ProbeTarget:
     manual: bool = False
 
 
+def _validate_probe_identity(bundle: str, revision: str) -> None:
+    validate_identity(bundle, revision)
+    if len(set(revision)) == 1:
+        raise FabricError("A uniform revision cannot identify a live probe")
+
+
 def check_frame(png: bytes, revision: str) -> str:
     """Each hex digit occupies one column of four red/blue cells, high bit first."""
-    validate_identity("org.example.SimboxProbe", revision)
+    _validate_probe_identity("org.example.SimboxProbe", revision)
     image = decode_png_rgba16(png)
     w, h = image.width, image.height
-    if w < len(revision) * 2 or h < 100 or len(set(revision)) == 1:
-        raise FabricError("Invalid probe frame dimensions or uniform revision")
+    if w < len(revision) * 2 or h < 100:
+        raise FabricError("Invalid probe frame dimensions")
     for col, digit in enumerate(revision):
         x = (2 * col + 1) * w // (2 * len(revision))
         for bit in range(4):
@@ -179,7 +185,7 @@ def run_probe(
     paths: SimboxPaths, revision: str, target: ProbeTarget, *, confirm: bool
 ) -> dict[str, str]:
     """Only positive, revision-specific app evidence can yield a live receipt."""
-    validate_identity(target.bundle, revision)
+    _validate_probe_identity(target.bundle, revision)
     phone = target.backend is BackendKind.PHYSICAL_IOS
     guest = target.backend in (BackendKind.LINUX_KVM_VM, BackendKind.MAC_TART_VM)
     if (
@@ -238,7 +244,7 @@ def run_probe(
 
 def acceptance_matrix(revision: str, receipts: list[dict[str, str]]) -> dict[str, dict[str, str]]:
     """Summarize trusted operator receipts. Never promote mock data or an absent backend."""
-    validate_identity("org.example.SimboxProbe", revision)
+    _validate_probe_identity("org.example.SimboxProbe", revision)
     rows = {
         b.value: {
             "status": "unavailable",

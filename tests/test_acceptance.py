@@ -159,7 +159,7 @@ def test_revision_probe(
         driver.screenshot.side_effect = screenshot
     with pytest.raises(FabricError, match="approved"):
         run_probe(paths, REV, target, confirm=False)
-    assert run_probe(paths, "0" * 40, target, confirm=True)["status"] == "failed"
+    assert run_probe(paths, "1" + "0" * 39, target, confirm=True)["status"] == "failed"
     assert (
         run_probe(paths, REV, replace(target, digest="b" * 64), confirm=True)["status"] == "failed"
     )
@@ -180,8 +180,10 @@ def test_revision_probe(
 
 
 def test_matrix_and_mismatch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(FabricError, match="frame"):
+    with pytest.raises(FabricError, match="revision"):
         acceptance.check_frame(frame(), "a" * 40)
+    with pytest.raises(FabricError, match="frame"):
+        acceptance.check_frame(frame(), "1" + REV[1:])
     mock = dict(backend="android", status="mocked", revision=REV)
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(mock))
@@ -194,3 +196,42 @@ def test_matrix_and_mismatch(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     for records in ([mock, mock], [dict(mock, revision="0" * 40)], [dict(mock, status="live")]):
         with pytest.raises(FabricError):
             acceptance_matrix(REV, records)
+
+
+def test_fixture_revision_never_reaches_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invoke = Mock()
+    monkeypatch.setattr(acceptance, "device_action", invoke)
+    target = ProbeTarget(
+        BackendKind.PHYSICAL_IOS, tmp_path / "app.ipa", "b" * 64, "org.example.test"
+    )
+    with pytest.raises(FabricError, match="revision"):
+        run_probe(SimboxPaths(home=tmp_path), "0" * 40, target, confirm=True)
+    invoke.assert_not_called()
+
+
+def test_reject_ambiguous_receipt(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "receipt.json"
+    path.write_text(
+        '{"status":"mocked","status":"live","backend":"android","revision":"'
+        + REV
+        + '","provenance":"android-host","artifact":"'
+        + "a" * 64
+        + '","frame_sha256":"'
+        + "b" * 64
+        + '","evidence":"revision-frame","bundle":"org.example.test"}'
+    )
+    assert main(["acceptance", "--revision", REV, "--receipt", str(path), "--json"]) != 0
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_reject_symlink_revision_stamp(tmp_path: Path) -> None:
+    app = tmp_path / "probe.apk"
+    app.write_bytes(apk_bytes())
+    with zipfile.ZipFile(app, "a") as archive:
+        stamp = zipfile.ZipInfo("assets/revision")
+        stamp.external_attr = 0o120777 << 16
+        archive.writestr(stamp, REV)
+    with app.open("rb") as stream, pytest.raises(FabricError, match="revision"):
+        acceptance.inspect_apk_package(stream.fileno(), probe_revision=REV)

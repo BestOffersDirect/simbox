@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import tempfile
 from pathlib import Path
 
 from simbox.cli.common import print_json
 from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
-from simbox.core.validate import strict_json_loads
 from simbox.errors import FabricError
 from simbox.paths import SimboxPaths
 
@@ -62,6 +62,15 @@ def register_acceptance(
     )
 
 
+def _receipt_fields(pairs: list[tuple[str, object]]) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for key, value in pairs:
+        if key in fields or not isinstance(value, str):
+            raise ValueError("Expected unique string fields")
+        fields[key] = value
+    return fields
+
+
 def handle_acceptance(paths: SimboxPaths, args: argparse.Namespace) -> int:
     from simbox.fabric.acceptance import ProbeTarget, acceptance_matrix, run_probe
     from simbox.fabric.models import BackendKind
@@ -83,13 +92,17 @@ def handle_acceptance(paths: SimboxPaths, args: argparse.Namespace) -> int:
             or args.manual
         ):
             raise FabricError("Select a backend for probe options")
+        if args.receipt and len(args.receipt) > 6:
+            raise FabricError("Provide at most one receipt per backend")
         try:
             receipts = [
-                strict_json_loads(read_bounded_regular_bytes(p, 8192).decode())
+                json.loads(
+                    read_bounded_regular_bytes(p, 8192).decode(), object_pairs_hook=_receipt_fields
+                )
                 for p in args.receipt or ()
             ]
             matrix = acceptance_matrix(args.revision, receipts)
-        except (ValueError, TypeError, OSError) as exc:
+        except (ValueError, TypeError, OSError, RecursionError) as exc:
             raise FabricError("Invalid acceptance receipt") from exc
         ok = all(row["status"] == "live" for row in matrix.values())
         print_json({"ok": ok, "revision": args.revision, "matrix": matrix})
