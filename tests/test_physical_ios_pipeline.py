@@ -316,6 +316,9 @@ class Session(SimpleNamespace):
         ("manual", ""),
         ("install", ""),
         ("probe", ""),
+        ("probe", "developer"),
+        ("probe", "services"),
+        ("probe", "locked"),
         ("run", "usb"),
         ("run", "identity"),
         ("run", "trust"),
@@ -440,8 +443,12 @@ def test_usb_session(
     rsd = Session(
         udid=SERIAL,
         peer_info={"Services": {"app": {}, "stdio": {}}},
-        require_feature=Mock(side_effect=ValueError if fail == "services" else None),
-        get_service_port=Mock(),
+        get_service_features=Mock(
+            return_value=set()
+            if fail == "services"
+            else {"com.apple.coredevice.feature.launchapplication"}
+        ),
+        get_service_port=Mock(return_value=1234),
     )
 
     def tunnel(**kw: Any) -> Session:
@@ -478,6 +485,11 @@ def test_usb_session(
         assert report["stage"] == "done"
         assert bool(report.get("verified")) == (action in ("run", "manual"))
         assert bool(sent) == (action != "probe")
+        if action == "probe":
+            assert report["rsd"] and report["launch"]
+            modules.AppServiceService.assert_not_called()
+            modules.AfcService.assert_not_called()
+            assert not calls
     if fail not in ("usb", "identity"):
         paired.assert_awaited_once_with(serial=SERIAL, connection_type="USB", autopair=False)
     if action not in ("probe", "run"):
@@ -496,7 +508,14 @@ def test_private_pin_and_boundary(
         work = kw["cwd"]
         req = json.loads((work / "request.json").read_bytes())
         report = dict(
-            target=PIN, paired=True, ios="27.2.1", developer=True, proxy=True, unlocked=True
+            target=PIN,
+            usb=True,
+            lockdown=True,
+            paired=True,
+            ios="27.2.1",
+            developer=True,
+            proxy=True,
+            unlocked=True,
         )
         if req["action"] == "probe":
             return 0, json.dumps(dict(report, stage="services", tunnel=True)), "", False, False
@@ -557,3 +576,53 @@ def test_unpinned_helper_is_rejected_before_usb(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(ValueError, match=r"^$"):
         asyncio.run(bridge.execute({"action": "probe"}, {}))
     backend.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stage", ["done", "trust", "developer", "services", "incomplete", "bridge"]
+)
+def test_probe_evidence(
+    tmp_path: Path,
+    tools: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+) -> None:
+    monkeypatch.setenv("SIMBOX_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "linux")
+    report = dict(
+        stage="done" if stage == "incomplete" else stage,
+        usb=True,
+        lockdown=True,
+        paired=stage != "trust",
+        target=PIN,
+        ios="27.2",
+        developer=stage != "developer",
+        proxy=True,
+        unlocked=True,
+        tunnel=True,
+        rsd=True,
+        app_service=True,
+        stdio=True,
+        launch=stage == "done",
+        logs=True,
+    )
+    helper = Mock(return_value=(0, json.dumps(report), "private", False, False))
+    monkeypatch.setattr(usb, "run_process_group_bounded", helper)
+    assert main(["physical-ios", "probe", "--pin", "--json"]) == (0 if stage == "done" else 1)
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["run_ready"] == receipt["ok"] == (stage == "done")
+    assert receipt["pin_saved"] == (stage in ("done", "services", "developer"))
+    assert (tmp_path / "physical-ios/target").exists() == receipt["pin_saved"]
+    assert not receipt["installed"] and not receipt["verified"]
+    assert PIN not in str(receipt) and "private" not in str(receipt)
+    assert helper.call_args.kwargs["timeout_seconds"] == 35
+    if stage == "done":
+        assert receipt["advertised"] == {
+            "logs": "advertised",
+            "launch": "advertised",
+            "screenshot": "unknown",
+            "test_manager": "unknown",
+        }
+    else:
+        assert receipt["failure_class"] == ("bridge" if stage == "incomplete" else stage)

@@ -163,6 +163,29 @@ simbox turbo net mock-add iphone https://api.example.com/v1 --status 500
 simbox turbo net mock-clear iphone
 ```
 
+## Inspect an authorized iPhone from Linux
+
+Use a dedicated Linux account and an existing trusted USB pairing with local
+usbmuxd. With explicit permission for one phone, connect only that phone.
+Install upstream `pymobiledevice3==11.77.5` in an isolated environment at
+`$SIMBOX_HOME/physical-ios/venv` or use `--python` with its absolute interpreter
+path. Keep `physical-ios` owner-only (0700). Simbox checks the version before USB
+access. It never asks the phone to pair or changes Developer Mode.
+
+```bash
+simbox physical-ios probe --json
+```
+
+The probe opens existing USB services and checks RSD advertisements. It never
+installs, launches, reads app data, captures the screen, streams logs or runs
+tests. Null and unknown mean unobserved. A service advertisement alone cannot
+prove execution. A nonzero exit includes a failure class when a probe stage
+fails. Check `install_ready` separately if launch services are missing.
+Only add `--pin` when authorized to save the selected phone locally. A partial
+probe can save a pin when identity, trust and Installation Proxy were confirmed.
+Keep the local fingerprint private. Live sign-off requires a separate approved
+test with the signed development export.
+
 ## Run on a real iPhone
 
 Connect the phone by USB, then:

@@ -23,13 +23,15 @@ VERSION = "11.77.5"
 STAGES = {
     "helper": "Install the pinned pymobiledevice3 release in the helper environment.",
     "usb": "Connect exactly one iPhone over USB and check local usbmuxd access.",
+    "lockdown": "Cannot open a USB Lockdown session.",
+    "rsd": "The USB tunnel did not supply valid Remote Service Discovery metadata.",
     "trust": "An existing trusted USB session is required. No pairing attempted.",
     "identity": "The USB target changed or is not the pinned iPhone.",
     "profile": "The pinned phone is absent from this profile or the IPA digest changed.",
     "developer": "A prepared iPhone in Developer Mode is required.",
     "proxy": "Installation Proxy is unavailable. Check trust and unlock the phone.",
     "locked": "Keep the phone unlocked. Lock state must be readable.",
-    "tunnel": "USB CoreDeviceProxy or Remote Service Discovery is unavailable.",
+    "tunnel": "Unable to establish the USB CoreDevice tunnel and RSD connection.",
     "services": "AppService or its output socket is unavailable. Use install or manual mode.",
     "lookup": "Targeted installation lookup failed.",
     "exists": "Bundle already present. Refusing to replace or launch it.",
@@ -200,22 +202,34 @@ async def services(
             provider_factory=provider,
         )
     )
+    report["tunnel"] = True
+    report["stage"] = "rsd"
     if rsd.udid != lock.udid:
         report["stage"] = "identity"
         raise ValueError
-    report["tunnel"] = True
+    names = rsd.peer_info["Services"]
+    if not isinstance(names, dict):
+        raise ValueError
+    report["rsd"] = True
     report["stage"] = "services"
     app = module("remote.core_device.app_service").AppServiceService
     stdio = module("remote.core_device.open_stdio_socket").OpenStdioSocketService
-    names = rsd.peer_info["Services"]
+    report["logs"] = "com.apple.syslog_relay.shim.remote" in names
+    report["test_manager"] = "com.apple.dt.testmanagerd.remote" in names
+    report["screenshot"] = "com.apple.mobile.screenshotr.shim.remote" in names
     report["app_service"] = app.SERVICE_NAME in names
     report["stdio"] = stdio.SERVICE_NAME in names
-    if not require_launch:
-        return None, None
     if not report["app_service"] or not report["stdio"]:
         raise ValueError
-    rsd.require_feature(app.SERVICE_NAME, "com.apple.coredevice.feature.launchapplication")
-    rsd.get_service_port(stdio.SERVICE_NAME)
+    feature = "com.apple.coredevice.feature.launchapplication"
+    report["launch"] = feature in rsd.get_service_features(app.SERVICE_NAME)
+    if not report["launch"]:
+        raise ValueError
+    for service in (app, stdio):
+        if not 1 <= rsd.get_service_port(service.SERVICE_NAME) <= 65535:
+            raise ValueError
+    if not require_launch:
+        return None, None
     return await stack.enter_async_context(app(rsd)), await stack.enter_async_context(stdio(rsd))
 
 
@@ -234,14 +248,16 @@ async def execute(req: dict[str, Any], report: dict[str, Any]) -> None:
     target = fingerprint(device.serial)
     if action != "probe" and req["target"] != target:
         raise ValueError
-    report["stage"] = "trust"
+    report["usb"] = True
+    report["stage"] = "lockdown"
     async with AsyncExitStack() as stack:
         lock = await stack.enter_async_context(
             await module("lockdown").create_using_usbmux(
                 serial=device.serial, autopair=False, connection_type="USB"
             )
         )
-        if not lock.paired or not lock.session_id or lock.udid != device.serial:
+        report.update(lockdown=True, paired=bool(lock.paired and lock.session_id), stage="trust")
+        if not report["paired"] or lock.udid != device.serial:
             raise ValueError
         report["stage"] = "identity"
         if not lock.product_type.startswith("iPhone") or not re.fullmatch(
@@ -254,9 +270,6 @@ async def execute(req: dict[str, Any], report: dict[str, Any]) -> None:
             await lock.get_value(domain="com.apple.security.mac.amfi", key="DeveloperModeStatus")
             is True
         )
-        if action == "probe" and not report["developer"]:
-            report["stage"] = "done"
-            return
         if action in ("run", "manual") and not report["developer"]:
             raise ValueError
         report["stage"] = "proxy"
@@ -265,6 +278,11 @@ async def execute(req: dict[str, Any], report: dict[str, Any]) -> None:
         report["stage"] = "locked"
         report["unlocked"] = await lock.get_value(key="PasswordProtected") is False
         if action == "probe":
+            if not report["unlocked"]:
+                raise ValueError
+            if not report["developer"]:
+                report["stage"] = "developer"
+                raise ValueError
             await services(stack, lock, report, require_launch=False)
         if action == "run":
             launch_app, output = await services(stack, lock, report, require_launch=True)

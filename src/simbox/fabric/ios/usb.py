@@ -29,6 +29,8 @@ def _invoke(python: Path, work: Path, req: dict[str, Any]) -> dict[str, Any]:
     if not sys.platform.startswith("linux"):
         raise FabricError("The USB bridge requires Linux")
     if not python.is_absolute() or not shutil.which(str(python)):
+        if req["action"] == "probe":
+            return {"stage": "helper"}
         raise FabricError(
             "Supply --python with the absolute path of the trusted helper interpreter",
             hint=f"Install pymobiledevice3=={bridge.VERSION} in its own venv.",
@@ -60,10 +62,82 @@ def _invoke(python: Path, work: Path, req: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError
         return result
     except (SimboxError, ValueError, TypeError, OSError, RecursionError) as exc:
+        if req["action"] == "probe":
+            return {"stage": "bridge"}
         raise FabricError(
             "USB bridge failed or timed out. Device effects are uncertain.",
             hint="Check the phone before retrying. Never retry installation blindly.",
         ) from exc
+
+
+def _probe_receipt(
+    receipt: dict[str, Any], report: dict[str, Any], target: Path, pin: bool
+) -> dict[str, Any]:
+    """Publish only allowlisted observations. An advertisement is never execution."""
+    stage = report["stage"]
+    trusted = all(report.get(k) for k in ("usb", "lockdown", "paired", "target", "ios"))
+    if stage not in ("done", "developer", "proxy", "locked", "tunnel", "rsd", "services") or any(
+        report.get(k) for k in ("attempted", "installed", "verified")
+    ):
+        trusted = False
+    can_install = trusted and bool(report.get("proxy") and report.get("unlocked"))
+    can_run = (
+        can_install
+        and stage == "done"
+        and all(
+            report.get(k) for k in ("developer", "tunnel", "rsd", "app_service", "stdio", "launch")
+        )
+    )
+    if stage == "done" and not can_run:
+        stage = "bridge"
+        trusted = can_install = False
+    save = pin and trusted and report.get("proxy") is True
+    if save:
+        atomic_write_text(target, report["target"], mode=0o600)
+    if trusted:
+        receipt.update(provenance="physical-device", ios=report["ios"])
+    capabilities = {
+        key: report.get(field)
+        for key, field in (
+            ("usbmuxd", "usb"),
+            ("pairing", "paired"),
+            ("lockdown", "lockdown"),
+            ("developer_mode", "developer"),
+            ("unlocked", "unlocked"),
+            ("installation_proxy", "proxy"),
+            ("tunnel", "tunnel"),
+            ("rsd", "rsd"),
+            ("app_service", "app_service"),
+            ("stdio", "stdio"),
+        )
+    }
+    advertised = {
+        key: ("advertised" if report[key] else "not-advertised") if key in report else "unknown"
+        for key in ("launch", "screenshot", "logs", "test_manager")
+    }
+    if not can_run:
+        receipt.update(
+            error=bridge.STAGES.get(
+                stage, "USB helper failed, timed out or returned invalid evidence."
+            ),
+            type="ProbeError",
+            failure_class=stage,
+        )
+    return dict(
+        receipt,
+        ok=can_run,
+        stage=stage,
+        pin_saved=save,
+        required_helper=bridge.VERSION,
+        paired=report.get("paired"),
+        install_ready=can_install,
+        run_ready=can_run,
+        capabilities=capabilities,
+        advertised=advertised,
+        installed=False,
+        verified=False,
+        **capabilities,
+    )
 
 
 def device_action(
@@ -82,6 +156,8 @@ def device_action(
     root = (home / "physical-ios").absolute()
     if action not in ("probe", "install", "manual", "run"):
         raise FabricError("Unknown USB action")
+    if action == "probe" and (ipa is not None or dry_run or confirm):
+        raise FabricError("Probe does not accept install options")
     if action != "probe":
         validate_identity(bundle, revision)
         if ipa is None or ipa.suffix != ".ipa" or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -125,6 +201,8 @@ def device_action(
                 except (OSError, UnicodeError) as exc:
                     raise FabricError("Pin one phone first with physical-ios probe --pin") from exc
             report = _invoke(python or root / "venv/bin/python", work, req)
+            if action == "probe":
+                return _probe_receipt(receipt, report, target, pin)
             stage = report["stage"]
             if not all(report.get(k) for k in ("target", "paired", "ios", "proxy")):
                 raise FabricError(bridge.STAGES.get(stage, "Incomplete USB attestation"))
@@ -137,46 +215,28 @@ def device_action(
                 unlocked=report.get("unlocked", False),
             )
             receipt["provenance"] = "physical-device"
-            if action == "probe":
-                if stage not in ("done", "tunnel", "services"):
-                    raise FabricError(bridge.STAGES[stage])
-                if pin:
-                    atomic_write_text(target, report["target"], mode=0o600)
-                receipt.update(
-                    pin_saved=pin,
-                    install_ready=receipt["unlocked"],
-                    tunnel=report.get("tunnel", False),
-                    app_service=report.get("app_service", False),
-                    stdio=report.get("stdio", False),
-                    run_ready=receipt["unlocked"] and stage == "done",
+            if stage != "done":
+                raise FabricError(
+                    bridge.STAGES[stage],
+                    hint="Check the phone before retrying." if report.get("attempted") else None,
                 )
-                if stage != "done":
-                    receipt["note"] = bridge.STAGES[stage]
-            else:
-                if stage != "done":
-                    raise FabricError(
-                        bridge.STAGES[stage],
-                        hint="Check the phone before retrying."
-                        if report.get("attempted")
-                        else None,
-                    )
-                verified = action != "install"
-                if (
-                    report["target"] != req["target"]
-                    or not report.get("unlocked")
-                    or (verified and not report.get("developer"))
-                    or not report.get("installed")
-                    or report.get("verified", False) != verified
-                    or not report.get("attempted")
-                ):
-                    raise FabricError("Incomplete installation evidence. Inspect the phone.")
-                receipt.update(
-                    installed=True,
-                    verified=verified,
-                    evidence={"run": "app-stdio", "manual": "app-documents", "install": "version"}[
-                        action
-                    ],
-                )
+            verified = action != "install"
+            if (
+                report["target"] != req["target"]
+                or not report.get("unlocked")
+                or (verified and not report.get("developer"))
+                or not report.get("installed")
+                or report.get("verified", False) != verified
+                or not report.get("attempted")
+            ):
+                raise FabricError("Incomplete installation evidence. Inspect the phone.")
+            receipt.update(
+                installed=True,
+                verified=verified,
+                evidence={"run": "app-stdio", "manual": "app-documents", "install": "version"}[
+                    action
+                ],
+            )
             return dict(receipt, ok=True, stage=stage)
         finally:
             os.close(fd)

@@ -122,4 +122,4 @@ def handle_physical_ios(paths: SimboxPaths, args: argparse.Namespace) -> int:
     else:
         for key, value in result.items():
             print(f"{key.replace('_', ' ')} = {value}")
-    return 0
+    return 0 if result["ok"] else 1
