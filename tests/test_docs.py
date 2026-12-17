@@ -81,6 +81,10 @@ def test_command_reference_is_current() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    assert (
+        module._text("Use <file> or `x86sim dev nosdk <cmd>`")
+        == "Use &lt;file> or `x86sim dev nosdk <cmd>`"
+    )
     assert module.render() == (DOCS / "commands.md").read_text(encoding="utf-8"), (
         "docs/commands.md is out of date; run: python scripts/gen_command_docs.py"
     )

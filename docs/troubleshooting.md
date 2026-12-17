@@ -17,12 +17,13 @@ Run `uv tool update-shell` (or `pipx ensurepath`), then open a new terminal.
 
 ### `No matching distribution found` or a Python version error
 
-simbox needs Python 3.12 or newer. `uv tool install simbox` downloads one for you.
+Simbox needs Python 3.12 or newer. From the root of the 0.2.0 checkout, run
+`uv tool install --python 3.12 .` to install the CLI used in this guide.
 
 ### `pip install simbox` says the environment is externally managed
 
-Your Linux distribution protects its own Python. Use `uv tool install simbox` or
-`pipx install simbox`.
+Your Linux distribution protects its own Python. From the root of the checkout, run
+`uv tool install .` or `pipx install .`. See [Getting started](getting-started.md).
 
 ## Setting up simulators
 
@@ -37,11 +38,13 @@ simbox setup --xcode /path/to/Xcode.xip
 
 ### Not enough disk space
 
-A runtime needs several times its download size while it unpacks. Remove one you don't use:
+A runtime needs several times its download size while it unpacks. List the installed runtimes,
+then replace `RUNTIME_ID` with the ID of an unused runtime. Check the dry run before deleting it.
 
 ```bash
 simbox native runtime list all
-simbox native runtime delete 24S118 --all --yes
+simbox native runtime delete RUNTIME_ID --all --dry-run
+simbox native runtime delete RUNTIME_ID --all --yes
 ```
 
 Runtimes live in `~/.local/share/x86sim`. To keep them on another disk, set `XDG_DATA_HOME` to a

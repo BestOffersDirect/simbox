@@ -1041,7 +1041,7 @@ Run no-Xcode iOS toolchain commands (cc, swiftc, swiftui-build, etc.).
 
 - `--timeout` `TIMEOUT`: Timeout in seconds (default: 600).
 - `nosdk_cmd`: No-Xcode build tool subcommand. One of: `cc`, `rncc`, `swiftc`, `swiftui-build`, `flutter-build`, `ship`, `rn-build`, `rn-js`, `chk-undef`, `dumpgen`, `fixplist`, `setmin`.
-- `nosdk_args`: Arguments forwarded to `x86sim dev nosdk &lt;cmd>`.
+- `nosdk_args`: Arguments forwarded to `x86sim dev nosdk <cmd>`.
 
 #### `simbox dev auth`
 

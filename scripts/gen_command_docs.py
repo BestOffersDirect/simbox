@@ -7,6 +7,7 @@ Run ``python scripts/gen_command_docs.py`` after changing any command, option, o
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -39,7 +40,11 @@ def _subcommands(
 
 
 def _text(raw: str | None) -> str:
-    return (raw or "").replace("%%", "%").replace("<", "&lt;").replace("|", "\\|")
+    parts = re.split(r"(`[^`]*`)", (raw or "").replace("%%", "%"))
+    return "".join(
+        part if idx % 2 else part.replace("<", "&lt;").replace("|", "\\|")
+        for idx, part in enumerate(parts)
+    )
 
 
 def _argument_line(action: argparse.Action) -> str:

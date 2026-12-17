@@ -124,11 +124,14 @@ simbox turbo serve stop
 
 ## Delete things
 
+Replace `ipad` with the device you want to remove. For runtime cleanup, replace `RUNTIME_ID`
+in both commands with the ID of an unused runtime from the list. Review the dry run first.
+
 ```bash
 simbox native delete ipad --stop
 
 # See how much space a runtime uses, then remove it
 simbox native runtime list all
-simbox native runtime delete 24S118 --dry-run
-simbox native runtime delete 24S118 --all --yes
+simbox native runtime delete RUNTIME_ID --all --dry-run
+simbox native runtime delete RUNTIME_ID --all --yes
 ```
