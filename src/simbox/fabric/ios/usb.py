@@ -136,6 +136,7 @@ def device_action(
                 installation_proxy=True,
                 unlocked=report.get("unlocked", False),
             )
+            receipt["provenance"] = "physical-device"
             if action == "probe":
                 if stage not in ("done", "tunnel", "services"):
                     raise FabricError(bridge.STAGES[stage])
@@ -162,6 +163,8 @@ def device_action(
                 verified = action != "install"
                 if (
                     report["target"] != req["target"]
+                    or not report.get("unlocked")
+                    or (verified and not report.get("developer"))
                     or not report.get("installed")
                     or report.get("verified", False) != verified
                     or not report.get("attempted")

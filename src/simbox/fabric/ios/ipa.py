@@ -86,6 +86,7 @@ def _payload(archive: zipfile.ZipFile) -> str:
         "Oversized IPA contents",
     )
     names: set[str] = set()
+    files: set[str] = set()
     roots: set[str] = set()
     for item in entries:
         name = item.filename.removesuffix("/")
@@ -105,6 +106,8 @@ def _payload(archive: zipfile.ZipFile) -> str:
             "Unsafe or ambiguous IPA member",
         )
         names.add(key)
+        if not item.is_dir():
+            files.add(key)
         if parts[0].casefold() == "payload":
             _check(parts[0] == "Payload", "Ambiguous Payload directory")
             if len(parts) > 1:
@@ -113,13 +116,52 @@ def _payload(archive: zipfile.ZipFile) -> str:
                     not any(p.lower().endswith((".app", ".appex")) for p in parts[2:]),
                     "Nested apps and extensions are unsupported",
                 )
+    for key in names:
+        parent = key.rpartition("/")[0]
+        while parent:
+            _check(parent not in files, "IPA file also used as a directory")
+            parent = parent.rpartition("/")[0]
     _check(len(roots) == 1, "Expected one Payload application")
     root = roots.pop()
     _check(root.endswith(".app") and len(root) > 4, "Expected an app under Payload")
     return f"Payload/{root}/"
 
 
-def _macho(data: bytes) -> None:
+def _verify_cms(work: Path, directory: bytes, signature: bytes) -> None:
+    # Verify the detached CMS over the primary CodeDirectory. Apple trust and
+    # resource/page hashes still require Mac codesign and device validation.
+    if sys.platform == "darwin":
+        return
+    tool = shutil.which("openssl", path="/usr/bin:/bin")
+    if not tool:
+        raise FabricError("Install OpenSSL to check the detached CMS signature")
+    atomic_write_bytes(work / "directory", directory, mode=0o600)
+    atomic_write_bytes(work / "signature", signature, mode=0o600)
+    code, *_ = run_process_group_bounded(
+        [
+            tool,
+            "cms",
+            "-verify",
+            "-binary",
+            "-noverify",
+            "-inform",
+            "DER",
+            "-in",
+            "signature",
+            "-content",
+            "directory",
+            "-out",
+            "/dev/null",
+        ],
+        cwd=work,
+        env=c_locale_env({"PATH": "/usr/bin:/bin"}),
+        timeout_seconds=10,
+        max_stream_bytes=1024,
+    )
+    _check(code == 0, "Cannot verify detached CMS signature")
+
+
+def _macho(data: bytes, work: Path) -> None:
     # Thin arm64 MH_EXECUTE, LC_BUILD_VERSION (iOS=2, simulator=7), LC_CODE_SIGNATURE.
     magic, cpu, _, kind, count, size = struct.unpack_from("<6I", data)
     _check(
@@ -148,14 +190,31 @@ def _macho(data: bytes) -> None:
             )
             magic, total, slots = struct.unpack_from(">III", data, offset)
             _check(
-                magic == 0xFADE0CC0 and 12 + 8 * slots <= total <= n and slots <= 128,
+                magic == 0xFADE0CC0 and 12 + 8 * slots <= total <= min(n, 8 << 20) and slots <= 128,
                 "Invalid code signature",
             )
+            blobs: dict[int, bytes] = {}
+            ranges: list[tuple[int, int]] = []
             for i in range(slots):
                 slot, start = struct.unpack_from(">II", data, offset + 12 + 8 * i)
+                tag, span = struct.unpack_from(">II", data, offset + start)
+                _check(
+                    slot not in blobs
+                    and 12 + slots * 8 <= start
+                    and span >= 8
+                    and start + span <= total
+                    and all(start >= end or start + span <= begin for begin, end in ranges),
+                    "Ambiguous code signature slot",
+                )
+                ranges.append((start, start + span))
+                if slot == 0:
+                    _check(tag == 0xFADE0C02 and span >= 44, "Invalid CodeDirectory")
                 if slot == 0x10000:
-                    tag, span = struct.unpack_from(">II", data, offset + start)
-                    signed = tag == 0xFADE0B01 and span > 8 and start + span <= total
+                    _check(tag == 0xFADE0B01 and span > 8, "Empty CMS signature")
+                blobs[slot] = data[offset + start : offset + start + span]
+            _check(0 in blobs and 0x10000 in blobs, "Missing CodeDirectory or CMS signature")
+            _verify_cms(work, blobs[0], blobs[0x10000][8:])
+            signed = True
         pos += length
     _check(pos == 32 + size and signed and platform, "Missing iOS platform or CMS code signature")
 
@@ -181,7 +240,7 @@ def _decode_profile(raw: bytes, work: Path) -> dict[str, Any]:
             "-out",
             str(decoded),
         ]
-    tool = shutil.which(cmd[0])
+    tool = shutil.which(cmd[0], path="/usr/bin:/bin")
     if not tool:
         raise FabricError(f"Install {cmd[0]} to decode the provisioning profile")
     code, *_ = run_process_group_bounded(
@@ -204,7 +263,9 @@ def _profile(profile: dict[str, Any], bundle: str, store: bool) -> tuple[str, tu
     teams = profile["TeamIdentifier"]
     ent = profile["Entitlements"]
     _check(
-        isinstance(teams, list)
+        isinstance(profile.get("UUID"), str)
+        and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", profile["UUID"])
+        and isinstance(teams, list)
         and len(teams) == 1
         and isinstance(teams[0], str)
         and re.fullmatch("[A-Z0-9]{10}", teams[0])
@@ -268,7 +329,9 @@ def inspect_ipa(
                 and info.get("CFBundlePackageType") == "APPL"
                 and info.get("CFBundleSupportedPlatforms") == ["iPhoneOS"]
                 and info.get("DTPlatformName") == "iphoneos"
-                and 1 in info.get("UIDeviceFamily", [])
+                and isinstance(info.get("UIDeviceFamily"), list)
+                and all(type(f) is int for f in info["UIDeviceFamily"])
+                and 1 in info["UIDeviceFamily"]
                 and isinstance(exe, str)
                 and exe not in ("", ".", "..")
                 and "/" not in exe
@@ -276,7 +339,7 @@ def inspect_ipa(
                 and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,6}){0,2}", build),
                 "Wrong bundle, build or iPhone platform",
             )
-            _macho(read(exe, 128 << 20))
+            _macho(read(exe, 128 << 20), work)
             read("_CodeSignature/CodeResources", 16 << 20)
             profile = _decode_profile(read("embedded.mobileprovision"), work)
             team, devices = _profile(profile, bundle, store)

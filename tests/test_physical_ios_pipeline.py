@@ -59,8 +59,10 @@ def archive(
     # Deliberately synthetic signature structure. No actual executable or certificate.
     data = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0, 2, 2, 40, 0, 0)
     data += struct.pack("<6I", 0x32, 24, platform, 0, 0, 0)
-    data += struct.pack("<4I", 0x1D, 16, 72, 32)
-    data += struct.pack(">8I", 0xFADE0CC0, 32, 1, 0x10000 if signed else 0, 20, 0xFADE0B01, 12, 0)
+    data += struct.pack("<4I", 0x1D, 16, 72, 84)
+    data += struct.pack(">7I", 0xFADE0CC0, 84, 2, 0, 28, 0x10000 if signed else 0, 72)
+    data += struct.pack(">II", 0xFADE0C02, 44) + bytes(36)
+    data += struct.pack(">III", 0xFADE0B01, 12, 0)
     root = "Payload/SimboxProbe.app/"
     with zipfile.ZipFile(dest, "w") as z:
         z.writestr(
@@ -94,6 +96,7 @@ def archive(
 @pytest.fixture
 def tools(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     profile = fake_profile()
+    monkeypatch.setattr(ipa, "_verify_cms", lambda *_: None)
     monkeypatch.setattr(ipa, "_decode_profile", lambda *_: profile)
     monkeypatch.setattr(ipa.shutil, "which", lambda name, **kw: name)
     monkeypatch.setattr(usb, "ensure_free_disk_space", lambda *_: None)
@@ -108,6 +111,8 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "simulator",
         "unsigned",
         "expired",
+        "missing-profile-id",
+        "ambiguous-directory",
         "wrong-team",
         "store",
         "traversal",
@@ -124,6 +129,7 @@ def test_invalid_ipa(tmp_path: Path, tools: dict[str, Any], case: str) -> None:
     path = tmp_path / "a.ipa"
     extra = {
         "traversal": "../bad",
+        "ambiguous-directory": "Payload/SimboxProbe.app/Probe/extra",
         "duplicate": "Payload/simboxprobe.app/INFO.plist",
         "extra": "Payload/Other.app/file",
         "symlink": "symlink",
@@ -135,6 +141,8 @@ def test_invalid_ipa(tmp_path: Path, tools: dict[str, Any], case: str) -> None:
         signed=case != "unsigned",
         info=b"<plist><key>bad</key></plist>" if case == "bad-plist" else None,
     )
+    if case == "missing-profile-id":
+        del tools["UUID"]
     if case == "expired":
         tools["ExpirationDate"] = datetime(2001, 1, 1)
     if case == "wrong-team":
@@ -525,5 +533,27 @@ def test_private_pin_and_boundary(
     else:
         result = run()
         assert result["verified"] and result["sha256"] == digest
+        assert result["provenance"] == "physical-device"
         assert PIN not in str(result)
     assert [p.name for p in (tmp_path / "physical-ios").iterdir()] == ["target"]
+
+
+def test_invalid_detached_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ipa.shutil, "which", lambda *a, **kw: "/usr/bin/openssl")
+    command = Mock(return_value=(1, "", "private metadata", False, False))
+    monkeypatch.setattr(ipa, "run_process_group_bounded", command)
+    path = tmp_path / "test.ipa"
+    with pytest.raises(FabricError, match="CMS signature"):
+        ipa.inspect_ipa(path, tmp_path, BUNDLE, expected=archive(path))
+    assert "-content" in command.call_args.args[0]
+    assert not (tmp_path / "app.ipa").exists()
+
+
+def test_unpinned_helper_is_rejected_before_usb(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge.metadata, "version", lambda _: "0.0.0")
+    backend = Mock()
+    monkeypatch.setattr(bridge, "module", backend)
+    with pytest.raises(ValueError, match=r"^$"):
+        asyncio.run(bridge.execute({"action": "probe"}, {}))
+    backend.assert_not_called()
