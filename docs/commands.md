@@ -411,6 +411,7 @@ Compare two verified .simstate fixtures.
 
 - `left_state`: Baseline .simstate archive.
 - `right_state`: Candidate .simstate archive.
+- `--require-identical`: Exit 1 if fixture contents differ. Ignore names, state IDs and timestamps.
 
 #### `simbox state capture`
 
