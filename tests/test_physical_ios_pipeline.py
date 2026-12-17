@@ -518,7 +518,9 @@ def test_usb_session(
     assert not staged and len(sent) <= 1
 
 
-@pytest.mark.parametrize("bad", ["", "timeout", "truncated", "malformed", "failure"])
+@pytest.mark.parametrize(
+    "bad", ["", "timeout", "truncated", "malformed", "failure", "missing-launch"]
+)
 def test_private_pin_and_boundary(
     tmp_path: Path, tools: dict[str, Any], bad: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -541,7 +543,17 @@ def test_private_pin_and_boundary(
         assert req["target"] == PIN and req["devices"] == [PIN]
         if bad == "timeout":
             raise SubprocessError("private", cmd=argv)
-        report.update(stage="done", attempted=True, installed=True, verified=True)
+        report.update(
+            stage="done",
+            attempted=True,
+            installed=True,
+            verified=True,
+            tunnel=True,
+            rsd=True,
+            app_service=True,
+            stdio=True,
+            launch=bad != "missing-launch",
+        )
         return (
             int(bad == "failure"),
             "private" if bad == "malformed" else json.dumps(report),
@@ -564,7 +576,10 @@ def test_private_pin_and_boundary(
             tmp_path, "run", ipa=path, bundle=BUNDLE, digest=digest, revision=REV, confirm=True
         )
 
-    if bad:
+    if bad == "missing-launch":
+        with pytest.raises(FabricError, match="Incomplete installation evidence"):
+            run()
+    elif bad:
         with pytest.raises(FabricError, match="USB bridge failed") as exc:
             run()
         assert "private" not in str(exc.value)
@@ -645,3 +660,9 @@ def test_probe_evidence(
         }
     else:
         assert receipt["failure_class"] == ("bridge" if stage == "incomplete" else stage)
+
+
+def test_non_boolean_consent_is_never_authorization(tmp_path: Path) -> None:
+    with pytest.raises(FabricError, match="boolean"):
+        usb.device_action(tmp_path, "install", confirm="false")  # type: ignore[arg-type]
+    assert not (tmp_path / "physical-ios").exists()

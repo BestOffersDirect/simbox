@@ -24,6 +24,9 @@ from simbox.errors import FabricError, SimboxError
 from simbox.fabric.ios import bridge
 from simbox.fabric.ios.ipa import MAX_IPA, inspect_ipa, private_root, validate_identity
 
+_TRUST = ("usb", "lockdown", "paired", "target", "ios")
+_LAUNCH = ("developer", "tunnel", "rsd", "app_service", "stdio", "launch")
+
 
 def _invoke(python: Path, work: Path, req: dict[str, Any]) -> dict[str, Any]:
     if not sys.platform.startswith("linux"):
@@ -75,19 +78,13 @@ def _probe_receipt(
 ) -> dict[str, Any]:
     """Publish only allowlisted observations. An advertisement is never execution."""
     stage = report["stage"]
-    trusted = all(report.get(k) for k in ("usb", "lockdown", "paired", "target", "ios"))
+    trusted = all(report.get(k) for k in _TRUST)
     if stage not in ("done", "developer", "proxy", "locked", "tunnel", "rsd", "services") or any(
         report.get(k) for k in ("attempted", "installed", "verified")
     ):
         trusted = False
     can_install = trusted and bool(report.get("proxy") and report.get("unlocked"))
-    can_run = (
-        can_install
-        and stage == "done"
-        and all(
-            report.get(k) for k in ("developer", "tunnel", "rsd", "app_service", "stdio", "launch")
-        )
-    )
+    can_run = can_install and stage == "done" and all(report.get(k) for k in _LAUNCH)
     if stage == "done" and not can_run:
         stage = "bridge"
         trusted = can_install = False
@@ -154,6 +151,8 @@ def device_action(
     dry_run: bool = False,
     require_probe_revision: bool = False,
 ) -> dict[str, Any]:
+    if any(type(flag) is not bool for flag in (confirm, pin, dry_run, require_probe_revision)):
+        raise FabricError("Expected explicit boolean USB options")
     if action not in ("probe", "install", "manual", "run"):
         raise FabricError("Unknown USB action")
     if action == "probe" and (ipa is not None or dry_run or confirm):
@@ -208,7 +207,7 @@ def device_action(
             if action == "probe":
                 return _probe_receipt(receipt, report, target, pin)
             stage = report["stage"]
-            if not all(report.get(k) for k in ("target", "paired", "ios", "proxy")):
+            if not all(report.get(k) for k in (*_TRUST, "proxy")):
                 raise FabricError(bridge.STAGES.get(stage, "Incomplete USB attestation"))
             receipt.update(
                 ios=report["ios"],
@@ -229,6 +228,7 @@ def device_action(
                 report["target"] != req["target"]
                 or not report.get("unlocked")
                 or (verified and not report.get("developer"))
+                or (action == "run" and not all(report.get(k) for k in _LAUNCH))
                 or not report.get("installed")
                 or report.get("verified", False) != verified
                 or not report.get("attempted")

@@ -22,7 +22,7 @@ public final class Probe extends Activity {
         } catch (IOException e) {
             throw new IllegalStateException("Missing build revision", e);
         }
-        setContentView(new View(this) {
+        View probe = new View(this) {
             final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
             @Override protected void onDraw(Canvas canvas) {
                 float w = getWidth(), h = getHeight();
@@ -41,6 +41,9 @@ public final class Probe extends Activity {
                     }
                 }
             }
-        });
+        };
+        probe.setContentDescription("Simbox Probe revision " + revision);
+        probe.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        setContentView(probe);
     }
 }
