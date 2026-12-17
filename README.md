@@ -25,7 +25,7 @@ Simbox handles scheduling, device lifecycle and evidence. [x86sim](https://githu
 
 ## Install
 
-For this 0.2.0 candidate, run the following from the root of your Simbox checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12 or newer. The published 0.1.1 package lacks the workflow commands below.
+For this 0.1.2 candidate, run the following from the root of your Simbox checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12 or newer. The published 0.1.1 package lacks the workflow commands below.
 
 ```bash
 uv tool install .
