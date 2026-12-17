@@ -29,7 +29,7 @@ Your Linux distribution protects its own Python. Use `uv tool install simbox` or
 ### Setup is waiting for "Apple simulator parts"
 
 simbox needs your copy of Xcode. Download `Xcode.xip` as described in
-[Getting started](getting-started.md#3-download-xcode), then:
+[Getting started](getting-started.md#2-download-xcode), then:
 
 ```bash
 simbox setup --xcode /path/to/Xcode.xip

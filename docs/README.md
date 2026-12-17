@@ -1,10 +1,10 @@
 # simbox documentation
 
-**New here?** Read [Getting started](getting-started.md).
+Start with an [offline project check](getting-started.md), then [build once, compare and replay](../examples/linux-mac/README.md) across Linux and a paired Mac.
 
 | Guide | Read it to |
 | --- | --- |
-| [Getting started](getting-started.md) | Go from nothing to a running iPhone, step by step. |
+| [Getting started](getting-started.md) | Check a workflow locally and optionally set up a Linux simulator. |
 | [Simulators](simulators.md) | Use iPad, Watch, TV, and foldable devices; tap, type, and automate. |
 | [Building apps](building-apps.md) | Build, test, debug, and ship apps. |
 | [macOS VMs](macos-vms.md) | Run full macOS 26 or 27. |

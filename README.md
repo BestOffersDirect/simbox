@@ -2,7 +2,7 @@
 
 # simbox
 
-**Run iPhone, iPad, Apple Watch, and Apple TV simulators on Linux.**
+**Build once, compare mobile apps across Linux and a team Mac, and replay failures.**
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/simbox?style=flat&color=2952ff)](https://pypi.org/project/simbox/)
@@ -13,14 +13,11 @@
 
 </div>
 
-simbox is an open-source command-line tool that:
+Describe your devices, build commands and routing rules in `simbox.toml`. Simbox runs each step on an eligible machine, verifies the app by SHA-256 and saves screenshots and differences in a portable trace. You can also run Android APK checks, export an offline HTML report or use a single Linux simulator.
 
-- **Runs Apple simulators.** Apple's own iOS, iPadOS, watchOS, tvOS, and visionOS 27.2 simulators, with GPU acceleration and no virtual machine.
-- **Builds Apple apps.** Create, build, and test SwiftUI, React Native, and Flutter apps.
-- **Runs macOS.** Full macOS 26 and 27 virtual machines, for when you need real Xcode.
-- **Connects your machines.** Describe devices and tests in one `simbox.toml`, and run them across Linux hosts and your team's Macs.
+The [Linux and Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) builds an iOS Simulator app on a paired Mac, compares the same artifact on Linux and replays the comparison without rebuilding. Its loopback test uses fixture devices and a stand-in for Xcode. Live Mac validation is pending.
 
-It is built on [x86sim](https://github.com/x86sim/x86sim) (simulators), [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and [QEMU](https://www.qemu.org/) (macOS VMs), and [xtool](https://github.com/xtool-org/xtool) and [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev) (app builds).
+Simbox handles scheduling, device lifecycle and evidence. [x86sim](https://github.com/x86sim/x86sim) runs Apple simulators on x86_64 Linux. [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and [QEMU](https://www.qemu.org/) power the macOS VM path. The Linux build tools use [xtool](https://github.com/xtool-org/xtool) and draw on [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev).
 
 > **Before you download simbox**
 >
@@ -28,15 +25,36 @@ It is built on [x86sim](https://github.com/x86sim/x86sim) (simulators), [reims-v
 
 ## Install
 
+For this 0.2.0 candidate, run the following from the root of your Simbox checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12 or newer. The published 0.1.1 package lacks the workflow commands below.
+
 ```bash
-uv tool install simbox
+uv tool install .
 ```
 
-`pipx install simbox` works too. Don't have uv? [Install it](https://docs.astral.sh/uv/getting-started/installation/) with one command; it also fetches a suitable Python if yours is too old.
+## Quickstart
 
-The commands on this page need a release newer than 0.2.0. Until it is out, install the current code with `uv tool install git+https://github.com/anshpay/simbox`.
+Run your first workflow in an empty directory. It needs no console, device, credentials or Apple downloads.
 
-**You need:**
+```bash
+mkdir simbox-demo
+cd simbox-demo
+simbox fabric init
+simbox fabric validate
+simbox workflow list
+simbox workflow run verify-pr
+```
+
+The generated `verify-pr` checks project references and expands the sweep into **48 planned cases**. It runs offline. Use `simbox verify` with an app and eligible devices for a live comparison. Existing projects with a `kind = "verify"` step still use that dedicated command.
+
+| Next step | What you need |
+| --- | --- |
+| [Build once and replay on Linux and Mac](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) | A self-hosted console, an opted-in Mac worker and a Linux runtime, or run the fixture test on one machine. |
+| [Run a named test or visual sweep](#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up) | A compatible test workspace or simulator app. Android verification and sweeps take APKs. |
+| [Choose a driver](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Check the operations and hardware each driver supports. Signing, archiving, releasing, Kotlin/Native linking and Xcode asset compilation require Apple hardware. |
+
+Tart manages VM lifecycle. Paired iPhones support installation and launch but lack driver screenshots. The native Mac driver lacks accessibility tree capture, and Linux x86sim lacks appearance, locale and Dynamic Type controls. Review driver support before selecting sweep axes.
+
+## Optional Linux simulator setup
 
 | | For simulators |
 | --- | --- |
@@ -45,7 +63,7 @@ The commands on this page need a release newer than 0.2.0. Until it is out, inst
 | Free disk | About 40 GB while installing iOS, less for Apple Watch and Apple TV. |
 | Xcode | The `Xcode.xip` file from [Apple's download page](https://developer.apple.com/download/all/) (free Apple ID). simbox extracts a few parts Apple doesn't ship separately. |
 
-## Quickstart
+Use the guided setup on an authorized host.
 
 ```bash
 simbox setup --xcode ~/Downloads/Xcode.xip   # install everything (asks before it downloads)
@@ -84,7 +102,7 @@ Everything else, from Face ID to network mocking to TestFlight uploads, is in th
 
 | Guide | Read it to |
 | --- | --- |
-| [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) | Go from nothing to a running iPhone, step by step. |
+| [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) | Run an offline workflow, then choose a backend. |
 | [Simulators](https://github.com/anshpay/simbox/blob/main/docs/simulators.md) | Use iPad, Watch, TV, and foldable devices; tap, type, and automate. |
 | [Building apps](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md) | Build, test, debug, and ship apps. |
 | [macOS VMs](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) | Run full macOS 26 or 27. |
@@ -147,8 +165,7 @@ preferred_backends = ["linux-x86sim", "mac-native"]
 ```
 
 ```bash
-# Skip init if you saved the example above.
-simbox fabric init
+# Run from the project containing the spec above.
 simbox fabric validate
 simbox doctor
 simbox fabric nodes
@@ -169,7 +186,7 @@ simbox fabric artifact verify "$ARTIFACT_ID"
 simbox down
 ```
 
-From your Swift workspace, list and run the named test. For the sweep, supply your simulator app and its bundle ID. The HTML report opens offline.
+From your Swift workspace, list and run the named test. For the foldable sweep, supply your simulator app and its bundle ID. Select only axes the driver supports. On x86sim, remove the appearances line before running the posture sweep. The HTML report opens offline.
 
 ```bash
 simbox workflow list

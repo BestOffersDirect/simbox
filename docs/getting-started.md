@@ -1,13 +1,38 @@
 # Getting started
 
-This guide takes you from nothing to an iPhone running on your Linux desktop. Most of the time is
-spent on two large downloads: Xcode, and Apple's iOS runtime (about 8 GB).
+## Run an offline workflow
+
+From a checkout of this 0.2.0 candidate, install the CLI with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Use Python 3.12 or newer. The older 0.1.1 release lacks these commands.
+
+```bash
+uv tool install .
+mkdir simbox-demo
+cd simbox-demo
+simbox fabric init
+simbox fabric validate
+simbox workflow list
+simbox workflow run verify-pr --json
+```
+
+Look for `"ok": true` and the planned case count in `sweep_cases`. The generated project has
+48 cases, or 8 if you initialize with `--no-duo`. This preflight checks references and expands
+the matrix locally. It never boots devices, executes project commands or downloads Apple tools.
+
+For a real comparison, follow [Build once on a Mac and compare on Linux](../examples/linux-mac/README.md).
+You can also run that example with fixture devices on a single development machine. For Android,
+check [driver capabilities](PARITY.md) before selecting APK verification or a visual sweep.
+
+## Optional Linux simulator setup
+
+The steps below set up an iPhone on a Linux desktop. Budget time for two large downloads,
+Xcode and the iOS runtime.
 
 > **Read this first.** Apple's terms limit Xcode, its SDKs, and its simulators to Apple computers
 > running macOS, even for local testing. Breaking them can put your app and your team's developer
 > membership at risk. See [Apple licensing risks](../NOTICE.md#apple-licensing-risks).
 
-## 1. Check what you need
+### 1. Check what you need
 
 - A 64-bit Intel or AMD computer running Linux. ARM64 Linux can't run the simulators, but it can
   run [macOS VMs](macos-vms.md).
@@ -15,21 +40,10 @@ spent on two large downloads: Xcode, and Apple's iOS runtime (about 8 GB).
 - At least 3 GB of free memory for each running simulator.
 - A GPU with Vulkan drivers is strongly recommended. Without one, the CPU does the drawing.
 
-simbox doesn't need a Mac, root access, or a paid Apple developer account.
-
-## 2. Install simbox
-
-```bash
-uv tool install simbox
-```
-
-If you use pipx, run `pipx install simbox` instead. To update later, run `uv tool upgrade simbox`
-or `pipx upgrade simbox`.
-
 If your shell then says `simbox: command not found`, run `uv tool update-shell` (or
 `pipx ensurepath`) and open a new terminal.
 
-## 3. Download Xcode
+### 2. Download Xcode
 
 Apple's simulators need a few files that only come inside Xcode. simbox doesn't include them, so
 you supply your own copy.
@@ -40,7 +54,7 @@ you supply your own copy.
 simbox looks for `Xcode*.xip` in your `Downloads` folder and in the current folder. If yours is
 somewhere else, pass its location with `--xcode`.
 
-## 4. Set up
+### 3. Set up
 
 See what is missing first, if you like. This changes nothing:
 
@@ -65,7 +79,7 @@ It shows the plan and asks before starting. It then:
 If something stops it halfway, fix the problem and run `simbox setup` again. Finished steps are
 skipped.
 
-## 5. Start it
+### 4. Start it
 
 ```bash
 simbox start
