@@ -1,0 +1,33 @@
+schema_version = 1
+
+[project]
+name = "linux-mac"
+
+[policy]
+require_apple_hardware_for = ["build"]
+
+[nodes.local-linux-x86sim]
+backend = "linux-x86sim"
+
+[nodes.team-mac]
+backend = "mac-native"
+
+[devices.compare]
+platform = "ios"
+preset = "iPhone 18 Pro"
+runtime = "27.2"
+
+[workflows.build-app]
+kind = "build"
+device = "compare"
+preferred_backends = ["mac-native"]
+command = [
+    "xcodebuild", "-scheme", "Demo", "-configuration", "Debug",
+    "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", ".simbox/DerivedData",
+    "ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO", "build",
+]
+
+[sweeps.visual]
+devices = ["compare"]
+appearances = ["light", "dark"]
+max_diff_ratio = 0.02

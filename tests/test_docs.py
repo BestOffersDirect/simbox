@@ -18,7 +18,11 @@ from simbox.config import load_config
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCS = REPO_ROOT / "docs"
 REPO_URL = "https://github.com/anshpay/simbox/blob/main/"
-USER_DOCS = [REPO_ROOT / "README.md", *sorted(DOCS.glob("*.md"))]
+USER_DOCS = [
+    REPO_ROOT / "README.md",
+    REPO_ROOT / "examples/linux-mac/README.md",
+    *sorted(DOCS.glob("*.md")),
+]
 
 _FENCE_RE = re.compile(r"^[ ]*```bash\n(.*?)^[ ]*```", re.MULTILINE | re.DOTALL)
 _LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
