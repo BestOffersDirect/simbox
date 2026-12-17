@@ -1836,6 +1836,12 @@ def execute_mesh_job(
                     error_type="FabricError",
                 )
             if rel_out_art is not None:
+                if params.get("expected_source_rev") is not None:
+                    # Pin the full pre-build HEAD even for abbreviated requests.
+                    # Generated outputs may themselves be untracked.
+                    _verify_exec_root_git_rev(
+                        resolved_root, expected_rev=actual_rev, allow_dirty=True
+                    )
                 resolved_out = _resolve_contained_path(resolved_root, rel_out_art, must_exist=True)
                 store = (
                     ArtifactStore(paths)
