@@ -181,6 +181,7 @@ class TestEnumsAndHelpers:
             "external-provider",
         }
         assert {m.value for m in StepKind} == {
+            "preflight",
             "dev-run",
             "build",
             "test",

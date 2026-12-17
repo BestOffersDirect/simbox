@@ -711,6 +711,8 @@ def _parse_workflows_section(doc: Mapping[str, Any]) -> tuple[WorkflowStepSpec, 
                 hint=f"Set kind (e.g. 'xctest', 'verify', 'build') in {section}.",
             )
         kind = _require_enum(StepKind, entry["kind"], f"{section}.kind")
+        if kind is StepKind.PREFLIGHT and set(entry) != {"kind"}:
+            raise FabricError(f"{section} offline preflight accepts only kind")
         command = (
             _parse_str_list(entry["command"], f"{section}.command") if "command" in entry else ()
         )
@@ -896,16 +898,7 @@ def validate_project_spec(spec: SimboxProjectSpec) -> list[str]:
         )
 
     for sweep in spec.sweeps:
-        empty_axes = [
-            axis_name
-            for axis_name, values in (
-                ("postures", sweep.postures),
-                ("appearances", sweep.appearances),
-                ("dynamic_types", sweep.dynamic_types),
-                ("locales", sweep.locales),
-            )
-            if not values
-        ]
+        empty_axes = sweep.empty_axes
         if empty_axes:
             warnings.append(
                 f"Sweep {sweep.name!r} has empty matrix axis/axes ({', '.join(empty_axes)}); "
@@ -1217,17 +1210,10 @@ def render_default_simbox_toml(
             "launch_budget_ms = 2500",
             "memory_budget_mb = 512",
             "",
-            "# Declarative PR verification workflow",
+            "# Validate this project and count planned sweep cases offline.",
+            "# Use simbox verify with an app and two live nodes for actual comparison.",
             "[workflows.verify-pr]",
-            'kind = "verify"',
-            'device = "iphone18"',
-            'command = ["xcodebuild", "test-without-building"]',
-            (
-                'preferred_backends = ["linux-x86sim", "mac-native"]'
-                if include_mac_node
-                else 'preferred_backends = ["linux-x86sim"]'
-            ),
-            "timeout_seconds = 300",
+            'kind = "preflight"',
             "",
         ]
     )

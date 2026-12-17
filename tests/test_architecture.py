@@ -39,6 +39,7 @@ _PACKAGE_LAYERS: dict[str, int] = {
     "simbox.turbo": 4,
     "simbox.fabric": 5,
     "simbox.doctor": 6,
+    "simbox.quickstart": 6,
     "simbox.deploy": 6,
     "simbox.smoke": 6,
     "simbox.benchmark": 6,

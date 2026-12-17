@@ -96,6 +96,7 @@ class HardwareProvenance(StrEnum):
 class StepKind(StrEnum):
     """Canonical execution fabric workflow step kinds."""
 
+    PREFLIGHT = "preflight"
     DEV_RUN = "dev-run"
     BUILD = "build"
     TEST = "test"
@@ -953,6 +954,20 @@ class SweepAxisSpec:
         if self.memory_budget_mb is not None:
             _validate_int(self.memory_budget_mb, "SweepAxisSpec.memory_budget_mb", minimum=1)
 
+    @property
+    def empty_axes(self) -> tuple[str, ...]:
+        """Return empty matrix axes. An omitted device list selects the project devices."""
+        return tuple(
+            name
+            for name, values in (
+                ("postures", self.postures),
+                ("appearances", self.appearances),
+                ("dynamic_types", self.dynamic_types),
+                ("locales", self.locales),
+            )
+            if not values
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -1032,6 +1047,10 @@ class WorkflowStepSpec:
     def __post_init__(self) -> None:
         validate_fabric_slug(self.name, "WorkflowStepSpec.name")
         _require_enum(StepKind, self.kind, "WorkflowStepSpec.kind")
+        if self.kind is StepKind.PREFLIGHT and (
+            self.command or self.device or self.preferred_backends or self.required_labels
+        ):
+            raise FabricError("Offline preflight workflows cannot specify commands or placement")
         for idx, arg in enumerate(_require_tuple(self.command, "WorkflowStepSpec.command")):
             _validate_str(
                 arg,

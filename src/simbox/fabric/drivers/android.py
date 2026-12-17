@@ -5661,7 +5661,9 @@ class AndroidDriver:
                 adb_bin, clean_name, sdk_root=primary_sdk_root
             )
             proc = self._run_cmd(
-                [str(adb_bin), "-s", serial, "install", "-r", "--", str(resolved_apk)],
+                # adb forwards -- to pm before its own -S size argument. The validated
+                # absolute path cannot be interpreted as an option.
+                [str(adb_bin), "-s", serial, "install", "-r", str(resolved_apk)],
                 timeout=clean_timeout,
                 sdk_root=primary_sdk_root,
             )

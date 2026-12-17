@@ -351,6 +351,13 @@ run_with_timeout() {
   local flag_file="${TIMEOUT_WORK_DIR}/flag.${TIMEOUT_SEQ}"
   TIMEOUT_FLAG_TMP="$flag_file"
 
+  # Defer HUP/INT/TERM across background spawns so neither $cmd_pid nor
+  # $wd_pid can be orphaned if a signal lands before PID registration.
+  PENDING_SIGNAL=0
+  trap 'PENDING_SIGNAL=129' HUP
+  trap 'PENDING_SIGNAL=130' INT
+  trap 'PENDING_SIGNAL=143' TERM
+
   "$@" &
   local cmd_pid=$!
   TIMEOUT_CMD_PID="$cmd_pid"
@@ -432,6 +439,14 @@ run_with_timeout() {
   ) </dev/null >/dev/null 2>&1 &
   local wd_pid=$!
   TIMEOUT_WD_PID="$wd_pid"
+
+  install_signal_traps
+  if [[ "$PENDING_SIGNAL" -ne 0 ]]; then
+    local sig_exit="$PENDING_SIGNAL"
+    PENDING_SIGNAL=0
+    cleanup_temps
+    exit "$sig_exit"
+  fi
 
   local cmd_rc=0
   wait "$cmd_pid" || cmd_rc=$?
@@ -655,7 +670,7 @@ is_defaults_absence_error() {
   if [[ -z "$msg" ]]; then
     return 1
   fi
-  printf '%s\n' "$msg" | LC_ALL=C grep -Eiq '(domain/default pair of .*does not exist|domain[[:space:]]+[^[:space:]].*(does not exist|not found))'
+  LC_ALL=C grep -Eiq '(domain/default pair of .*does not exist|domain[[:space:]]+[^[:space:]].*(does not exist|not found))' <<<"$msg"
 }
 
 read_user_default_bool() {
@@ -1413,7 +1428,7 @@ is_simbox_managed_sshd_dropin() {
     case "$trimmed" in
       \#*) continue ;;
     esac
-    if ! printf '%s\n' "$trimmed" | LC_ALL=C grep -Eiq '^(MaxSessions|MaxStartups|UseDNS)([[:space:]]+|=)[[:graph:]]+([[:space:]]*(#.*)?)?$'; then
+    if ! LC_ALL=C grep -Eiq '^(MaxSessions|MaxStartups|UseDNS)([[:space:]]+|=)[[:graph:]]+([[:space:]]*(#.*)?)?$' <<<"$trimmed"; then
       return 1
     fi
   done <<EOF
@@ -1569,7 +1584,7 @@ EOF
     local eff_max=""
     eff_out="$(exec_privileged "$sshd_bin" -T -f "$sshd_conf" -C "user=${target_user},host=localhost,addr=127.0.0.1" 2>/dev/null)" || eff_rc=$?
     if [[ "$eff_rc" -eq 0 && -n "$eff_out" ]]; then
-      eff_max="$(printf '%s\n' "$eff_out" | tr -d '\r' | LC_ALL=C grep -Eim 1 '^[[:space:]]*maxsessions[[:space:]]+[0-9]+[[:space:]]*$' | LC_ALL=C awk '{print $2}' || true)"
+      eff_max="$(printf '%s\n' "$eff_out" | tr -d '\r' | LC_ALL=C grep -Ei '^[[:space:]]*maxsessions[[:space:]]+[0-9]+[[:space:]]*$' | LC_ALL=C awk 'NR == 1 {print $2}' || true)"
     fi
 
     cleanup_sshd_temps

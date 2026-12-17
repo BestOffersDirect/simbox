@@ -16,6 +16,11 @@ from simbox.cli.dev import handle_dev_command, register_dev_parsers
 from simbox.cli.doctor import handle_doctor_command, register_doctor_parser
 from simbox.cli.drivers import handle_drivers_command, register_drivers_parsers
 from simbox.cli.engine import handle_engine_command, register_engine_parsers
+from simbox.cli.everyday import (
+    EVERYDAY_COMMANDS,
+    handle_everyday_command,
+    register_everyday_parsers,
+)
 from simbox.cli.fabric import (
     handle_fabric_command,
     handle_topology_command,
@@ -48,10 +53,7 @@ from simbox.logging_setup import configure_logging
 from simbox.paths import SimboxPaths
 
 _CLI_DESCRIPTION = (
-    "Open-source Linux-native orchestrator for zero-VM Apple 27.2 Simulators "
-    "(iOS, iPadOS, watchOS, tvOS, visionOS, foldable iPhone Duo via x86sim), "
-    "Mac-free Swift/xtool/XCTest dev loops, and instant-on macOS 26 & 27 KVM/TCG VMs "
-    "(reims-vgpu + QEMU/QMP)."
+    "Run mobile workflows across Linux, team-owned Macs and Android with one simbox.toml."
 )
 
 _APPLE_NOTICE = (
@@ -62,11 +64,25 @@ _APPLE_NOTICE = (
     "https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks"
 )
 
-_CLI_EPILOG = (
-    _APPLE_NOTICE + " "
-    "Exit codes: 0=ok, 1=error, 2=usage. "
-    "Set SIMBOX_STRUCTURED_EXIT_CODES=1 for granular codes "
-    "(3=host readiness/doctor, 4=missing/broken engine, 5=guest/simulator)."
+_CLI_EPILOG = f"""\
+Start offline with 'simbox fabric init' and 'simbox workflow run verify-pr'.
+Run 'simbox <command> --help' for details on any command.
+
+{_APPLE_NOTICE}
+
+Exit codes: 0=ok, 1=error, 2=usage. Set SIMBOX_STRUCTURED_EXIT_CODES=1 for
+3=host not ready, 4=missing engine, 5=guest or simulator error."""
+
+COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Project workflows",
+        ("fabric", "workflow", "build", "test", "verify", "replay", "sweep", "state", "up", "down"),
+    ),
+    ("Everyday commands", EVERYDAY_COMMANDS),
+    ("Simulators and apps, in full", ("native", "dev", "turbo")),
+    ("macOS virtual machines", ("vm", "snapshot", "iphone", "profiles", "drivers")),
+    ("Other machines and tools", ("serve", "join", "mesh", "interop")),
+    ("This machine", ("doctor", "engine", "host", "completion", "version")),
 )
 
 
@@ -170,8 +186,37 @@ class _SimboxArgumentParser(argparse.ArgumentParser):
         return super().parse_known_args(args, namespace)
 
 
+class _RootParser(_SimboxArgumentParser):
+    """Root parser whose help lists commands by purpose instead of one flat block."""
+
+    def format_help(self) -> str:
+        helps: dict[str, str] = {}
+        for action in self._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                helps = {choice.dest: choice.help or "" for choice in action._choices_actions}
+        lines = ["usage: simbox <command> [options]", "", _CLI_DESCRIPTION]
+        for title, names in COMMAND_GROUPS:
+            lines.extend(["", f"{title}:"])
+            lines.extend(f"  {name:<12} {helps[name]}" for name in names)
+        lines.extend(
+            [
+                "",
+                "Global options (before the command):",
+                "  -h, --help     Show this help.",
+                "  -V, --version  Show the version.",
+                "  -v, --verbose  Show more log output (-vv for debug).",
+                "  -q, --quiet    Only show errors.",
+                "  --debug        Same as -vv.",
+                "",
+                _CLI_EPILOG,
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser: argparse.ArgumentParser = _SimboxArgumentParser(
+    parser: argparse.ArgumentParser = _RootParser(
         prog="simbox",
         description=_CLI_DESCRIPTION,
         epilog=_CLI_EPILOG,
@@ -180,8 +225,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_verbosity_flags(parser)
 
     json_parent = make_json_parent()
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser_class: type[argparse.ArgumentParser] = _SimboxArgumentParser
+    subparsers = parser.add_subparsers(dest="command", prog="simbox", parser_class=parser_class)
 
+    register_everyday_parsers(subparsers, json_parent)
     subparsers.add_parser("version", help="Print simbox version.")
     register_completion_parser(subparsers)
     register_doctor_parser(subparsers, json_parent)
@@ -238,6 +285,9 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     paths = SimboxPaths()
     config = load_config()
     structured = _use_structured_exit_codes()
+
+    if args.command in EVERYDAY_COMMANDS:
+        return handle_everyday_command(paths, args, config=config)
 
     if args.command == "host":
         return handle_host_command(paths, args, config=config)
@@ -348,6 +398,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             _JSON_USAGE_ERRORS.reset(token)
 
+        if args.command is None:
+            parser.print_help()
+            return int(ExitCode.OK)
         want_json = bool(getattr(args, "json", False))
         structured_rc = _use_structured_exit_codes()
 

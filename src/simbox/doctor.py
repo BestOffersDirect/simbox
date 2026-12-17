@@ -16,8 +16,11 @@ from typing import Any
 from simbox.core.fs import MAX_TOML_BYTES, read_bounded_regular_bytes
 from simbox.core.host import (
     detect_btrfs_nocomp,
+    is_hardware_vulkan_gpu,
     is_software_vulkan_gpu,
+    lookup_mount_fstype,
     parse_mount_fstype,
+    parse_mounts_table,
     parse_vulkaninfo_summary,
     read_host_cpuinfo_flags,
 )
@@ -34,10 +37,20 @@ from simbox.paths import (
     reims_config_dir,
     reims_data_dir,
 )
-from simbox.profiles import Architecture, VmProfile, get_profile, recommend_resources
+from simbox.profiles import (
+    Accelerator,
+    Architecture,
+    VmProfile,
+    get_profile,
+    recommend_resources,
+)
 
 MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
 DEFAULT_MIN_FREE_GB = 80
+# Checks that only matter for `simbox vm`; simulators run without any of them.
+VM_ONLY_CHECKS: frozenset[str] = frozenset(
+    {"kernel", "kvm", "host_libs", "engine", "kvm_tuning", "vm_storage", "arm64_tcg"}
+)
 COW_REFLINK_FSTYPES: frozenset[str] = frozenset({"btrfs", "xfs"})
 
 _DEV_KVM = Path("/dev/kvm")
@@ -355,30 +368,45 @@ def _check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:
             (),
         )
 
-    gpus = parse_vulkaninfo_summary(proc.stdout)
-    if not gpus:
+    if proc.returncode != 0:
         stderr_snippet = proc.stderr.strip().splitlines()[:3]
-        detail = " | ".join(stderr_snippet)
-        if proc.returncode != 0:
-            summary = f"vulkaninfo --summary failed (exit {proc.returncode})"
-            detail = detail or f"vulkaninfo exited with status {proc.returncode}."
-        else:
-            summary = "No Vulkan GPUs detected"
-            detail = detail or "vulkaninfo returned no devices."
+        detail = " | ".join(stderr_snippet) or f"vulkaninfo exited with status {proc.returncode}."
         return (
             CheckResult(
                 name="vulkan",
                 severity=Severity.FAIL,
-                summary=summary,
+                summary=f"vulkaninfo --summary failed (exit {proc.returncode})",
                 detail=detail,
                 fix_hint="Install Vulkan GPU drivers (e.g. vulkan-radeon / vulkan-intel / nvidia).",
             ),
             (),
         )
 
-    hw_gpus = [gpu for gpu in gpus if not _is_software_vulkan_gpu(gpu)]
+    gpus = parse_vulkaninfo_summary(proc.stdout)
+    if not gpus:
+        stderr_snippet = proc.stderr.strip().splitlines()[:3]
+        detail = " | ".join(stderr_snippet) or "vulkaninfo returned no devices."
+        return (
+            CheckResult(
+                name="vulkan",
+                severity=Severity.FAIL,
+                summary="No Vulkan GPUs detected",
+                detail=detail,
+                fix_hint="Install Vulkan GPU drivers (e.g. vulkan-radeon / vulkan-intel / nvidia).",
+            ),
+            (),
+        )
+
+    hw_gpus = [gpu for gpu in gpus if is_hardware_vulkan_gpu(gpu)]
     if hw_gpus:
-        primary = hw_gpus[0]
+        primary = next(
+            (
+                gpu
+                for gpu in hw_gpus
+                if gpu.get("device_type") == "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
+            ),
+            hw_gpus[0],
+        )
         name = primary.get("device_name", "Unknown GPU")
         driver = primary.get("driver_name", "unknown")
         api = primary.get("api_version", "unknown")
@@ -392,13 +420,32 @@ def _check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:
             tuple(gpus),
         )
 
-    names = ", ".join(gpu.get("device_name", "unknown") for gpu in gpus)
+    sw_gpus = [gpu for gpu in gpus if _is_software_vulkan_gpu(gpu)]
+    if sw_gpus:
+        names = ", ".join(gpu.get("device_name", "unknown") for gpu in sw_gpus)
+        return (
+            CheckResult(
+                name="vulkan",
+                severity=Severity.WARN,
+                summary=f"Only software Vulkan renderer detected ({names})",
+                detail="Hardware Vulkan GPU acceleration is strongly recommended for Metal vGPU.",
+                fix_hint=(
+                    "Install hardware Vulkan ICD drivers "
+                    "(e.g. nvidia, vulkan-radeon / mesa-vulkan-drivers, or vulkan-intel)."
+                ),
+            ),
+            tuple(gpus),
+        )
+
+    names = ", ".join(gpu.get("device_name", "").strip() or "unknown" for gpu in gpus)
     return (
         CheckResult(
             name="vulkan",
             severity=Severity.WARN,
-            summary=f"Only software Vulkan renderer detected ({names})",
-            detail="Hardware Vulkan GPU acceleration is strongly recommended for Metal vGPU.",
+            summary=f"No recognized hardware Vulkan GPU detected ({names})",
+            detail=(
+                "Detected Vulkan device(s) did not report a recognized hardware GPU type and name."
+            ),
             fix_hint=(
                 "Install hardware Vulkan ICD drivers "
                 "(e.g. nvidia, vulkan-radeon / mesa-vulkan-drivers, or vulkan-intel)."
@@ -1168,6 +1215,7 @@ def _check_vm_storage() -> CheckResult:
             summary="Mount table unavailable; skipped btrfs VM disk compression check",
         )
 
+    mounts_table = parse_mounts_table(mounts_text)
     unoptimized: list[tuple[str, str | None]] = []
     unverified_btrfs: list[tuple[str, str | None]] = []
     confirmed_nocomp = 0
@@ -1205,7 +1253,7 @@ def _check_vm_storage() -> CheckResult:
         if not disk_p.is_absolute() and not resolved_disk.is_relative_to(entry):
             continue
 
-        fstype = parse_mount_fstype(mounts_text, resolved_disk)
+        fstype = lookup_mount_fstype(mounts_table, resolved_disk)
         if fstype != "btrfs":
             continue
 
@@ -1865,6 +1913,21 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         "Enable SVM/VT-x in BIOS and add your user to the 'kvm' group "
         "(sudo usermod -aG kvm $USER).",
     )
+    if (
+        profile is not None
+        and profile.accelerator is Accelerator.TCG
+        and kvm_check.severity is Severity.FAIL
+    ):
+        kvm_check = CheckResult(
+            name=kvm_check.name,
+            severity=Severity.WARN,
+            summary=f"{kvm_check.summary} (not required for TCG profile {profile.name})",
+            detail=(
+                f"Profile {profile.name!r} uses TCG emulation and does not require {_DEV_KVM}. "
+                f"{kvm_check.detail}"
+            ).strip(),
+            fix_hint=kvm_check.fix_hint,
+        )
     udmabuf_check = _check_device_rw(
         "udmabuf",
         _DEV_UDMABUF,
@@ -1970,6 +2033,10 @@ def format_doctor_report(report: DoctorReport) -> str:
     if not report.ok:
         fail_count = sum(1 for c in report.checks if c.severity is Severity.FAIL)
         lines.append(f"Result: FAILED ({fail_count} blocking check(s))")
+        if all(c.name in VM_ONLY_CHECKS for c in report.checks if c.severity is Severity.FAIL):
+            lines.append(
+                "Only macOS VMs (simbox vm) are affected. Run 'simbox status' to check simulators."
+            )
     elif report.has_warnings:
         warn_count = sum(1 for c in report.checks if c.severity is Severity.WARN)
         lines.append(f"Result: READY WITH WARNINGS ({warn_count} warning(s))")

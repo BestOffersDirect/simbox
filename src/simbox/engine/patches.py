@@ -18,8 +18,16 @@ from simbox.engine.models import (
 )
 from simbox.errors import EngineInstallError
 
-_CASE_ARM_BODY_RE = r"(?:(?!;;|;&|^[ \t]*esac(?:\s|;|#|$)).)*?"
-_MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
+_MARCH_FLAG_RE = re.compile(r"(?:^|[ \t\r\n])-march=([^ \t\r\n]+)")
+_COMPILER_FLAG_OPTIONS = frozenset({"--extra-cflags", "--extra-cxxflags", "--extra-objcflags"})
+_COMPILER_FLAG_PREFIXES: tuple[str, ...] = (
+    "--extra-cflags=",
+    "--extra-cxxflags=",
+    "--extra-objcflags=",
+    "CFLAGS=",
+    "CXXFLAGS=",
+    "OBJCFLAGS=",
+)
 _RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target[-_]cpu=")
 _TARGET_CPU_PREFIXES: tuple[str, ...] = ("target-cpu=", "target_cpu=")
 _COMBINED_TARGET_CPU_PREFIXES: tuple[str, ...] = (
@@ -342,57 +350,148 @@ def _decode_ansi_c_escape(text: str, pos: int) -> tuple[str, int]:
 
 
 def _advance_nested_case_word(
-    nested: list[tuple[str, list[str], bool, bool]],
+    nested: list[tuple[str, list[str], bool, str, bool]],
     kw: str | None,
 ) -> None:
     """Update nested ``case`` clause state after finishing one word inside ``$(...)``."""
-    enclosing_q, case_stack, cmd_pos, is_arith = nested[-1]
-    if is_arith:
+    enclosing_q, case_stack, cmd_pos, kind, after_time = nested[-1]
+    if kind != "cmd":
         return
     if case_stack:
         state = case_stack[-1]
         if state == "word":
             case_stack[-1] = "in"
             cmd_pos = False
+            after_time = False
         elif state == "in":
             if kw == "in":
                 case_stack[-1] = "pattern"
             cmd_pos = False
+            after_time = False
         elif state == "pattern":
             if kw == "esac":
                 case_stack.pop()
                 cmd_pos = False
+                after_time = False
         elif state == "body":
             if cmd_pos and kw == "esac":
                 case_stack.pop()
                 cmd_pos = False
+                after_time = False
             elif cmd_pos and kw == "case":
                 case_stack.append("word")
                 cmd_pos = False
+                after_time = False
+            elif cmd_pos and kw == "time":
+                cmd_pos = True
+                after_time = True
+            elif cmd_pos and after_time and kw in ("-p", "--"):
+                cmd_pos = True
+                after_time = kw == "-p"
             elif cmd_pos and kw in _CMD_PREFIX_KEYWORDS:
                 cmd_pos = True
+                after_time = False
             else:
                 cmd_pos = False
+                after_time = False
     elif cmd_pos and kw == "case":
         case_stack.append("word")
         cmd_pos = False
+        after_time = False
+    elif cmd_pos and kw == "time":
+        cmd_pos = True
+        after_time = True
+    elif cmd_pos and after_time and kw in ("-p", "--"):
+        cmd_pos = True
+        after_time = kw == "-p"
     elif cmd_pos and kw in _CMD_PREFIX_KEYWORDS:
         cmd_pos = True
+        after_time = False
     else:
         cmd_pos = False
-    nested[-1] = (enclosing_q, case_stack, cmd_pos, False)
+        after_time = False
+    nested[-1] = (enclosing_q, case_stack, cmd_pos, kind, after_time)
+
+
+def _handle_nested_case_terminator(
+    nested: list[tuple[str, list[str], bool, str, bool]],
+    text: str,
+    pos: int,
+) -> int:
+    """Advance nested case state on ``;;``, ``;&``, or ``;;&`` and return token width."""
+    enclosing_q, case_stack, _, _, _ = nested[-1]
+    if case_stack and case_stack[-1] == "body":
+        case_stack[-1] = "pattern"
+        nested[-1] = (enclosing_q, case_stack, False, "cmd", False)
+    else:
+        nested[-1] = (enclosing_q, case_stack, True, "cmd", False)
+    return 3 if text.startswith(";;&", pos) else 2
+
+
+def _close_nested_paren(
+    nested: list[tuple[str, list[str], bool, str, bool]],
+) -> tuple[bool, str]:
+    """Handle ``)`` inside a nested frame; return ``(was_case_pattern, restored_quote)``."""
+    enclosing_q, case_stack, _, kind, _ = nested[-1]
+    if kind == "cmd" and case_stack and case_stack[-1] in ("pattern", "pattern_paren"):
+        case_stack[-1] = "body"
+        nested[-1] = (enclosing_q, case_stack, True, "cmd", False)
+        return True, ""
+    return False, nested.pop()[0]
+
+
+def _scan_backtick_end(text: str, start: int) -> int:
+    """Return index of the matching unescaped backtick, or ``len(text)`` if unterminated."""
+    end = start + 1
+    while end < len(text) and text[end] != "`":
+        end += 2 if text[end] == "\\" else 1
+    return end
+
+
+def _reset_nested_cmd_pos(nested: list[tuple[str, list[str], bool, str, bool]]) -> None:
+    """Reset ``cmd_pos`` to True in the top nested command frame when in a command body."""
+    enclosing_q, case_stack, _, _, _ = nested[-1]
+    if not case_stack or case_stack[-1] == "body":
+        nested[-1] = (enclosing_q, case_stack, True, "cmd", False)
+
+
+def _open_nested_paren(
+    nested: list[tuple[str, list[str], bool, str, bool]],
+    text: str,
+    pos: int,
+    top_kind: str | None,
+) -> int:
+    """Handle an unquoted ``(`` inside an existing nested frame; return advance count (0 = cmd)."""
+    if top_kind == "arith":
+        nested.append(("", [], False, "arith", False))
+        return 1
+    enclosing_q, case_stack, cmd_pos, _, _ = nested[-1]
+    if case_stack and case_stack[-1] == "pattern":
+        case_stack[-1] = "pattern_paren"
+        nested[-1] = (enclosing_q, case_stack, False, "cmd", False)
+        return 1
+    if (
+        top_kind == "cmd"
+        and cmd_pos
+        and (not case_stack or case_stack[-1] == "body")
+        and text.startswith("((", pos)
+    ):
+        nested.append(("", [], False, "arith", False))
+        nested.append(("", [], False, "arith", False))
+        return 2
+    return 0
 
 
 def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int, int, str]]]:
     """Return the exclusive array end and source spans of its top-level shell words.
 
     Substitutions are opaque to flag detection. Save the enclosing quote,
-    arithmetic-expansion flag, and nested ``case`` clause state on entry so
-    command and arithmetic substitutions follow their own Bash syntax rules.
+    frame kind (``cmd``, ``arith``, ``param``), and nested ``case`` clause state on
+    entry so command, arithmetic, and parameter expansions follow Bash syntax rules.
     """
     spans: list[tuple[int, int, str]] = []
-    # Each nested frame is (enclosing_quote, case_stack, cmd_pos, is_arith).
-    nested: list[tuple[str, list[str], bool, bool]] = []
+    # Each nested frame is (enclosing_quote, case_stack, cmd_pos, kind, after_time).
+    nested: list[tuple[str, list[str], bool, str, bool]] = []
     quote = ""
     start: int | None = None
     word: list[str] = []
@@ -412,23 +511,24 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
     i = opening + 1
     while i < len(text):
         ch = text[i]
+        top_kind = nested[-1][3] if nested else None
         if not quote:
             if not nested and text.startswith((";;", ";&"), i):
                 break
-            if nested and not nested[-1][3] and text.startswith((";;&", ";;", ";&"), i):
-                _finish_nested_word()
-                enclosing_q, case_stack, _, _ = nested[-1]
-                if case_stack and case_stack[-1] == "body":
-                    case_stack[-1] = "pattern"
-                    nested[-1] = (enclosing_q, case_stack, False, False)
-                    boundary = True
-                    i += 3 if text.startswith(";;&", i) else 2
-                    continue
-                nested[-1] = (enclosing_q, case_stack, True, False)
-                boundary = True
-                i += 3 if text.startswith(";;&", i) else 2
+            if top_kind == "param" and ch == "}":
+                quote = nested.pop()[0]
+                if nested:
+                    nested_token = None
+                    nested_word_seen = True
+                boundary = False
+                i += 1
                 continue
-            if ch in _BASH_UNQUOTED_SEPARATORS or ch == ")":
+            if top_kind == "cmd" and text.startswith((";;&", ";;", ";&"), i):
+                _finish_nested_word()
+                boundary = True
+                i += _handle_nested_case_terminator(nested, text, i)
+                continue
+            if top_kind != "param" and (ch in _BASH_UNQUOTED_SEPARATORS or ch == ")"):
                 if nested:
                     _finish_nested_word()
                 elif start is not None:
@@ -438,29 +538,21 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
                 if ch == ")":
                     if not nested:
                         return i + 1, spans
-                    enclosing_q, case_stack, _, is_arith = nested[-1]
-                    if (
-                        not is_arith
-                        and case_stack
-                        and case_stack[-1] in ("pattern", "pattern_paren")
-                    ):
-                        case_stack[-1] = "body"
-                        nested[-1] = (enclosing_q, case_stack, True, False)
+                    was_pattern, restored_quote = _close_nested_paren(nested)
+                    if was_pattern:
                         boundary = True
                         i += 1
                         continue
-                    quote, _, _, _ = nested.pop()
+                    quote = restored_quote
                     if nested:
                         nested_token = None
                         nested_word_seen = True
-                elif ch == "\n" and nested and not nested[-1][3]:
-                    enclosing_q, case_stack, _, _ = nested[-1]
-                    if not case_stack or case_stack[-1] == "body":
-                        nested[-1] = (enclosing_q, case_stack, True, False)
+                elif ch == "\n" and top_kind == "cmd":
+                    _reset_nested_cmd_pos(nested)
                 boundary = ch != ")"
                 i += 1
                 continue
-            if boundary and ch == "#" and not (nested and nested[-1][3]):
+            if boundary and ch == "#" and top_kind in (None, "cmd"):
                 newline = text.find("\n", i)
                 if newline < 0:
                     break
@@ -508,9 +600,7 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
                 nested_word_seen = True
         elif quote in ("", '"') and ch == "`":
             # Legacy substitutions end at the first unescaped backtick.
-            end = i + 1
-            while end < len(text) and text[end] != "`":
-                end += 2 if text[end] == "\\" else 1
+            end = _scan_backtick_end(text, i)
             if end >= len(text):
                 quote = "`"
                 break
@@ -523,32 +613,41 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
         elif quote in ("", '"') and text.startswith("$((", i):
             if not nested:
                 word.append("$(...)")
-            nested.append((quote, [], False, True))
-            nested.append(("", [], False, True))
+            nested.append((quote, [], False, "arith", False))
+            nested.append(("", [], False, "arith", False))
             nested_token = []
             nested_word_seen = False
             quote = ""
             boundary = True
             i += 2
+        elif quote in ("", '"') and text.startswith("${", i):
+            if not nested:
+                word.append("${...}")
+            nested.append((quote, [], False, "param", False))
+            nested_token = None
+            nested_word_seen = False
+            quote = ""
+            boundary = False
+            i += 1
         elif (not quote and ch == "(") or (quote in ("", '"') and text.startswith("$(", i)):
+            if top_kind == "param" and ch == "(":
+                i += 1
+                continue
             if not quote and ch == "(" and nested:
-                if nested[-1][3]:
-                    nested.append(("", [], False, True))
+                if top_kind != "arith":
+                    _finish_nested_word()
+                advance = _open_nested_paren(nested, text, i, top_kind)
+                if advance:
+                    nested_token = []
+                    nested_word_seen = False
+                    quote = ""
                     boundary = True
-                    i += 1
-                    continue
-                _finish_nested_word()
-                enclosing_q, case_stack, _, _ = nested[-1]
-                if case_stack and case_stack[-1] == "pattern":
-                    case_stack[-1] = "pattern_paren"
-                    nested[-1] = (enclosing_q, case_stack, False, False)
-                    boundary = True
-                    i += 1
+                    i += advance
                     continue
             if not nested:
                 # Keep the word nonliteral without exposing command arguments as flags.
                 word.append("$(...)")
-            nested.append((quote, [], True, False))
+            nested.append((quote, [], True, "cmd", False))
             nested_token = []
             nested_word_seen = False
             quote = ""
@@ -557,22 +656,20 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
                 i += 1
         elif not nested:
             word.append(ch)
-        elif not quote and not nested[-1][3] and ch in ";&|<>":
+        elif not quote and top_kind == "cmd" and ch in ";&|<>":
             _finish_nested_word()
             if ch in ";&|":
-                enclosing_q, case_stack, _, _ = nested[-1]
-                if not case_stack or case_stack[-1] == "body":
-                    nested[-1] = (enclosing_q, case_stack, True, False)
+                _reset_nested_cmd_pos(nested)
             boundary = True
         else:
             nested_word_seen = True
-            if quote or nested[-1][3]:
+            if quote or top_kind != "cmd":
                 nested_token = None
             elif nested_token is not None:
                 nested_token.append(ch)
         i += 1
 
-    expected = quote[-1] if quote else ")"
+    expected = quote[-1] if quote else ("}" if nested and nested[-1][3] == "param" else ")")
     raise EngineInstallError(
         f"Unterminated QEMU_CONFIGURE array in scripts/install-ctl.sh "
         f"at line {text.count(chr(10), 0, opening) + 1}",
@@ -878,15 +975,12 @@ def _configure_has_march(tokens: Sequence[str], *, native_only: bool = False) ->
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok.startswith("--extra-cflags="):
+        if tok.startswith(_COMPILER_FLAG_PREFIXES):
             for match in _MARCH_FLAG_RE.finditer(tok.split("=", 1)[1]):
                 last_march = match.group(1)
-        elif tok == "--extra-cflags" and idx + 1 < len(tokens):
+        elif tok in _COMPILER_FLAG_OPTIONS and idx + 1 < len(tokens):
             idx += 1
             for match in _MARCH_FLAG_RE.finditer(tokens[idx]):
-                last_march = match.group(1)
-        else:
-            for match in _MARCH_FLAG_RE.finditer(tok):
                 last_march = match.group(1)
         idx += 1
     if native_only:
@@ -908,6 +1002,214 @@ def _detect_install_ctl_host_key() -> str | None:
     return None
 
 
+def _scan_host_arm_for_qemu_configure(script_text: str, start: int) -> int | None:
+    """Lexically scan a case arm body from ``start`` for ``QEMU_CONFIGURE=(``.
+
+    Ignores ``;;``, ``;&``, and ``esac`` inside comments, quotes, parameter/command
+    substitutions, and nested ``case ... esac`` blocks. Returns the index of ``(`` or None.
+    """
+    n = len(script_text)
+    i = start
+    quote = ""
+    line_start = False
+    boundary = True
+    cmd_pos = True
+    case_depth = 0
+    sub_frames: list[list[int]] = []
+    brace_depth = 0
+    word_chars: list[str] = []
+
+    def _flush_word() -> bool:
+        nonlocal case_depth, cmd_pos
+        if not word_chars:
+            return False
+        tok = "".join(word_chars)
+        word_chars.clear()
+        if brace_depth > 0:
+            cmd_pos = False
+            return False
+        if sub_frames:
+            frame = sub_frames[-1]
+            if cmd_pos and tok == "case":
+                frame[0] += 1
+                frame[1] = 0
+            elif cmd_pos and tok == "esac" and frame[0] > 0:
+                frame[0] -= 1
+                frame[1] = 0
+            elif tok == "in" and frame[0] > 0 and not frame[1]:
+                frame[1] = 1
+            cmd_pos = False
+            return False
+        if cmd_pos:
+            if tok == "case":
+                case_depth += 1
+                cmd_pos = False
+            elif tok == "esac":
+                cmd_pos = False
+                if case_depth > 0:
+                    case_depth -= 1
+                else:
+                    return True
+            elif tok not in ("then", "do", "else", "elif", "!"):
+                cmd_pos = False
+        return False
+
+    while i < n:
+        ch = script_text[i]
+        if not quote:
+            if line_start and ch in " \t":
+                i += 1
+                continue
+            if (
+                line_start
+                and not sub_frames
+                and brace_depth == 0
+                and script_text.startswith("QEMU_CONFIGURE=(", i)
+            ):
+                return i + len("QEMU_CONFIGURE=")
+            if ch == "\n":
+                if _flush_word():
+                    return None
+                line_start = True
+                boundary = True
+                cmd_pos = True
+                i += 1
+                continue
+            if boundary and ch == "#":
+                if _flush_word():
+                    return None
+                nl = script_text.find("\n", i)
+                if nl < 0:
+                    return None
+                i = nl + 1
+                line_start = True
+                boundary = True
+                cmd_pos = True
+                continue
+            if (
+                not sub_frames
+                and brace_depth == 0
+                and case_depth == 0
+                and script_text.startswith((";;&", ";;", ";&"), i)
+            ):
+                _flush_word()
+                return None
+            if sub_frames and brace_depth == 0 and script_text.startswith((";;&", ";;", ";&"), i):
+                _flush_word()
+                if sub_frames[-1][0] > 0:
+                    sub_frames[-1][1] = 1
+                line_start = False
+                boundary = True
+                cmd_pos = True
+                i += 3 if script_text.startswith(";;&", i) else 2
+                continue
+            if ch in " \t;&|<>":
+                if _flush_word():
+                    return None
+                line_start = False
+                boundary = True
+                if ch in ";&|":
+                    cmd_pos = True
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                line_start = False
+                boundary = False
+                cmd_pos = False
+                word_chars.clear()
+                i += 2
+                continue
+            if script_text.startswith("$'", i):
+                _flush_word()
+                quote = "$'"
+                line_start = False
+                boundary = False
+                cmd_pos = False
+                i += 2
+                continue
+            if ch in "'\"":
+                _flush_word()
+                quote = ch
+                line_start = False
+                boundary = False
+                cmd_pos = False
+                i += 1
+                continue
+            if ch == "`":
+                _flush_word()
+                end = i + 1
+                while end < n and script_text[end] != "`":
+                    end += 2 if script_text[end] == "\\" else 1
+                i = end + 1 if end < n else n
+                line_start = False
+                boundary = False
+                cmd_pos = False
+                continue
+            if script_text.startswith("${", i):
+                _flush_word()
+                brace_depth += 1
+                line_start = False
+                boundary = False
+                cmd_pos = False
+                i += 2
+                continue
+            if ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+                line_start = False
+                boundary = False
+                i += 1
+                continue
+            if script_text.startswith("$(", i):
+                _flush_word()
+                sub_frames.append([0, 0])
+                line_start = False
+                boundary = True
+                cmd_pos = True
+                i += 2
+                continue
+            if ch == "(" and sub_frames:
+                _flush_word()
+                if not sub_frames[-1][1]:
+                    sub_frames.append([0, 0])
+                    cmd_pos = True
+                line_start = False
+                boundary = True
+                i += 1
+                continue
+            if ch == ")" and sub_frames:
+                _flush_word()
+                if sub_frames[-1][1]:
+                    sub_frames[-1][1] = 0
+                    cmd_pos = True
+                else:
+                    sub_frames.pop()
+                    cmd_pos = False
+                line_start = False
+                boundary = False
+                i += 1
+                continue
+            line_start = False
+            boundary = False
+            word_chars.append(ch)
+            i += 1
+            continue
+
+        # Inside quotes
+        line_start = False
+        boundary = False
+        if quote == "$'" and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if quote == '"' and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote[-1]:
+            quote = ""
+        i += 1
+
+    return None
+
+
 def _find_qemu_configure_block(
     script_text: str,
     host_key: str | None = "Linux/x86_64",
@@ -915,14 +1217,19 @@ def _find_qemu_configure_block(
     """Locate the QEMU_CONFIGURE=(...) block for host_key in scripts/install-ctl.sh."""
     if not host_key:
         return None
-    prefix = rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)"
-    flags = re.DOTALL | re.MULTILINE
-    match = re.search(prefix + r"(?=\()", script_text, flags)
-    if match is None:
-        return None
-    end, _ = _scan_configure_array(script_text, match.end())
-    # Preserve the Match API, limiting group 2 to the span already scanned.
-    return re.compile(prefix + r"(\(.*\))", flags).fullmatch(script_text, match.start(), end)
+    arm_re = re.compile(rf"^[ \t]*{re.escape(host_key)}\)", re.MULTILINE)
+    for arm_match in arm_re.finditer(script_text):
+        paren_idx = _scan_host_arm_for_qemu_configure(script_text, arm_match.end())
+        if paren_idx is None:
+            continue
+        end, _ = _scan_configure_array(script_text, paren_idx)
+        prefix_text = script_text[arm_match.start() : paren_idx]
+        # Preserve the Match API, limiting group 2 to the exact scanned array span.
+        return re.compile(
+            rf"({re.escape(prefix_text)})(\(.*\))",
+            re.DOTALL,
+        ).fullmatch(script_text, arm_match.start(), end)
+    return None
 
 
 def _patch_install_ctl_perf_flags(

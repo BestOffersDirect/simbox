@@ -403,6 +403,7 @@ class TestVmAndSnapshotCliCommands:
             assert mock_script.call_args_list[1].kwargs["args"] == ["--minimal-ui"]
             assert mock_script.call_args_list[2].args[0].name == "bootstrap-simulator.sh"
             assert mock_script.call_args_list[2].kwargs["args"] == ["--boot"]
+            assert mock_script.call_args_list[2].kwargs["timeout"] > 600
 
     @pytest.mark.parametrize(
         "argv",

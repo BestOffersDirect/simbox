@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "simbox"
 version = "0.2.0"
-description = "Open-source Linux-native Apple Simulator & macOS KVM orchestration CLI"
+description = "Run mobile workflows across Linux, team-owned Macs and Android with policy routing, artifact verification and replay"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE.md", "TRADEMARK.md"]
@@ -14,6 +14,8 @@ authors = [
     { name = "Ansh" },
 ]
 keywords = [
+    "android",
+    "workflows",
     "ios",
     "macos",
     "simulator",
@@ -43,6 +45,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/anshpay/simbox"
+Documentation = "https://github.com/anshpay/simbox/blob/main/docs/README.md"
 Repository = "https://github.com/anshpay/simbox"
 Changelog = "https://github.com/anshpay/simbox/blob/main/CHANGELOG.md"
 Issues = "https://github.com/anshpay/simbox/issues"

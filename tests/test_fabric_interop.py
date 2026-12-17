@@ -3556,7 +3556,7 @@ def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
     # decodes nested arrays iteratively; exercise the real payload on all versions and also inject
     # RecursionError deterministically so both handlers are verified on Python 3.12, 3.13, and 3.14.
     if sys.version_info < (3, 14):
-        with pytest.raises(RecursionError):
+        with pytest.raises(ValueError, match="JSON nesting too deep"):
             interop_mod.strict_json_loads(over_nested_obj)
     assert interop_mod._parse_external_simlock_lease_output(over_nested_obj) is None
 

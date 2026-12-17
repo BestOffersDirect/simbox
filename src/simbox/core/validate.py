@@ -73,12 +73,15 @@ def _parse_finite_json_float(token: str) -> float:
 
 
 def strict_json_loads(raw_json: str) -> Any:
-    """Parse JSON while rejecting NaN, Infinity, -Infinity, and overflowing non-finite floats."""
-    return json.loads(
-        raw_json,
-        parse_constant=_reject_json_constant,
-        parse_float=_parse_finite_json_float,
-    )
+    """Parse JSON while rejecting NaN, Infinity, -Infinity, overflowing floats, and deep nesting."""
+    try:
+        return json.loads(
+            raw_json,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
 
 
 def validate_safe_segment(

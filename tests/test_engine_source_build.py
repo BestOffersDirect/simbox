@@ -911,7 +911,7 @@ esac
         mock_run.assert_not_called()
 
         # Lock file created with 0600 permissions
-        lock_file = paths.engine_dir / ".source-install.lock"
+        lock_file = paths.engine_dir / ".install.lock"
         assert (lock_file.stat().st_mode & 0o777) == 0o600
 
         # Symlinked lock file rejected cleanly
@@ -1289,7 +1289,7 @@ esac
         #    and symlinked engine_source_dir / engine_source_dir.parent rejected before git -C
         fifo_paths = SimboxPaths(home=tmp_path / "simbox_fifo_lock")
         fifo_paths.ensure_dirs()
-        os.mkfifo(fifo_paths.engine_dir / ".source-install.lock")
+        os.mkfifo(fifo_paths.engine_dir / ".install.lock")
         with (
             pytest.raises(EngineInstallError, match="non-regular engine source install lock"),
             _source_install_lock(fifo_paths),
@@ -3125,14 +3125,14 @@ esac
         paths_m = SimboxPaths(home=lock_root / "m_simbox")
         paths_m.ensure_dirs()
 
-        acquired_order: list[Path] = []
+        acquired_order: list[tuple[Path, str]] = []
         real_acquire = __import__(
             "simbox.engine.source_build", fromlist=["_acquire_dir_lock"]
         )._acquire_dir_lock
 
         @contextlib.contextmanager
         def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: object):  # type: ignore[no-untyped-def]
-            acquired_order.append(lock_dir.resolve())
+            acquired_order.append((lock_dir.resolve(), lock_name))
             with real_acquire(lock_dir, lock_name, **kwargs):
                 yield
 
@@ -3142,7 +3142,14 @@ esac
         ):
             pass
 
-        expected_sorted = sorted([paths_m.engine_dir.resolve(), dir_a.resolve(), dir_z.resolve()])
+        expected_sorted = sorted(
+            [
+                (paths_m.engine_dir.resolve(), ".install.lock"),
+                (paths_m.engine_dir.resolve(), ".source-install.lock"),
+                (dir_a.resolve(), ".simbox-source-install.lock"),
+                (dir_z.resolve(), ".simbox-source-install.lock"),
+            ]
+        )
         assert acquired_order == expected_sorted
 
         # End-to-end install_engine_from_source holds shared Cargo + XDG locks across build,
@@ -3386,10 +3393,13 @@ esac
             pass
 
         resolved_eng = paths_same.engine_dir.resolve()
-        assert acquired_order == [
-            (resolved_eng, _SHARED_SOURCE_INSTALL_LOCK_NAME),
-            (resolved_eng, _SOURCE_INSTALL_LOCK_NAME),
-        ]
+        assert acquired_order == sorted(
+            [
+                (resolved_eng, _SHARED_SOURCE_INSTALL_LOCK_NAME),
+                (resolved_eng, _SOURCE_INSTALL_LOCK_NAME),
+                (resolved_eng, ".source-install.lock"),
+            ]
+        )
 
         # Contending on .simbox-source-install.lock when CARGO_INSTALL_ROOT == engine_dir blocks
         shared_lock_file = paths_same.engine_dir / _SHARED_SOURCE_INSTALL_LOCK_NAME

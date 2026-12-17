@@ -127,6 +127,10 @@ def resolve_workflow_step(
         workflow, {d.name: d for d in spec.devices}, enforce_mandatory_policy(spec.policy)
     )
     command = base.command if command_override is None else command_override
+    if workflow.kind == StepKind.PREFLIGHT:
+        if command_override is not None:
+            raise FabricError("Offline preflight cannot accept command overrides")
+        return base
     if workflow.kind.value not in _SPECIALIZED and not command:
         raise FabricError(
             f"Workflow {workflow_name!r} requires a command",
@@ -155,6 +159,22 @@ def resolve_workflow_step(
         ),
         env=validate_step_env({**base.env, **(extra_env or {})}),
     )
+
+
+def preflight_project(spec: SimboxProjectSpec) -> tuple[list[str], dict[str, int]]:
+    """Check project references and expand sweep matrices without discovering any hosts."""
+    from simbox.fabric.spec import validate_project_spec
+    from simbox.fabric.sweep import expand_sweep_matrix, sweep_plan_from_spec
+
+    warnings = validate_project_spec(spec)
+    cases = {}
+    for sweep in spec.sweeps:
+        if sweep.empty_axes:
+            cases[sweep.name] = 0
+            continue
+        plan = sweep_plan_from_spec(spec, sweep.name, dry_run=True)
+        cases[sweep.name] = len(expand_sweep_matrix(plan, spec=spec))
+    return warnings, cases
 
 
 def execute_named_workflow(
@@ -198,6 +218,8 @@ def execute_named_workflow(
         extra_env=extra_env,
         expected_kind=expected_kind,
     )
+    if resolved.kind == StepKind.PREFLIGHT:
+        raise FabricError("Use preflight_project for offline checks")
     specialized = _SPECIALIZED.get(resolved.kind.value)
     if specialized:
         raise FabricError(

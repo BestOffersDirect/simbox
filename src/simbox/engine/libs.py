@@ -89,6 +89,35 @@ def _parse_ldconfig_spice_path(output: str, *, machine: str | None = None) -> Pa
     return None
 
 
+def _ordered_spice_lib_candidates(
+    candidates: tuple[Path, ...],
+    *,
+    machine: str | None = None,
+) -> tuple[Path, ...]:
+    """Order fallback SPICE library candidates so the host's native multiarch dir goes first."""
+    arch = (machine if machine is not None else platform.machine()).strip().lower()
+    if arch in ("aarch64", "arm64"):
+        native_marker = "/aarch64-linux-gnu/"
+        foreign_marker = "/x86_64-linux-gnu/"
+    elif arch in ("x86_64", "amd64"):
+        native_marker = "/x86_64-linux-gnu/"
+        foreign_marker = "/aarch64-linux-gnu/"
+    else:
+        return candidates
+
+    def _priority(candidate: Path) -> int:
+        text = candidate.as_posix()
+        if "/usr/lib64/" in text:
+            return 0
+        if native_marker in text:
+            return 1
+        if foreign_marker in text:
+            return 3
+        return 2
+
+    return tuple(sorted(candidates, key=_priority))
+
+
 def _find_spice_library() -> Path | None:
     ldconfig_bin = shutil.which("ldconfig")
     if ldconfig_bin is None:
@@ -121,7 +150,7 @@ def _find_spice_library() -> Path | None:
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    for candidate in _SPICE_LIB_CANDIDATES:
+    for candidate in _ordered_spice_lib_candidates(_SPICE_LIB_CANDIDATES):
         try:
             if candidate.is_file():
                 return candidate
@@ -186,7 +215,7 @@ def check_engine_libs(paths: SimboxPaths) -> list[LibCheckResult]:
 
         try:
             proc = subprocess.run(
-                [ldd_bin, str(binary_path)],
+                [ldd_bin, "--", str(binary_path)],
                 capture_output=True,
                 text=True,
                 env=ldd_env,

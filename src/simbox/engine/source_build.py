@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import fcntl
 import logging
 import os
 import platform
@@ -24,7 +22,15 @@ from simbox.core.fs import (
     ensure_free_disk_space,
     remove_path_force,
 )
+from simbox.core.subproc import run_process_group_bounded
 from simbox.engine.libs import should_disable_spice_for_source_build
+from simbox.engine.lock import (
+    ENGINE_INSTALL_LOCK_NAME,
+    SHARED_SOURCE_INSTALL_LOCK_NAME,
+    acquire_dir_lock,
+    engine_install_lock,
+    engine_install_locks,
+)
 from simbox.engine.models import (
     DEFAULT_TCG_TB_SIZE_MB,
     MAX_SOURCE_PATCH_FILE_BYTES,
@@ -73,8 +79,9 @@ _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _MAX_SOURCE_PATCH_FILE_BYTES = MAX_SOURCE_PATCH_FILE_BYTES
 _MIN_TCG_TB_2G_RAM_BYTES = MIN_TCG_TB_2G_RAM_BYTES
 _DEFAULT_TCG_TB_SIZE_MB = DEFAULT_TCG_TB_SIZE_MB
-_SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
-_SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
+_SOURCE_INSTALL_LOCK_NAME = ENGINE_INSTALL_LOCK_NAME
+_SHARED_SOURCE_INSTALL_LOCK_NAME = SHARED_SOURCE_INSTALL_LOCK_NAME
+_MAX_CHECKED_STREAM_BYTES = 4 * 1024 * 1024
 
 _remove_path_force = remove_path_force
 _MIN_LIBURING_VERSION = MIN_LIBURING_VERSION
@@ -144,107 +151,14 @@ def _acquire_dir_lock(
     reject_dir_symlink: bool,
     optional_dir: bool,
 ) -> Iterator[None]:
-    """Acquire an exclusive non-blocking advisory lock file inside ``lock_dir``."""
-    lock_path = lock_dir / lock_name
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    if reject_dir_symlink:
-        dir_flags |= getattr(os, "O_NOFOLLOW", 0)
-    lock_flags = (
-        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    )
-    dir_fd = -1
-    fd = -1
-    acquired = False
-    try:
-        try:
-            dir_fd = os.open(lock_dir, dir_flags)
-        except OSError as exc:
-            if reject_dir_symlink:
-                is_symlink = False
-                if exc.errno == errno.ENOTDIR:
-                    with contextlib.suppress(OSError):
-                        is_symlink = lock_dir.is_symlink()
-                if exc.errno == errno.ELOOP or is_symlink:
-                    raise EngineInstallError(
-                        f"Refusing symlinked engine directory: {lock_dir}",
-                        hint="Use a regular directory for SIMBOX_HOME/engine.",
-                    ) from exc
-            if optional_dir:
-                logger.debug("Skipping optional source install lock for %s: %s", lock_dir, exc)
-            else:
-                raise EngineInstallError(
-                    f"Failed to open engine directory {lock_dir} for lock: {exc}",
-                    hint="Verify permissions and ensure SIMBOX_HOME/engine is a regular directory.",
-                ) from exc
-
-        if dir_fd >= 0:
-            try:
-                fd = os.open(lock_name, lock_flags, 0o600, dir_fd=dir_fd)
-            except OSError as exc:
-                if optional_dir and exc.errno not in (errno.ELOOP, errno.EISDIR):
-                    logger.debug(
-                        "Skipping optional source install lock file %s: %s", lock_path, exc
-                    )
-                else:
-                    raise EngineInstallError(
-                        f"Failed to acquire engine source install lock {lock_path}: {exc}",
-                        hint=(
-                            "Verify permissions and ensure the lock path is not a symlink "
-                            "or directory."
-                        ),
-                    ) from exc
-            finally:
-                os.close(dir_fd)
-                dir_fd = -1
-
-        if fd >= 0:
-            try:
-                st = os.fstat(fd)
-            except OSError as exc:
-                raise EngineInstallError(
-                    f"Failed to acquire engine source install lock {lock_path}: {exc}",
-                    hint="Verify permissions and ensure the lock path is not a symlink.",
-                ) from exc
-            if not stat.S_ISREG(st.st_mode):
-                raise EngineInstallError(
-                    f"Refusing non-regular engine source install lock file: {lock_path}",
-                    hint="Remove the unexpected non-regular lock file and retry.",
-                )
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if isinstance(exc, BlockingIOError) or exc.errno in (
-                    errno.EAGAIN,
-                    errno.EWOULDBLOCK,
-                ):
-                    raise EngineInstallError(
-                        f"Another engine source install is already in progress ({lock_path})",
-                        hint="Wait for the concurrent 'simbox engine install --from-source' "
-                        "to finish and retry.",
-                    ) from exc
-                raise EngineInstallError(
-                    f"Failed to acquire engine source install lock {lock_path}: {exc}",
-                    hint="Verify filesystem lock support and permissions.",
-                ) from exc
-            acquired = True
-    except BaseException:
-        if dir_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(dir_fd)
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
-
-    try:
+    with acquire_dir_lock(
+        lock_dir,
+        lock_name,
+        reject_dir_symlink=reject_dir_symlink,
+        optional_dir=optional_dir,
+        lock_label="engine source install",
+    ):
         yield
-    finally:
-        if acquired:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 @contextlib.contextmanager
@@ -253,58 +167,19 @@ def _source_install_locks(
     lock_dirs: Sequence[Path] = (),
 ) -> Iterator[None]:
     """Acquire exclusive non-blocking locks on engine_dir and shared output dirs in sorted order."""
-    engine_dir = paths.engine_dir
-    try:
-        engine_key = (
-            str(engine_dir.absolute()) if engine_dir.is_symlink() else str(engine_dir.resolve())
-        )
-    except (OSError, RuntimeError, ValueError):
-        engine_key = str(engine_dir.absolute())
-
-    targets_by_key: dict[tuple[str, str], tuple[Path, str, bool, bool]] = {
-        (engine_key, _SOURCE_INSTALL_LOCK_NAME): (
-            engine_dir,
-            _SOURCE_INSTALL_LOCK_NAME,
-            True,
-            False,
-        ),
-    }
-
-    for extra_dir in lock_dirs:
-        try:
-            lock_root = extra_dir.resolve(strict=False)
-            lock_root.mkdir(parents=True, exist_ok=True)
-            resolved_extra = lock_root.resolve()
-        except (OSError, RuntimeError, ValueError) as exc:
-            logger.debug("Skipping unavailable source install lock root %s: %s", extra_dir, exc)
-            continue
-        extra_key = (str(resolved_extra), _SHARED_SOURCE_INSTALL_LOCK_NAME)
-        if extra_key not in targets_by_key:
-            targets_by_key[extra_key] = (
-                resolved_extra,
-                _SHARED_SOURCE_INSTALL_LOCK_NAME,
-                False,
-                True,
-            )
-
-    ordered_targets = sorted(targets_by_key.items(), key=lambda item: item[0])
-    with contextlib.ExitStack() as stack:
-        for _, (target_dir, lock_name, reject_dir_symlink, optional_dir) in ordered_targets:
-            stack.enter_context(
-                _acquire_dir_lock(
-                    target_dir,
-                    lock_name,
-                    reject_dir_symlink=reject_dir_symlink,
-                    optional_dir=optional_dir,
-                )
-            )
+    with engine_install_locks(
+        paths,
+        lock_dirs,
+        lock_label="engine source install",
+        acquire_fn=_acquire_dir_lock,
+    ):
         yield
 
 
 @contextlib.contextmanager
 def _source_install_lock(paths: SimboxPaths) -> Iterator[None]:
     """Acquire an exclusive non-blocking lock serializing concurrent source installs."""
-    with _source_install_locks(paths):
+    with engine_install_lock(paths, lock_label="engine source install"):
         yield
 
 
@@ -399,43 +274,35 @@ def _run_checked(
     env: dict[str, str] | None = None,
     timeout: float = 300.0,
 ) -> subprocess.CompletedProcess[str]:
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+    rc, stdout, stderr, stdout_trunc, stderr_trunc = run_process_group_bounded(
+        cmd,
+        cwd=cwd,
+        env=env if env is not None else os.environ,
+        timeout_seconds=timeout,
+        max_stream_bytes=_MAX_CHECKED_STREAM_BYTES,
+        keep_tail=True,
+    )
+    if stdout_trunc:
+        stdout = f"[earlier output truncated]\n{stdout}"
+    if stderr_trunc:
+        stderr = f"[earlier output truncated]\n{stderr}"
+    if rc != 0:
+        detail = stderr.strip() or stdout.strip() or "no output"
+        raise SubprocessError(
+            f"Command failed (exit {rc}): {' '.join(cmd)}\n{detail}",
+            cmd=cmd,
+            returncode=rc,
+            stdout=stdout,
+            stderr=stderr,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise SubprocessError(
-            f"Command timed out after {timeout:.0f}s: {' '.join(cmd)}",
-            cmd=cmd,
-        ) from exc
-    except OSError as exc:
-        raise SubprocessError(
-            f"Failed to launch command {' '.join(cmd)}: {exc}",
-            cmd=cmd,
-        ) from exc
-
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or "no output"
-        raise SubprocessError(
-            f"Command failed (exit {proc.returncode}): {' '.join(cmd)}\n{detail}",
-            cmd=cmd,
-            returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
-    return proc
+    return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
 
 
 def _check_source_dir_symlinks(paths: SimboxPaths, src_dir: Path) -> None:
     """Reject symlinked source parent or checkout directories before/after locking."""
+    engine_dir_abs = paths.engine_dir.absolute()
     if (
-        src_dir.parent != paths.engine_dir
+        src_dir.parent != engine_dir_abs
         and os.path.lexists(src_dir.parent)
         and src_dir.parent.is_symlink()
     ):
@@ -524,7 +391,7 @@ def install_engine_from_source(  # noqa: C901
         )
 
     cleanup_warnings: list[str] = []
-    src_dir = paths.engine_source_dir
+    src_dir = paths.engine_source_dir.absolute()
     _check_source_dir_symlinks(paths, src_dir)
     env = dict(os.environ)
     if optimize_tcg:
@@ -773,6 +640,7 @@ def install_engine_from_source(  # noqa: C901
                     io_uring_enabled=(io_uring_enabled is True),
                 )
                 if qemu_patch.changed:
+                    qemu_rs_patched = True
                     try:
                         atomic_write_text(qemu_rs, qemu_patch.patched_text, mode=qemu_rs_mode)
                     except OSError as exc:
@@ -780,7 +648,6 @@ def install_engine_from_source(  # noqa: C901
                             f"Failed to patch {qemu_rs} for QEMU storage/HDA tuning: {exc}",
                             hint="Check permissions on the cloned reims-vgpu source directory.",
                         ) from exc
-                    qemu_rs_patched = True
                 applied_qemu_storage_tuned = qemu_patch.qemu_storage_tuned
                 applied_virtio_io_uring_patched = qemu_patch.virtio_io_uring_patched
                 applied_vmapple_iothread_patched = qemu_patch.vmapple_iothread_patched

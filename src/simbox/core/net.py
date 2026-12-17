@@ -400,6 +400,10 @@ def fetch_github_releases(
 
     if not isinstance(payload, list):
         raise EngineInstallError("Unexpected GitHub releases response format (expected JSON list)")
+    if any(not isinstance(item, dict) for item in payload):
+        raise EngineInstallError(
+            "Unexpected GitHub releases response format (expected list of JSON objects)"
+        )
     return payload
 
 

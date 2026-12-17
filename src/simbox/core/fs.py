@@ -102,7 +102,8 @@ def atomic_write_text(
         fsync_dir(target.parent)
     finally:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -> None:
@@ -136,7 +137,8 @@ def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -
         fsync_dir(target.parent)
     finally:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 def atomic_write_json(

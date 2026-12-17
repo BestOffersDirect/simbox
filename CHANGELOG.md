@@ -5,11 +5,14 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-## [0.2.0] - 2026-12-15
+## [0.2.0] - Unreleased
 
 ### Added
+
+- The generated `verify-pr` workflow now checks the project and expands planned sweep cases offline. A Linux and Mac example covers remote build, verified artifact transfer, visual comparison and replay with a loopback regression test.
+- `simbox setup`: one guided, resumable command that installs the simulator engine, Apple parts, and runtime, and creates a simulator. `--dev` adds the app build tools and `--dry-run` only reports what is missing.
+- Everyday commands `status`, `start`, `stop`, `open`, `screenshot`, `new`, and `run`. They accept plain device names such as `ipad`, and need no name at all when there is only one simulator.
+- User guides in `docs/`, a generated command reference (`docs/commands.md`), and tests that keep documented commands, links, and the reference in step with the CLI.
 
 #### Simbox Fabric (Slices 1–4A)
 
@@ -36,7 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `simbox dev setup metal` installs the Metal shader compiler and linker through x86sim v0.13.3 or later. Thanks to @tualatrix (#58, #63).
 
 ### Changed
-
+- `simbox --help` groups commands by purpose, and `simbox` without arguments shows it instead of failing with exit code 2.
+- `simbox dev status` prints a readable checklist. Its `--json` output is unchanged.
+- `simbox doctor` says when failed checks affect only macOS VMs.
+- Advice from the simulator engine now names the equivalent `simbox` command where there is one.
+- The quickstart starts with an offline workflow and links to the guided simulator setup and backend limitations.
 - `assess_upstream_compatibility` reports upstream x86sim release drift separately from feature support (#95).
 - Split warm-pool admission, boot verification and lease commit into separate steps, reducing `_warm_or_acquire_slot` from 1,510 to 136 lines (#97).
 - Added cloud checks on pull requests, faster container smoke tests, a local test runner, duration-based test scheduling and a single-writer review handoff validator (#45, #71–#74).
@@ -44,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Android streamed installation now passes an absolute APK path compatible with ADB. Guided start checks device health before reporting success.
+- Hardened prebuilt engine cache validation and extraction failure handling. Guest JSON probes report oversized integers and excessive nesting as structured failures. Thanks to @MSedgeMC for the iPhone parser fix and @PARABOLAEngineering for guided setup and documentation.
 - `simbox native boot` applies `--timeout` to startup and the Home Screen wait, each with a 360-second default. Missing-frame diagnostics point to device status and launcher logs. Thanks to @MSedgeMC for the startup fix (#67, #68, #80).
 - Restored socket timeouts after bounded reads and enforced the remaining deadline (#81). Replaced regex matching of `QEMU_CONFIGURE` with a Bash-aware scanner (#82). Thanks to @MSedgeMC for both fixes.
 - Aligned CLI backend choices and advertised capabilities with executable steps. Verification and sweeps now share artifact identity and preflight checks (#84, #85).
@@ -101,7 +110,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
-[Unreleased]: https://github.com/anshpay/simbox/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.1...v0.2.0
+[0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/anshpay/simbox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anshpay/simbox/releases/tag/v0.1.0
