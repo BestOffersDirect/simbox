@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from typing import Any, NoReturn, TypeVar, overload
 
 from simbox import get_version
+from simbox.cli.acceptance import handle_acceptance, register_acceptance
 from simbox.cli.common import add_verbosity_flags, make_json_parent, print_json
 from simbox.cli.completion import generate_completion, register_completion_parser
 from simbox.cli.dev import handle_dev_command, register_dev_parsers
@@ -82,7 +83,10 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Everyday commands", EVERYDAY_COMMANDS),
     ("Simulators and apps, in full", ("native", "dev", "turbo")),
     ("macOS virtual machines", ("vm", "snapshot", "iphone", "profiles", "drivers")),
-    ("Other machines and tools", ("serve", "join", "mesh", "interop", "physical-ios")),
+    (
+        "Other machines and tools",
+        ("serve", "join", "mesh", "interop", "physical-ios", "acceptance"),
+    ),
     ("This machine", ("doctor", "engine", "host", "completion", "version")),
 )
 
@@ -239,6 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_snapshot_parsers(subparsers, json_parent)
     register_iphone_parsers(subparsers, json_parent)
     register_physical_ios_parsers(subparsers, json_parent)
+    register_acceptance(subparsers, json_parent)
     register_native_parsers(subparsers, json_parent)
     register_turbo_parsers(subparsers, json_parent)
     register_dev_parsers(subparsers, json_parent)
@@ -323,6 +328,9 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command == "state":
         return handle_state_command(paths, args, config=config)
+
+    if args.command == "acceptance":
+        return handle_acceptance(paths, args)
 
     if args.command == "physical-ios":
         return handle_physical_ios(paths, args)

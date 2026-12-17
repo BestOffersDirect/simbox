@@ -22,7 +22,7 @@ and `--quiet` go before the command: `simbox --verbose up`.
 - **Everyday commands:** [`setup`](#simbox-setup) · [`status`](#simbox-status) · [`start`](#simbox-start) · [`stop`](#simbox-stop) · [`open`](#simbox-open) · [`screenshot`](#simbox-screenshot) · [`new`](#simbox-new) · [`run`](#simbox-run)
 - **Simulators and apps, in full:** [`native`](#simbox-native) · [`dev`](#simbox-dev) · [`turbo`](#simbox-turbo)
 - **macOS virtual machines:** [`vm`](#simbox-vm) · [`snapshot`](#simbox-snapshot) · [`iphone`](#simbox-iphone) · [`profiles`](#simbox-profiles) · [`drivers`](#simbox-drivers)
-- **Other machines and tools:** [`serve`](#simbox-serve) · [`join`](#simbox-join) · [`mesh`](#simbox-mesh) · [`interop`](#simbox-interop) · [`physical-ios`](#simbox-physical-ios)
+- **Other machines and tools:** [`serve`](#simbox-serve) · [`join`](#simbox-join) · [`mesh`](#simbox-mesh) · [`interop`](#simbox-interop) · [`physical-ios`](#simbox-physical-ios) · [`acceptance`](#simbox-acceptance)
 - **This machine:** [`doctor`](#simbox-doctor) · [`engine`](#simbox-engine) · [`host`](#simbox-host) · [`completion`](#simbox-completion) · [`version`](#simbox-version)
 
 ## Project workflows
@@ -2230,6 +2230,22 @@ Archive and export a signed IPA on a prepared Mac without uploading.
 - `--profile` `PROFILE` (required): Installed manual signing profile UUID.
 - `--method` (required): Select local device testing or App Store export. One of: `debugging`, `app-store-connect`.
 - `--dry-run`: Plan offline, without invoking Xcode.
+
+### simbox acceptance
+
+Run one approved SimboxProbe target or summarize trusted receipts offline.
+
+- `--revision` `REVISION` (required): Full lowercase Git revision.
+- `--receipt` `RECEIPT`: Trusted receipt to summarize. Repeat per backend.
+- `--backend`: Run a single approved backend. Omit for the offline matrix. One of: `linux-x86sim`, `linux-kvm-vm`, `mac-native`, `mac-tart-vm`, `physical-ios`, `android`.
+- `--app` `APP`: SimboxProbe simulator .app, Android APK or signed development IPA.
+- `--digest` `DIGEST`: Trusted Simbox CAS ID, or raw SHA-256 for a device IPA.
+- `--bundle-id` `BUNDLE_ID`: Expected probe bundle or package ID.
+- `--device` `DEVICE`: Dedicated simulator, AVD or running VM name. Omit for pinned USB.
+- `--guest-simulator` `GUEST_SIMULATOR`: Booted simulator UUID inside the named VM.
+- `--tart-user` `TART_USER`: SSH user inside the running Tart guest.
+- `--manual`: Use the USB Documents challenge.
+- `--confirm-install`: Allow install and launch. Simulators may be created or booted.
 
 ## This machine
 

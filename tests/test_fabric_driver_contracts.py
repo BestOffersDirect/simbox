@@ -46,6 +46,15 @@ from simbox.native.parsers import parse_x86sim_runtimes_json
 from simbox.paths import SimboxPaths
 
 
+def _stub_engine(monkeypatch: pytest.MonkeyPatch, engine: EngineStatus) -> None:
+    monkeypatch.setattr(kvm, "get_engine_status", lambda _paths: engine)
+    monkeypatch.setattr(
+        kvm,
+        "run_process_group_bounded",
+        MagicMock(return_value=(0, "QEMU emulator version 11.1.90", "", False, False)),
+    )
+
+
 def _stub_hardware_vulkan_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         kvm,
@@ -100,7 +109,7 @@ def test_kvm_plan_respects_profile_and_inventory(
         tools={},
         manifest_path=None,
     )
-    monkeypatch.setattr(kvm, "get_engine_status", lambda _paths: engine)
+    _stub_engine(monkeypatch, engine)
 
     driver = kvm.LinuxKvmVmDriver(paths=paths, kvm_device=kvm_dev)
     registry = DriverRegistry()
@@ -187,7 +196,7 @@ def test_boot_routing_uses_current_inventory(
             tools={},
             manifest_path=None,
         )
-        monkeypatch.setattr(kvm, "get_engine_status", lambda _paths: engine)
+        _stub_engine(monkeypatch, engine)
         manifest = kvm.LinuxKvmVmDriver(paths=paths, kvm_device=device).probe_capabilities()
     else:
         binary = tmp_path / "x86sim"
@@ -439,7 +448,7 @@ GPU0:
         tools={},
         manifest_path=None,
     )
-    monkeypatch.setattr(kvm, "get_engine_status", lambda _paths: engine)
+    _stub_engine(monkeypatch, engine)
     driver = kvm.LinuxKvmVmDriver(paths=SimboxPaths(home=tmp_path / "home"), kvm_device=kvm_dev)
 
     monkeypatch.setattr(kvm, "probe_host_vulkan_gpu", lambda: hw_probe)

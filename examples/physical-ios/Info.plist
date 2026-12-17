@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>SimboxRevision</key>
+	<string>$(SIMBOX_SOURCE_REVISION)</string>
 	<key>CFBundleDisplayName</key>
 	<string>Simbox Probe</string>
 	<key>CFBundleExecutable</key>

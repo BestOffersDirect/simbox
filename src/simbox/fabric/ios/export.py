@@ -163,6 +163,7 @@ def export_app(
                 "-disableAutomaticPackageResolution",
                 "archive",
                 "CODE_SIGN_STYLE=Manual",
+                f"SIMBOX_SOURCE_REVISION={revision}",
                 f"DEVELOPMENT_TEAM={team}",
                 f"PRODUCT_BUNDLE_IDENTIFIER={bundle}",
                 f"CODE_SIGN_IDENTITY={signing}",

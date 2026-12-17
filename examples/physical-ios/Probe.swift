@@ -9,6 +9,9 @@ struct SimboxProbe: App {
 
     var body: some Scene {
         WindowGroup {
+            #if targetEnvironment(simulator)
+            RevisionView()
+            #else
             VStack(spacing: 16) {
                 Image(systemName: passed ? "checkmark.circle.fill" : "iphone")
                     .font(.system(size: 56))
@@ -21,6 +24,7 @@ struct SimboxProbe: App {
                 guard phase == .active, !passed else { return }
                 await check()
             }
+            #endif
         }
     }
 
@@ -66,3 +70,35 @@ struct SimboxProbe: App {
         status = "No challenge received"
     }
 }
+
+#if targetEnvironment(simulator)
+private struct RevisionView: View {
+    private let revision = Bundle.main.infoDictionary?["SimboxRevision"] as? String ?? ""
+
+    var body: some View {
+        GeometryReader { frame in
+            ZStack {
+                Color.black
+                Text("Simbox Probe").offset(y: -frame.size.height * 0.2)
+                Text(String(revision.prefix(12))).offset(y: frame.size.height * 0.25)
+                Canvas { context, size in
+                    let digits = revision.compactMap { $0.hexDigitValue }
+                    let width = size.width / CGFloat(max(1, digits.count))
+                    for (i, digit) in digits.enumerated() {
+                        for j in 0..<4 {
+                            let rect = CGRect(x: CGFloat(i) * width,
+                                y: (0.4 + CGFloat(j) * 0.05) * size.height,
+                                width: width, height: size.height * 0.05)
+                            let color: Color = (digit & (8 >> j)) == 0 ? Color(red: 1, green: 0, blue: 0) : Color(red: 0, green: 0, blue: 1)
+                            context.fill(Path(rect), with: .color(color))
+                        }
+                    }
+                }
+            }
+            .foregroundStyle(.white)
+            .font(.title.bold())
+        }
+        .ignoresSafeArea()
+    }
+}
+#endif

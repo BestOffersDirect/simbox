@@ -511,6 +511,45 @@ def _stop_device_with_android_pin(
     )
 
 
+def run_local_verification(
+    driver: SimboxDriver, plan: VerifyPlan, store: ArtifactStore, *, work: Path
+) -> NodeVerifyRun:
+    """Exercise one local artifact without claiming a differential comparison."""
+    if plan.artifact_id is None or isinstance(driver, RemoteMeshDriver):
+        raise FabricError("Single-node verification requires a local driver and CAS artifact")
+    artifact = resolve_app_artifact(
+        store,
+        app_path=None,
+        artifact_id=plan.artifact_id,
+        bundle_id=plan.bundle_id,
+        platform=plan.platform,
+    )
+    if artifact is None:
+        raise FabricError("Missing verification artifact")
+    manifest = driver.probe_capabilities()
+    eligible, reason, _, _ = _evaluate_verify_candidate(
+        manifest,
+        driver,
+        router=PolicyRouter(),
+        requirements=RouteRequirements(
+            step=StepKind.VERIFY, platform=plan.platform, runtime=plan.runtime
+        ),
+        plan=plan,
+        resolved_artifact_id=artifact.artifact_id,
+    )
+    if not eligible or manifest.backend not in plan.target_backends:
+        raise FabricError(reason or "Unexpected verification backend")
+    return _run_verify_on_node(
+        driver,
+        manifest,
+        plan=replace(plan, bundle_id=artifact.bundle_id),
+        store=store,
+        resolved_artifact_id=artifact.artifact_id,
+        run_id="probe",
+        temp_dir=work,
+    )
+
+
 def _run_verify_on_node(
     driver: SimboxDriver,
     manifest: NodeCapabilityManifest,
@@ -519,6 +558,7 @@ def _run_verify_on_node(
     store: ArtifactStore,
     resolved_artifact_id: str | None,
     run_id: str,
+    temp_dir: Path | None = None,
 ) -> NodeVerifyRun:
     preset = plan.preset
     if plan.bundle_id is None or preset is None:
@@ -695,7 +735,9 @@ def _run_verify_on_node(
                     )
                     return outcome_run
             else:
-                with tempfile.TemporaryDirectory(prefix="simbox-verify-install-") as tmp_inst:
+                with tempfile.TemporaryDirectory(
+                    dir=temp_dir, prefix="simbox-verify-install-"
+                ) as tmp_inst:
                     try:
                         materialized = materialize_artifact_for_install(
                             store, resolved_artifact_id, Path(tmp_inst)
@@ -757,7 +799,7 @@ def _run_verify_on_node(
 
         # 5. Capture and fully decode-validate screenshot PNG (including pixel budget & palette!)
         stage = "screenshot"
-        with tempfile.TemporaryDirectory(prefix="simbox-verify-shot-") as tmp_shot:
+        with tempfile.TemporaryDirectory(dir=temp_dir, prefix="simbox-verify-shot-") as tmp_shot:
             shot_path = Path(tmp_shot) / f"{run_id}.png"
             shot_res = driver.screenshot(workload_target, shot_path, timeout=plan.timeout_seconds)
             if not shot_res.ok:

@@ -152,6 +152,7 @@ def device_action(
     revision: str = "",
     confirm: bool = False,
     dry_run: bool = False,
+    require_probe_revision: bool = False,
 ) -> dict[str, Any]:
     if action not in ("probe", "install", "manual", "run"):
         raise FabricError("Unknown USB action")
@@ -178,7 +179,13 @@ def device_action(
             "dry_run": dry_run,
         }
         if ipa is not None:
-            app = inspect_ipa(ipa, work, bundle, expected=digest)
+            app = inspect_ipa(
+                ipa,
+                work,
+                bundle,
+                expected=digest,
+                probe_revision=revision if require_probe_revision else None,
+            )
             if action == "manual" and not app.sharing:
                 raise FabricError("Manual verification needs the test app's shared Documents")
             req.update(bundle=bundle, build=app.build, digest=digest, devices=app.devices)

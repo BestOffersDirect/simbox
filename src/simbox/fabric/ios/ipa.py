@@ -89,6 +89,15 @@ def _plist(raw: bytes) -> dict[str, Any]:
     return result
 
 
+def check_simulator_probe(app: Path, revision: str) -> None:
+    info = _plist(read_bounded_regular_bytes(app / "Info.plist", 4 << 20))
+    _check(
+        info.get("SimboxRevision") == revision
+        and info.get("CFBundleSupportedPlatforms") == ["iPhoneSimulator"],
+        "Expected a simulator probe built at the selected revision",
+    )
+
+
 def _payload(archive: zipfile.ZipFile) -> str:
     entries = archive.infolist()
     _check(
@@ -307,6 +316,7 @@ def inspect_ipa(
     expected: str | None = None,
     store: bool = False,
     extract: bool = False,
+    probe_revision: str | None = None,
 ) -> DeviceApp:
     """Stage the exact bytes whose digest was checked. Only unpack on the exporting Mac."""
     try:
@@ -332,6 +342,8 @@ def inspect_ipa(
                 return archive.read(entry)
 
             info = _plist(read("Info.plist"))
+            if probe_revision is not None:
+                _check(info.get("SimboxRevision") == probe_revision, "Wrong probe revision")
             exe = info["CFBundleExecutable"]
             build = info["CFBundleVersion"]
             _check(
