@@ -32,3 +32,12 @@ snapshots/
 .vscode/
 .idea/
 *.swp
+
+# Private device builds and local signing material
+*.ipa
+*.xcarchive/
+*.mobileprovision
+*.p12
+*.p8
+xcuserdata/
+DerivedData/

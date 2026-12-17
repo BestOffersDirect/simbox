@@ -22,7 +22,7 @@ and `--quiet` go before the command: `simbox --verbose up`.
 - **Everyday commands:** [`setup`](#simbox-setup) · [`status`](#simbox-status) · [`start`](#simbox-start) · [`stop`](#simbox-stop) · [`open`](#simbox-open) · [`screenshot`](#simbox-screenshot) · [`new`](#simbox-new) · [`run`](#simbox-run)
 - **Simulators and apps, in full:** [`native`](#simbox-native) · [`dev`](#simbox-dev) · [`turbo`](#simbox-turbo)
 - **macOS virtual machines:** [`vm`](#simbox-vm) · [`snapshot`](#simbox-snapshot) · [`iphone`](#simbox-iphone) · [`profiles`](#simbox-profiles) · [`drivers`](#simbox-drivers)
-- **Other machines and tools:** [`serve`](#simbox-serve) · [`join`](#simbox-join) · [`mesh`](#simbox-mesh) · [`interop`](#simbox-interop)
+- **Other machines and tools:** [`serve`](#simbox-serve) · [`join`](#simbox-join) · [`mesh`](#simbox-mesh) · [`interop`](#simbox-interop) · [`physical-ios`](#simbox-physical-ios)
 - **This machine:** [`doctor`](#simbox-doctor) · [`engine`](#simbox-engine) · [`host`](#simbox-host) · [`completion`](#simbox-completion) · [`version`](#simbox-version)
 
 ## Project workflows
@@ -2169,6 +2169,67 @@ Run an allowlisted xtool subcommand with policy & Apple-hardware checks.
 - `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
 - `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
 - `extra_args` (optional): Forwarded args (pass after '--').
+
+### simbox physical-ios
+
+Check a USB iPhone on Linux or export a signed IPA on an authorized Mac.
+
+#### `simbox physical-ios probe`
+
+Check the sole USB iPhone using an existing pairing. No setup or app access.
+
+- `--python` `PYTHON`: Absolute path of the isolated USB helper's Python.
+- `--pin`: Save this target privately for installs.
+
+#### `simbox physical-ios install`
+
+Install a new development IPA and check its installed build, without launching.
+
+- `--python` `PYTHON`: Absolute path of the isolated USB helper's Python.
+- `--bundle-id` `BUNDLE_ID` (required): Exact application identifier without team prefix.
+- `--revision` `REVISION` (required): Full source commit from the trusted build.
+- `--ipa` `IPA` (required): Unmodified development export.
+- `--sha256` `SHA256` (required): Digest supplied by the trusted build.
+- `--confirm-install`: Allow a fresh install.
+- `--dry-run`: Check the IPA without USB access.
+
+#### `simbox physical-ios run`
+
+Install, launch and check an app-generated marker via CoreDevice.
+
+- `--python` `PYTHON`: Absolute path of the isolated USB helper's Python.
+- `--bundle-id` `BUNDLE_ID` (required): Exact application identifier without team prefix.
+- `--revision` `REVISION` (required): Full source commit from the trusted build.
+- `--ipa` `IPA` (required): Unmodified development export.
+- `--sha256` `SHA256` (required): Digest supplied by the trusted build.
+- `--confirm-install`: Allow a fresh install.
+- `--dry-run`: Check the IPA without USB access.
+
+#### `simbox physical-ios manual`
+
+Install and wait for the operator to open the test app (shared Documents).
+
+- `--python` `PYTHON`: Absolute path of the isolated USB helper's Python.
+- `--bundle-id` `BUNDLE_ID` (required): Exact application identifier without team prefix.
+- `--revision` `REVISION` (required): Full source commit from the trusted build.
+- `--ipa` `IPA` (required): Unmodified development export.
+- `--sha256` `SHA256` (required): Digest supplied by the trusted build.
+- `--confirm-install`: Allow a fresh install.
+- `--dry-run`: Check the IPA without USB access.
+
+#### `simbox physical-ios export`
+
+Archive and export a signed IPA on a prepared Mac without uploading.
+
+- `--bundle-id` `BUNDLE_ID` (required): Exact application identifier without team prefix.
+- `--revision` `REVISION` (required): Full source commit from the trusted build.
+- `--mac` `USER@HOST`: Use a trusted Mac over SSH and retrieve the checked IPA.
+- `--project` `PROJECT` (required): Tracked .xcodeproj in the current checkout.
+- `--scheme` `SCHEME` (required): Shared application scheme.
+- `--team` `TEAM` (required): Apple Developer team ID.
+- `--profile` `PROFILE` (required): Installed manual signing profile UUID.
+- `--method` (required): Select local device testing or App Store export. One of: `debugging`, `app-store-connect`.
+- `--dry-run`: Plan offline, without invoking Xcode.
 
 ## This machine
 

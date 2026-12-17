@@ -359,7 +359,9 @@ class GuestSshClient:
             "-o",
             f"ConnectTimeout={self.config.connect_timeout}",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            "StrictHostKeyChecking=yes"
+            if self.config.require_known_host
+            else "StrictHostKeyChecking=accept-new",
             "-o",
             f"UserKnownHostsFile={_format_ssh_config_path(self.known_hosts_path)}",
             "-o",

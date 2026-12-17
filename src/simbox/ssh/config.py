@@ -218,12 +218,15 @@ class SshConfig:
     connect_timeout: int = 10
     multiplex: bool = True
     control_persist: int = 300
+    require_known_host: bool = False
 
     def __post_init__(self) -> None:
         _validate_ssh_host(self.host)
         _validate_port(self.port)
         _validate_ssh_user(self.user)
         _validate_timeout_int(self.connect_timeout)
+        if not isinstance(self.require_known_host, bool):
+            raise SshError("require_known_host must be a boolean")
         if not isinstance(self.multiplex, bool):
             raise SshError(f"multiplex must be a boolean, got {self.multiplex!r}")
         _validate_control_persist(self.control_persist)

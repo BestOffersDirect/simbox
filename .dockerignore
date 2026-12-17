@@ -12,3 +12,9 @@ build
 docs/assets
 tests
 deploy
+*.ipa
+**/*.ipa
+**/*.xcarchive
+**/*.mobileprovision
+**/*.p12
+**/*.p8
