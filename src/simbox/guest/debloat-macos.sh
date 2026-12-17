@@ -670,7 +670,7 @@ is_defaults_absence_error() {
   if [[ -z "$msg" ]]; then
     return 1
   fi
-  printf '%s\n' "$msg" | LC_ALL=C grep -Eiq '(domain/default pair of .*does not exist|domain[[:space:]]+[^[:space:]].*(does not exist|not found))'
+  LC_ALL=C grep -Eiq '(domain/default pair of .*does not exist|domain[[:space:]]+[^[:space:]].*(does not exist|not found))' <<<"$msg"
 }
 
 read_user_default_bool() {
@@ -1428,7 +1428,7 @@ is_simbox_managed_sshd_dropin() {
     case "$trimmed" in
       \#*) continue ;;
     esac
-    if ! printf '%s\n' "$trimmed" | LC_ALL=C grep -Eiq '^(MaxSessions|MaxStartups|UseDNS)([[:space:]]+|=)[[:graph:]]+([[:space:]]*(#.*)?)?$'; then
+    if ! LC_ALL=C grep -Eiq '^(MaxSessions|MaxStartups|UseDNS)([[:space:]]+|=)[[:graph:]]+([[:space:]]*(#.*)?)?$' <<<"$trimmed"; then
       return 1
     fi
   done <<EOF
@@ -1584,7 +1584,7 @@ EOF
     local eff_max=""
     eff_out="$(exec_privileged "$sshd_bin" -T -f "$sshd_conf" -C "user=${target_user},host=localhost,addr=127.0.0.1" 2>/dev/null)" || eff_rc=$?
     if [[ "$eff_rc" -eq 0 && -n "$eff_out" ]]; then
-      eff_max="$(printf '%s\n' "$eff_out" | tr -d '\r' | LC_ALL=C grep -Eim 1 '^[[:space:]]*maxsessions[[:space:]]+[0-9]+[[:space:]]*$' | LC_ALL=C awk '{print $2}' || true)"
+      eff_max="$(printf '%s\n' "$eff_out" | tr -d '\r' | LC_ALL=C grep -Ei '^[[:space:]]*maxsessions[[:space:]]+[0-9]+[[:space:]]*$' | LC_ALL=C awk 'NR == 1 {print $2}' || true)"
     fi
 
     cleanup_sshd_temps

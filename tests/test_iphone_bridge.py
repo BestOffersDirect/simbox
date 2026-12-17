@@ -159,8 +159,9 @@ class TestParsersAndValidators:
         sample = (
             '{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [' + "9" * 5000 + "]}}"
         )
-        with pytest.raises(IphoneBridgeError, match="Malformed JSON"):
+        with pytest.raises(IphoneBridgeError, match="Malformed JSON") as caught:
             parse_simctl_devices(sample)
+        assert caught.value.hint and "retry" in caught.value.hint
 
     def test_extract_runtime_names_returns_empty_on_integer_limit_error(self) -> None:
         runtimes_json = '{"runtimes": [' + "9" * 5000 + "]}"
@@ -243,8 +244,10 @@ class TestParsersAndValidators:
             assert parsed_bad.runtimes == []
 
     def test_parse_guest_environment_wraps_json_integer_limit_error(self) -> None:
-        with pytest.raises(IphoneBridgeError, match="Malformed guest environment JSON"):
+        with pytest.raises(IphoneBridgeError, match="Malformed guest environment JSON") as caught:
             parse_guest_environment('{"x": ' + "9" * 5000 + "}")
+        assert caught.value.hint is not None
+        assert "retry" in caught.value.hint
 
     def test_udid_bundle_id_and_url_validators(self) -> None:
         assert validate_udid("booted") == "booted"
