@@ -6313,7 +6313,8 @@ def run_xtool_command(
 
     raw_xtool_bin = shutil.which("xtool")
     xtool_bin = os.path.abspath(raw_xtool_bin) if raw_xtool_bin is not None else None
-    argv = (xtool_bin or "xtool", subcommand, *clean_extra)
+    xtool_arg = "--version" if subcommand == "version" else subcommand
+    argv = (xtool_bin or "xtool", xtool_arg, *clean_extra)
     if dry_run:
         return XtoolRunResult(
             ok=True,
@@ -6336,7 +6337,7 @@ def run_xtool_command(
         raise FabricError(
             f"xtool {subcommand!r} routed to remote node {selected.node_id!r}; "
             "use 'simbox build' / 'simbox test' for remote mesh step dispatch.",
-            hint=f"Run: simbox build --target-node {selected.node_id} -- xtool {subcommand}",
+            hint=f"Run: simbox build --target-node {selected.node_id} -- xtool {xtool_arg}",
         )
     if xtool_bin is None:
         raise FabricError(

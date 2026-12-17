@@ -1539,6 +1539,38 @@ def test_native_maestro_wait_for_animation_polls_stability_and_fails_honestly(
     assert capture_err_drv.calls == []
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_xtool_version_uses_global_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    drv = _InteropFakeDriver(
+        node_id="local-x86sim",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        steps=(StepKind.BUILD,),
+    )
+    manifest = drv.probe_capabilities()
+    monkeypatch.setattr("simbox.fabric.interop.shutil.which", lambda name: "/bin/xtool")
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="xtool 1.25.0", stderr="")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", fake_run)
+    result = run_xtool_command(
+        SimboxPaths(home=tmp_path),
+        "version",
+        workspace_dir=tmp_path,
+        dry_run=dry_run,
+        executors={manifest.node_id: (manifest, drv)},
+    )
+    assert result.ok
+    assert result.subcommand == "version"
+    assert result.argv == ("/bin/xtool", "--version")
+    assert calls == ([] if dry_run else [result.argv])
+
+
 def test_xtool_relative_path_resolved_to_absolute_before_chdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
