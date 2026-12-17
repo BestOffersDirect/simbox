@@ -197,6 +197,10 @@ def test_export_and_download(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     PROJECT.mkdir()
+    (PROJECT / "project.pbxproj").touch()
+    scheme = PROJECT / "xcshareddata/xcschemes/SimboxProbe.xcscheme"
+    scheme.parent.mkdir(parents=True)
+    scheme.touch()
     if method == "app-store-connect":
         tools.clear()
         tools.update(fake_profile(True))
@@ -247,6 +251,7 @@ def test_export_and_download(
     def stream(client: Any, cmd: str, dest: Path, **kw: Any) -> int:
         args = client.build_ssh_argv(cmd)
         assert "StrictHostKeyChecking=yes" in args and "ControlMaster=auto" not in args
+        assert "GlobalKnownHostsFile=/dev/null" in args and "UpdateHostKeys=no" in args
         if cmd.startswith("cat "):
             assert mac["export_id"] in cmd
             dest.write_bytes(b"corrupt" if corrupt else content)
@@ -263,12 +268,26 @@ def test_export_and_download(
     result = transfer()
     assert Path(result["artifact"]).read_bytes() == content
     assert result["sha256"] == mac["sha256"]
+    assert PROFILE not in str(result) and TEAM not in str(result)
+    with pytest.raises(FabricError, match="unique"):
+        transfer()
+    mac["build"] = "2"
+    with pytest.raises(FabricError, match="metadata"):
+        transfer()
+    mac["build"] = "1"
     corrupt = True
-    with pytest.raises(FabricError, match="digest"):
+    with pytest.raises(FabricError, match="SHA-256"):
         transfer()
-    mac["revision"] = "c" * 40
-    with pytest.raises(FabricError, match="transfer"):
-        transfer()
+    corrupt = False
+    for field in ("revision", "scheme", "project", "signing_sha256", "provenance"):
+        old = mac[field]
+        mac[field] = "c" * 40
+        with pytest.raises(FabricError, match="transfer"):
+            transfer()
+        mac[field] = old
+    scheme.unlink()
+    with pytest.raises(FabricError, match="shared scheme"):
+        export.export_app(tmp_path / "mac", *SOURCE, method, dry_run=False)
 
 
 @pytest.mark.parametrize(

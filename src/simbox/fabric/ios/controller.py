@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import shlex
 import shutil
@@ -14,11 +13,11 @@ from simbox.core.fs import (
     atomic_write_json,
     ensure_free_disk_space,
     fsync_dir,
-    read_bounded_regular_bytes,
+    try_rename_noreplace,
 )
 from simbox.core.validate import strict_json_loads
 from simbox.errors import FabricError, SshError
-from simbox.fabric.ios.ipa import MAX_IPA
+from simbox.fabric.ios.ipa import MAX_IPA, inspect_ipa, private_root
 from simbox.ssh import GuestSshClient, SshConfig
 
 
@@ -71,9 +70,8 @@ def remote_export(
         'cd "$HOME/simbox-source" && SIMBOX_HOME="$HOME/.local/share/simbox" '
         'exec "$HOME/.local/bin/simbox" ' + args
     )
-    root = (home / "physical-ios").absolute()
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    ensure_free_disk_space(root, MAX_IPA + (16 << 20))
+    root = private_root(home)
+    ensure_free_disk_space(root, 2 * MAX_IPA + (16 << 20))
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp)
         response = stage / "response"
@@ -86,9 +84,19 @@ def remote_export(
                 or receipt.get("exported") is not True
                 or receipt.get("uploaded") is not False
                 or receipt.get("dry_run") is not False
+                or receipt.get("provenance") != "apple-hardware"
                 or any(
                     receipt.get(k) != plan[k]
-                    for k in ("revision", "method", "bundle", "scheme", "signing")
+                    for k in (
+                        "revision",
+                        "method",
+                        "bundle",
+                        "scheme",
+                        "signing",
+                        "project",
+                        "signing_sha256",
+                        "destination",
+                    )
                 )
                 or not re.fullmatch("[a-f0-9]{32}", receipt["export_id"])
                 or not re.fullmatch("[a-f0-9]{64}", receipt["sha256"])
@@ -111,11 +119,21 @@ def remote_export(
                 "Mac export or transfer failed. Check the Mac before retrying.",
                 hint="Check the SSH host key, checkout, signing setup and local Mac export.",
             ) from exc
+        check = stage / "verify"
+        check.mkdir(mode=0o700)
+        app = inspect_ipa(
+            ipa,
+            check,
+            plan["bundle"],
+            expected=receipt["sha256"],
+            store=plan["method"] == "app-store-connect",
+        )
         if (
-            hashlib.sha256(read_bounded_regular_bytes(ipa, MAX_IPA)).hexdigest()
-            != receipt["sha256"]
+            app.build != receipt["build"]
+            or app.team != team
+            or app.profile.lower() != profile.lower()
         ):
-            raise FabricError("Transferred IPA digest mismatch")
+            raise FabricError("Transferred IPA build or signing metadata mismatch")
         manifest = dict(
             plan,
             dry_run=False,
@@ -125,9 +143,11 @@ def remote_export(
             xcode=receipt["xcode"],
             build=receipt["build"],
             transport="ssh",
+            provenance="apple-hardware",
         )
         atomic_write_json(result / "manifest.json", manifest, mode=0o600)
         dest = root / run
-        result.rename(dest)
+        if not try_rename_noreplace(result, dest):
+            raise FabricError("Cannot publish a unique Linux export atomically")
         fsync_dir(root)
     return dict(manifest, artifact=str(dest / "app.ipa"))

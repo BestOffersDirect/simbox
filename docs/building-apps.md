@@ -163,6 +163,49 @@ simbox turbo net mock-add iphone https://api.example.com/v1 --status 500
 simbox turbo net mock-clear iphone
 ```
 
+## Export a signed iPhone app on a Mac
+
+Prepare a genuine, authorized Mac with Xcode, a local signing identity and the
+installed manual profile for your bundle. Install the same Simbox revision as
+`~/.local/bin/simbox` on the Mac. Use a dedicated, reviewed checkout at
+`~/simbox-source` with the exact commit, project and shared scheme tracked.
+Check ignored files and build scripts yourself. The Mac checks Git status and
+HEAD before and after the build. It does not attest ignored inputs.
+
+On Linux, independently verify the Mac SSH host key and provision the exact
+entry in `~/.ssh/known_hosts` for port 22. Use noninteractive credentials.
+Set `MAC` to the trusted user@host, `APP_REV` to the full lowercase Git revision,
+and supply your bundle, team ID and profile UUID privately. Plan offline first.
+
+```bash
+simbox physical-ios export --mac "$MAC" --project examples/physical-ios/SimboxProbe.xcodeproj \
+  --scheme SimboxProbe --bundle-id "$BUNDLE" --revision "$APP_REV" \
+  --team "$TEAM" --profile "$PROFILE" --method debugging --dry-run --json
+```
+
+The plan checks syntax only. After authorization, omit `--dry-run` to run Xcode
+and verify the exported signature on the Mac. Linux checks the transfer digest,
+bundle, build, signing metadata and CMS integrity with OpenSSL. Apple trust and
+provisioning decisions remain with Apple tools and the phone. Keep the manifest
+and unchanged IPA under `$SIMBOX_HOME/physical-ios`. The Mac retains the archive.
+The separate `app-store-connect` method only exports locally on the Mac and
+returns the artifact to the controller. It never uploads or authorizes a USB test.
+
+For an offline device preflight, set `IPA` and `DIGEST` from your trusted debugging
+export. A dry run alone supplies no evidence that the phone accepted the build.
+
+```bash
+simbox physical-ios run --ipa "$IPA" --sha256 "$DIGEST" --revision "$APP_REV" \
+  --bundle-id "$BUNDLE" --dry-run --json
+```
+
+After a separately approved probe and pin, choose **one** authorized operation
+and replace `--dry-run` with `--confirm-install`. Use `install` for version readback,
+`run` for CoreDevice launch and a fresh stdout challenge, or `manual` for the
+probe app's shared Documents challenge. For manual mode open the app yourself
+within 90 seconds. Existing bundles are refused. An interrupted install may
+leave the app installed. Inspect the phone before considering another attempt.
+
 ## Inspect an authorized iPhone from Linux
 
 Use a dedicated Linux account and an existing trusted USB pairing with local

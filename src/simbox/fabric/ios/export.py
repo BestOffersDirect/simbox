@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import plistlib
 import re
@@ -11,11 +12,17 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_bytes, atomic_write_json, ensure_free_disk_space, fsync_dir
+from simbox.core.fs import (
+    atomic_write_bytes,
+    atomic_write_json,
+    ensure_free_disk_space,
+    fsync_dir,
+    try_rename_noreplace,
+)
 from simbox.core.subproc import c_locale_env, run_process_group_bounded
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.darwin_host import probe_darwin_hardware_provenance
-from simbox.fabric.ios.ipa import inspect_ipa, validate_identity
+from simbox.fabric.ios.ipa import inspect_ipa, private_root, validate_identity
 
 
 def _command(argv: list[str], stage: str, *, logs: bool = False) -> str:
@@ -44,17 +51,20 @@ def _command(argv: list[str], stage: str, *, logs: bool = False) -> str:
     return out
 
 
-def _source(revision: str, project: Path) -> None:
+def _source(revision: str, project: Path, scheme: str) -> None:
     if _command(
         ["git", "rev-parse", "--verify", "HEAD"], "revision"
     ).strip() != revision or _command(
         ["git", "status", "--porcelain", "--untracked-files=normal"], "clean checkout"
     ):
         raise FabricError("Use a clean Mac checkout at the requested revision")
-    _command(
-        ["git", "ls-files", "--error-unmatch", "--", str(project / "project.pbxproj")],
-        "tracked project",
-    )
+    for path in (
+        project / "project.pbxproj",
+        project / "xcshareddata" / "xcschemes" / f"{scheme}.xcscheme",
+    ):
+        if not path.is_file() or path.resolve() != Path.cwd() / path:
+            raise FabricError("Expected a regular project and shared scheme in the checkout")
+        _command(["git", "ls-files", "--error-unmatch", "--", str(path)], "tracked project")
 
 
 def export_app(
@@ -102,6 +112,8 @@ def export_app(
         "bundle": bundle,
         "revision": revision,
         "scheme": scheme,
+        "project": str(project),
+        "signing_sha256": hashlib.sha256(f"{team}:{profile.lower()}".encode()).hexdigest(),
         "dry_run": dry_run,
         "uploaded": False,
         "exported": False,
@@ -116,15 +128,15 @@ def export_app(
         return result
     if not probe_darwin_hardware_provenance().is_genuine_apple_hardware:
         raise FabricError("Export requires an authorized Apple hardware Mac with Xcode")
-    if not project.resolve(strict=True).is_relative_to(Path.cwd()):
-        raise FabricError("Project must stay in the trusted checkout")
-    _source(revision, project)
+    _source(revision, project, scheme)
     version = _command(["xcodebuild", "-version"], "Xcode version")
     match = re.search(r"^Xcode ([0-9]+(?:\.[0-9]+){0,2})$", version, re.MULTILINE)
     if not match:
         raise FabricError("Unknown Xcode version")
-    root = (home / "physical-ios" / "exports").absolute()
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root = private_root(home) / "exports"
+    root.mkdir(exist_ok=True, mode=0o700)
+    if root.is_symlink() or root.stat().st_mode & 0o077 or root.stat().st_uid != os.getuid():
+        raise FabricError("Expected a private export directory")
     ensure_free_disk_space(root, 5 << 30)
     run = secrets.token_hex(16)
     with tempfile.TemporaryDirectory(dir=root) as temp:
@@ -194,9 +206,10 @@ def export_app(
             ["codesign", "--verify", "--strict", "--deep", f"-R={requirement}", str(payload)],
             "exported signature verification",
         )
-        _source(revision, project)
+        _source(revision, project, scheme)
         result.update(
             exported=True,
+            provenance="apple-hardware",
             xcode=match[1],
             build=app.build,
             sha256=app.digest,
@@ -212,6 +225,7 @@ def export_app(
             {k: v for k, v in result.items() if k != "artifact"},
             mode=0o600,
         )
-        publish.rename(root / run)
+        if not try_rename_noreplace(publish, root / run):
+            raise FabricError("Cannot publish a unique Mac export atomically")
         fsync_dir(root)
     return result

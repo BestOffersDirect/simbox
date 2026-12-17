@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import plistlib
 import re
 import shutil
@@ -40,6 +41,15 @@ class DeviceApp:
     profile: str
     sharing: bool
     devices: tuple[str, ...] = field(repr=False)
+
+
+def private_root(home: Path) -> Path:
+    root = (home / "physical-ios").absolute()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise FabricError("Expected a private, owner-only physical-ios directory")
+    return root
 
 
 def validate_identity(bundle: str, revision: str) -> None:

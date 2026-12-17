@@ -22,7 +22,7 @@ from simbox.core.subproc import c_locale_env, run_process_group_bounded
 from simbox.core.validate import strict_json_loads
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.ios import bridge
-from simbox.fabric.ios.ipa import MAX_IPA, inspect_ipa, validate_identity
+from simbox.fabric.ios.ipa import MAX_IPA, inspect_ipa, private_root, validate_identity
 
 
 def _invoke(python: Path, work: Path, req: dict[str, Any]) -> dict[str, Any]:
@@ -153,7 +153,6 @@ def device_action(
     confirm: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    root = (home / "physical-ios").absolute()
     if action not in ("probe", "install", "manual", "run"):
         raise FabricError("Unknown USB action")
     if action == "probe" and (ipa is not None or dry_run or confirm):
@@ -164,9 +163,7 @@ def device_action(
             raise FabricError("Provide a device .ipa and the trusted lowercase SHA-256")
         if confirm == dry_run:
             raise FabricError("Choose exactly one of --dry-run or --confirm-install")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
-        raise FabricError("Expected a private, owner-only physical-ios directory")
+    root = private_root(home)
     ensure_free_disk_space(root, (MAX_IPA if ipa else 0) + (16 << 20))
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)

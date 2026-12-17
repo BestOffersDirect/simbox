@@ -367,6 +367,8 @@ class GuestSshClient:
             "-o",
             "LogLevel=ERROR",
         ]
+        if self.config.require_known_host:
+            opts.extend(["-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no"])
         ctrl_path = self.control_path if isinstance(_control_path, _UnsetType) else _control_path
         if ctrl_path is not None:
             persist_val = (
