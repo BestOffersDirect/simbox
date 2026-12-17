@@ -409,6 +409,11 @@ class TestControlMasterMultiplexing:
         p_remote = c_remote.control_path
         assert p1 is not None and p2 is not None and p3 is not None and p_remote is not None
         assert p1 == p2
+        strict = GuestSshClient(
+            SshConfig(port=2222, known_hosts_file=tmp_path / "kh", require_known_host=True)
+        )
+        assert strict.control_path is not None and strict.control_path != p1
+        assert f'ControlPath="{strict.control_path}"' in strict.build_ssh_argv("true")
         assert p1 != p3
         assert p1 != p_remote
         assert p1.name.startswith("m-l-2222-") and p1.name.endswith(".sock")

@@ -18,7 +18,7 @@ Not every backend has the same technical capabilities—or the same legal and li
 | `linux-kvm-vm` | reims-vgpu and QEMU KVM/TCG | Unit tests and [live macOS 26 KVM measurements](benchmarks.md) | `linux-kvm` |
 | `mac-native` | macOS with Xcode, simctl and xcodebuild | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `mac-tart-vm` | Tart on bare-metal Apple Silicon | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
-| `physical-ios` | Paired iOS device and a Mac with devicectl | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |
+| `physical-ios` | Paired iOS device with Mac devicectl or the separate Linux USB controller | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |
 | `android` | Android SDK, Emulator and ADB | Implemented and unit-tested with mocks, live emulator sign-off pending | `android-host` |
 | `external-interop` | simlock, agent-device, Maestro and xtool | Adapter tests only. Check the installed peer tool separately. | `external-provider` |
 
@@ -41,6 +41,22 @@ Live results cover the measured host and operation. They do not establish end-to
 | `external-interop` | Capabilities depend on the installed tool. | CLI adapters for leases, device binding, flows and xtool. No independent `SimboxDriver` lifecycle. |
 
 For an APK, Simbox reads the authoritative package name from the binary AXML in `AndroidManifest.xml` using only the Python standard library. Verification and sweeps reject a conflicting bundle ID before installation. Live emulator sign-off remains pending.
+
+### Cross-backend acceptance
+
+The [SimboxProbe guide](../examples/physical-ios/README.md) covers simulator
+screenshots, explicit SSH sessions into already running KVM and Tart guests,
+Android APK verification and physical iPhone challenge responses. The standalone
+acceptance command leaves the general Tart driver and its capability claims
+unchanged. Missing hosts, incomplete probes and mock results cannot satisfy the
+live matrix. Signing, export and distribution remain separate gates.
+
+The [Linux USB controller](building-apps.md#inspect-an-authorized-iphone-from-linux)
+checks existing trust without initiating pairing. It can request a debugging
+export from an authorized Mac and verify the transferred IPA. Install-only
+checks the installed version. Automated and manual verification additionally
+require the test app's challenge response. Neither mode supplies screenshots,
+test-manager execution or log capture. Live acceptance is pending.
 
 ### Flutter and signed iOS artifacts
 

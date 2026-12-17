@@ -17,7 +17,7 @@ Run `uv tool update-shell` (or `pipx ensurepath`), then open a new terminal.
 
 ### `No matching distribution found` or a Python version error
 
-Simbox needs Python 3.12 or newer. From the root of the 0.2.0 checkout, run
+Simbox needs Python 3.12 or newer. From the root of the 0.1.2 checkout, run
 `uv tool install --python 3.12 .` to install the CLI used in this guide.
 
 ### `pip install simbox` says the environment is externally managed

@@ -33,10 +33,23 @@ class _ArchiveReader(io.BufferedReader):
         return data
 
 
-def inspect_apk_package(fd: int) -> str:
+def inspect_apk_package(fd: int, *, probe_revision: str | None = None) -> str:
     """Read from an open regular file descriptor owned by the caller."""
     try:
         with _ArchiveReader(io.FileIO(fd, closefd=False)) as stream, zipfile.ZipFile(stream) as apk:
+            if probe_revision is not None:
+                stamps = [e for e in apk.infolist() if e.filename == "assets/revision"]
+                if (
+                    len(stamps) != 1
+                    or stamps[0].orig_filename != "assets/revision"
+                    or stat.S_IFMT(stamps[0].external_attr >> 16) not in (0, stat.S_IFREG)
+                    or stamps[0].file_size != len(probe_revision)
+                    or stamps[0].compress_size > 256
+                    or stamps[0].flag_bits & 1
+                    or stamps[0].compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or apk.read(stamps[0]) != probe_revision.encode("ascii")
+                ):
+                    raise FabricError("Wrong Android probe revision")
             entries = [entry for entry in apk.infolist() if entry.filename == _MANIFEST]
             if len(entries) != 1 or entries[0].orig_filename != _MANIFEST:
                 raise FabricError("Android APK requires exactly one AndroidManifest.xml")

@@ -5423,7 +5423,8 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_sig, raising=False)
             mp.setattr(client, "ps", lambda *_a, **_kw: {})
-            if case == "deadline":
+            # Keep the retry-count and deadline cases independent of filesystem latency.
+            if case in {"storm", "deadline"}:
                 mp.setattr(turbo_pool.time, "monotonic", lambda: clock[0])
             state_file = paths.native_freeze_dir / "phone.json"
             if case in {"all_stopped", "late_sibling", "late_helper_no_name"}:

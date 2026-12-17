@@ -332,6 +332,7 @@ class GuestSshClient:
                 self.config.user,
                 identity_key,
                 str(self.known_hosts_path),
+                self.config.require_known_host,
             ],
             separators=(",", ":"),
         ).encode("utf-8")
@@ -359,12 +360,16 @@ class GuestSshClient:
             "-o",
             f"ConnectTimeout={self.config.connect_timeout}",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            "StrictHostKeyChecking=yes"
+            if self.config.require_known_host
+            else "StrictHostKeyChecking=accept-new",
             "-o",
             f"UserKnownHostsFile={_format_ssh_config_path(self.known_hosts_path)}",
             "-o",
             "LogLevel=ERROR",
         ]
+        if self.config.require_known_host:
+            opts.extend(["-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no"])
         ctrl_path = self.control_path if isinstance(_control_path, _UnsetType) else _control_path
         if ctrl_path is not None:
             persist_val = (

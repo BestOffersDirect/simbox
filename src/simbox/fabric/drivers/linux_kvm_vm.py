@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox.core.host import probe_host_vulkan_gpu
+from simbox.core.subproc import c_locale_env, run_process_group_bounded
 from simbox.core.validate import validate_positive_timeout
 from simbox.engine import get_engine_status
 from simbox.errors import FabricError, ProfileError, SimboxError, VmError
@@ -163,6 +164,29 @@ def _profile_runtime_tokens(profile: VmProfile) -> tuple[str, ...]:
         else:
             tokens.append(f"macOS {version}")
     return tuple(tokens)
+
+
+def _qemu_loads(binary: Path | None, warnings: list[str]) -> bool:
+    if binary is None:
+        return False
+    try:
+        rc, out, _, cut, _ = run_process_group_bounded(
+            [str(binary), "--version"],
+            cwd=None,
+            env=c_locale_env(),
+            timeout_seconds=3,
+            max_stream_bytes=4096,
+        )
+        if rc == 0 and not cut and out.startswith("QEMU emulator version "):
+            return True
+    except (OSError, SimboxError):
+        pass
+    warnings.append(
+        sanitize_warning(
+            f"{binary.name} failed its version check. Check engine dependencies with simbox doctor."
+        )
+    )
+    return False
 
 
 def _supported_kvm_runtimes(
@@ -445,12 +469,14 @@ class LinuxKvmVmDriver:
             else None
         )
 
+        warnings: list[str] = [sanitize_warning(w) for w in engine_status.warnings if w]
         supported_runtimes = _supported_kvm_runtimes(
-            has_qemu_x86_64=engine_status.qemu_x86_64 is not None,
-            has_qemu_aarch64=engine_status.qemu_aarch64 is not None,
+            has_qemu_x86_64=engine_status.installed
+            and _qemu_loads(engine_status.qemu_x86_64, warnings),
+            has_qemu_aarch64=engine_status.installed
+            and _qemu_loads(engine_status.qemu_aarch64, warnings),
         )
 
-        warnings: list[str] = [sanitize_warning(w) for w in engine_status.warnings if w]
         gpu_available = False
         gpu_name: str | None = None
         gpu_label: str | None = None
@@ -471,7 +497,7 @@ class LinuxKvmVmDriver:
                     warnings.append(sanitize_warning(kvm_warning))
             if not supported_runtimes:
                 degraded = True
-                warnings.append("No QEMU system binaries discovered alongside reims-ctl.")
+                warnings.append("No QEMU system binaries available alongside reims-ctl.")
 
             try:
                 gpu_probe = probe_host_vulkan_gpu()

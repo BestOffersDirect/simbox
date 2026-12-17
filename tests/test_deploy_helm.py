@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,9 @@ def test_chart_defaults() -> None:
     assert chart["apiVersion"] == "v2"
     assert chart["type"] == "application"
     assert chart["name"] == "simbox"
-    assert chart["version"] == chart["appVersion"] == "0.2.0"
+    with (DEPLOY.parent / "pyproject.toml").open("rb") as project:
+        version = tomllib.load(project)["project"]["version"]
+    assert chart["version"] == chart["appVersion"] == version
     assert chart["annotations"]["licenses"] == "MIT"
     values = yaml.safe_load((CHART / "values.yaml").read_text())
     assert values["replicaCount"] == 1

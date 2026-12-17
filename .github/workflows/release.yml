@@ -40,7 +40,7 @@ jobs:
           for f in src/simbox/guest/*.sh; do
             bash -O compat32 -n "$f" || exit 1
           done
-          shellcheck src/simbox/guest/*.sh
+          shellcheck src/simbox/guest/*.sh examples/physical-ios/android/build.sh
           pytest -n auto
 
       - name: Build sdist and wheel
@@ -52,6 +52,7 @@ jobs:
           /tmp/simbox-release-venv/bin/pip install --no-deps dist/*.whl
           /tmp/simbox-release-venv/bin/simbox --version
           /tmp/simbox-release-venv/bin/simbox --help >/dev/null
+          /tmp/simbox-release-venv/bin/simbox acceptance --help >/dev/null
           /tmp/simbox-release-venv/bin/simbox completion bash | bash -n
           /tmp/simbox-release-venv/bin/python - <<'PY'
           import importlib.resources

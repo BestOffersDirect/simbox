@@ -5,10 +5,15 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.1.2] - Unreleased
+
+Live Mac, Tart and signing verification remain open for 0.2.0.
 
 ### Added
 
+- `simbox physical-ios` can inspect an existing trusted USB session and check a development IPA exported by an authorized Mac. The Mac bridge uses pinned SSH and manual signing. Device installation and launch still need live sign-off.
+- `simbox acceptance` checks the SimboxProbe revision on a selected backend and summarizes private receipts offline. Mock coverage and missing hosts remain separate from live results.
+- Linux VM routing now checks whether each QEMU binary can load before offering its runtimes.
 - The generated `verify-pr` workflow now checks the project and expands planned sweep cases offline. A Linux and Mac example covers remote build, verified artifact transfer, visual comparison and replay with a loopback regression test.
 - `simbox setup`: one guided, resumable command that installs the simulator engine, Apple parts, and runtime, and creates a simulator. `--dev` adds the app build tools and `--dry-run` only reports what is missing.
 - Everyday commands `status`, `start`, `stop`, `open`, `screenshot`, `new`, and `run`. They accept plain device names such as `ipad`, and need no name at all when there is only one simulator.
@@ -110,6 +115,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
-[0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.1...HEAD
+[0.1.2]: https://github.com/anshpay/simbox/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/anshpay/simbox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anshpay/simbox/releases/tag/v0.1.0
