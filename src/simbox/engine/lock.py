@@ -17,6 +17,8 @@ from simbox.paths import SimboxPaths
 logger = logging.getLogger("simbox.engine")
 
 ENGINE_INSTALL_LOCK_NAME = ".install.lock"
+# Older source installers still publish into this engine directory during upgrades.
+LEGACY_SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
 SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
 
 
@@ -149,12 +151,8 @@ def engine_install_locks(
         engine_key = str(engine_dir.absolute())
 
     targets_by_key: dict[tuple[str, str], tuple[Path, str, bool, bool]] = {
-        (engine_key, ENGINE_INSTALL_LOCK_NAME): (
-            engine_dir,
-            ENGINE_INSTALL_LOCK_NAME,
-            True,
-            False,
-        ),
+        (engine_key, name): (engine_dir, name, True, False)
+        for name in (ENGINE_INSTALL_LOCK_NAME, LEGACY_SOURCE_INSTALL_LOCK_NAME)
     }
 
     for extra_dir in lock_dirs:

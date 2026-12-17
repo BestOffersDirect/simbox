@@ -48,7 +48,7 @@ from simbox.engine.models import (
     ReleaseAsset,
     ReleaseInfo,
 )
-from simbox.engine.status import get_engine_status, source_manifest_path
+from simbox.engine.status import get_engine_status, load_manifest, source_manifest_path
 from simbox.errors import EngineInstallError
 from simbox.paths import SimboxPaths
 
@@ -388,18 +388,6 @@ def install_prebuilt_engine(
             )
 
         if os.path.lexists(release_dir) and not force:
-            cached_manifest_ok = True
-            cached_manifest_path = release_dir / "engine-manifest.json"
-            if cached_manifest_path.is_file() and not cached_manifest_path.is_symlink():
-                try:
-                    cached_doc = json.loads(cached_manifest_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    cached_manifest_ok = False
-                else:
-                    if not isinstance(cached_doc, dict) or (
-                        cached_doc.get("archive_name") not in (None, release.archive_asset.name)
-                    ):
-                        cached_manifest_ok = False
             if (
                 release_dir.is_dir()
                 and not release_dir.is_symlink()
@@ -408,13 +396,14 @@ def install_prebuilt_engine(
                 and (release_dir / "bin" / "reims-ctl").is_file()
                 and not (release_dir / "bin" / "reims-ctl").is_symlink()
                 and os.access(release_dir / "bin" / "reims-ctl", os.X_OK)
-                and cached_manifest_ok
             ):
-                _atomic_update_symlink(
-                    paths.engine_current_link, Path("releases") / release.version
-                )
-                _unlink_source_manifest(paths)
-                return get_engine_status(paths)
+                _, cached_manifest = load_manifest(release_dir)
+                if cached_manifest.get("archive_name") == release.archive_asset.name:
+                    _atomic_update_symlink(
+                        paths.engine_current_link, Path("releases") / release.version
+                    )
+                    _unlink_source_manifest(paths)
+                    return get_engine_status(paths)
             raise EngineInstallError(
                 f"Existing release entry {release_dir} is incomplete or invalid; "
                 "re-run with --force"

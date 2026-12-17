@@ -305,7 +305,7 @@ def _terminate_process_group(proc: subprocess.Popen[bytes], pgid: int) -> None:
 def run_process_group_bounded(
     argv: Sequence[str],
     *,
-    cwd: Path | str,
+    cwd: Path | str | None,
     env: Mapping[str, str],
     timeout_seconds: float,
     max_stream_bytes: int,
@@ -330,7 +330,7 @@ def run_process_group_bounded(
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=str(cwd),
+            cwd=str(cwd) if cwd is not None else None,
             env=dict(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

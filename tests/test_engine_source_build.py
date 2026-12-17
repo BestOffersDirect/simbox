@@ -3125,14 +3125,14 @@ esac
         paths_m = SimboxPaths(home=lock_root / "m_simbox")
         paths_m.ensure_dirs()
 
-        acquired_order: list[Path] = []
+        acquired_order: list[tuple[Path, str]] = []
         real_acquire = __import__(
             "simbox.engine.source_build", fromlist=["_acquire_dir_lock"]
         )._acquire_dir_lock
 
         @contextlib.contextmanager
         def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: object):  # type: ignore[no-untyped-def]
-            acquired_order.append(lock_dir.resolve())
+            acquired_order.append((lock_dir.resolve(), lock_name))
             with real_acquire(lock_dir, lock_name, **kwargs):
                 yield
 
@@ -3142,7 +3142,14 @@ esac
         ):
             pass
 
-        expected_sorted = sorted([paths_m.engine_dir.resolve(), dir_a.resolve(), dir_z.resolve()])
+        expected_sorted = sorted(
+            [
+                (paths_m.engine_dir.resolve(), ".install.lock"),
+                (paths_m.engine_dir.resolve(), ".source-install.lock"),
+                (dir_a.resolve(), ".simbox-source-install.lock"),
+                (dir_z.resolve(), ".simbox-source-install.lock"),
+            ]
+        )
         assert acquired_order == expected_sorted
 
         # End-to-end install_engine_from_source holds shared Cargo + XDG locks across build,
@@ -3390,6 +3397,7 @@ esac
             [
                 (resolved_eng, _SHARED_SOURCE_INSTALL_LOCK_NAME),
                 (resolved_eng, _SOURCE_INSTALL_LOCK_NAME),
+                (resolved_eng, ".source-install.lock"),
             ]
         )
 

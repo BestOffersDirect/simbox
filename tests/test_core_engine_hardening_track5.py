@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import io
 import json
@@ -177,7 +178,21 @@ def test_doctor_downgrades_kvm_fail_to_warn_for_tcg_profile(tmp_path: Path) -> N
         detail="Missing /dev/kvm.",
     )
     fake_ok = doctor.CheckResult(name="ok", severity=doctor.Severity.OK, summary="ok")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 16777216 kB\nSwapTotal: 1048576 kB\n")
     with (
+        patch.object(doctor, "_PROC_MEMINFO", meminfo),
+        patch("platform.release", return_value="6.12.0"),
+        patch("platform.machine", return_value="x86_64"),
+        patch("os.cpu_count", return_value=8),
+        patch.object(doctor, "_check_disk", return_value=(fake_ok, 100.0, "ext4")),
+        patch.object(doctor, "_check_host_libs", return_value=fake_ok),
+        patch.object(doctor, "get_engine_status", return_value=None),
+        patch.object(doctor, "_check_engine", return_value=fake_ok),
+        patch.object(doctor, "_check_mglru", return_value=fake_ok),
+        patch.object(doctor, "_check_kvm_tuning", return_value=fake_ok),
+        patch.object(doctor, "_check_arm64_tcg", return_value=fake_ok),
+        patch.object(doctor, "_check_native_ios", return_value=fake_ok),
         patch("simbox.doctor._check_device_rw", side_effect=[fake_kvm_fail, fake_ok]),
         patch("simbox.doctor._check_vulkan", return_value=(fake_ok, ())),
         patch("simbox.doctor._check_vm_storage", return_value=fake_ok),
@@ -317,7 +332,34 @@ def test_source_build_run_checked_retains_tail_and_marks_truncation(tmp_path: Pa
     assert "FINAL_COMPILER_ERROR" in exc_info.value.stderr
 
 
-def test_prebuilt_cache_rejects_mismatched_archive_name(tmp_path: Path) -> None:
+def test_legacy_source_lock_excludes_new_installers(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    paths.ensure_dirs()
+    with (paths.engine_dir / ".source-install.lock").open("wb") as legacy:
+        fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for acquire in (engine_install_lock, source_build._source_install_locks):
+            with pytest.raises(EngineInstallError, match="already in progress"), acquire(paths):
+                pytest.fail("concurrent install entered the protected section")
+    with engine_install_lock(paths):
+        pass
+
+
+def test_source_command_can_inherit_deleted_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd = tmp_path / "deleted"
+    cwd.mkdir()
+    with monkeypatch.context() as isolated:
+        isolated.chdir(cwd)
+        cwd.rmdir()
+        completed = source_build._run_checked(["/bin/echo", "inherited"], timeout=5)
+    assert completed.stdout.strip() == "inherited"
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "legacy", "wrong", "deep", "oversized", "symlink", "matching"]
+)
+def test_prebuilt_cache_requires_matching_manifest(tmp_path: Path, case: str) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox")
     release_dir = paths.engine_releases_dir / "1.0.0"
     bin_dir = release_dir / "bin"
@@ -325,10 +367,6 @@ def test_prebuilt_cache_rejects_mismatched_archive_name(tmp_path: Path) -> None:
     ctl = bin_dir / "reims-ctl"
     ctl.write_text("#!/bin/sh\n", encoding="utf-8")
     ctl.chmod(0o755)
-    (release_dir / "engine-manifest.json").write_text(
-        json.dumps({"version": "1.0.0", "archive_name": "reims-1.0.0-linux-arm64.tar.gz"}),
-        encoding="utf-8",
-    )
 
     release = ReleaseInfo(
         tag="v1.0.0",
@@ -344,15 +382,37 @@ def test_prebuilt_cache_rejects_mismatched_archive_name(tmp_path: Path) -> None:
         ),
     )
 
+    manifest = release_dir / "engine-manifest.json"
+    valid = json.dumps({"archive_name": release.archive_asset.name})
+    if case == "symlink":
+        target = tmp_path / "manifest"
+        target.write_text(valid)
+        manifest.symlink_to(target)
+    elif case != "missing":
+        manifest.write_text(
+            {
+                "legacy": '{"version":"1.0.0"}',
+                "wrong": '{"archive_name":"reims-1.0.0-linux-arm64.tar.gz"}',
+                "deep": "[" * 10000 + "]" * 10000,
+                "oversized": valid + " " * 300000,
+                "matching": valid,
+            }[case]
+        )
     with (
         patch("simbox.engine.prebuilt.platform.system", return_value="Linux"),
         patch("simbox.engine.prebuilt._normalize_host_arch", return_value="x86_64"),
         patch("simbox.engine.prebuilt._ensure_free_disk_space", return_value=None),
         patch("simbox.engine.prebuilt._fetch_releases", return_value=[]),
         patch("simbox.engine.prebuilt.select_prebuilt_release", return_value=release),
-        pytest.raises(EngineInstallError, match="incomplete or invalid"),
+        patch("simbox.engine.prebuilt._download_to_file", side_effect=AssertionError),
     ):
-        prebuilt.install_prebuilt_engine(paths, force=False)
+        if case == "matching":
+            prebuilt.install_prebuilt_engine(paths, force=False)
+            assert paths.engine_current_link.resolve() == release_dir
+        else:
+            with pytest.raises(EngineInstallError, match="--force"):
+                prebuilt.install_prebuilt_engine(paths, force=False)
+            assert not paths.engine_current_link.is_symlink()
 
 
 def test_prebuilt_extract_failure_cleans_staging_without_unbound_local(tmp_path: Path) -> None:
