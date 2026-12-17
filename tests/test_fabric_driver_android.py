@@ -1524,7 +1524,7 @@ def test_stop_device_timeout_when_serial_remains_attached(tmp_path: Path) -> Non
 
 def test_install_app_validates_apk_and_checks_exit_and_output(tmp_path: Path) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox")
-    apk = tmp_path / "demo.apk"
+    apk = tmp_path / "-demo.apk"
     apk.write_bytes(b"PK\x03\x04apk-bytes")
     mode_file = tmp_path / "install_mode.txt"
     argv_file = tmp_path / "install_argv.json"
@@ -1586,7 +1586,6 @@ def test_install_app_validates_apk_and_checks_exit_and_output(tmp_path: Path) ->
         "emulator-5554",
         "install",
         "-r",
-        "--",
         str(apk.resolve()),
     ]
 
