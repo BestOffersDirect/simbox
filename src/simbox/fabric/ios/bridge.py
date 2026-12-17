@@ -264,8 +264,13 @@ async def execute(req: dict[str, Any], report: dict[str, Any]) -> None:
             report["proxy"] = True
         report["stage"] = "locked"
         report["unlocked"] = await lock.get_value(key="PasswordProtected") is False
-        if action in ("probe", "run"):
-            app, stream = await services(stack, lock, report, require_launch=action == "run")
+        if action == "probe":
+            await services(stack, lock, report, require_launch=False)
+        if action == "run":
+            launch_app, output = await services(stack, lock, report, require_launch=True)
+            if launch_app is None or output is None:
+                raise ValueError
+            app, stream = launch_app, output
         if action != "probe":
             await check_target(lock, device, report)
             await install(lock, device, req, report)
