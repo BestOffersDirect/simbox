@@ -125,8 +125,9 @@ class TestSshConfigRenderAndGuestScripts:
         assert parsed["xcode_path"] is None
         assert parsed["xcode_version"] is None
 
+    @pytest.mark.parametrize(("override", "expected"), [(None, 360), ("450", 450), ("601", 360)])
     def test_bootstrap_script_python_path_uses_supported_device_types_and_single_runtime_call(
-        self, tmp_path: Path
+        self, tmp_path: Path, override: str | None, expected: int
     ) -> None:
         resource = importlib.resources.files("simbox.guest").joinpath("bootstrap-simulator.sh")
         bin_dir = tmp_path / "py_bin"
@@ -183,6 +184,20 @@ class TestSshConfigRenderAndGuestScripts:
         xcrun_stub.chmod(0o755)
 
         env = _controlled_bash_env(bin_dir)
+        # Record the actual subprocess deadline without waiting for a cold boot.
+        deadline = tmp_path / "bootstatus-timeout"
+        (bin_dir / "sitecustomize.py").write_text(
+            "import subprocess, pathlib\n"
+            "run = subprocess.run\n"
+            "def record(argv, **kwargs):\n"
+            "    if 'bootstatus' in argv:\n"
+            f"        pathlib.Path({str(deadline)!r}).write_text(str(kwargs['timeout']))\n"
+            "    return run(argv, **kwargs)\n"
+            "subprocess.run = record\n"
+        )
+        env["PYTHONPATH"] = str(bin_dir)
+        if override is not None:
+            env["SIMBOX_BOOTSTATUS_TIMEOUT"] = override
         with importlib.resources.as_file(resource) as script_path:
             proc = subprocess.run(
                 [_bash_executable(), str(script_path), "--boot"],
@@ -193,6 +208,7 @@ class TestSshConfigRenderAndGuestScripts:
                 check=False,
             )
         assert proc.returncode == 0, proc.stderr
+        assert float(deadline.read_text()) == expected
         parsed = json.loads(proc.stdout)
         assert parsed["simctl_available"] is True
         assert parsed["runtimes"] == ["iOS 27.2"]

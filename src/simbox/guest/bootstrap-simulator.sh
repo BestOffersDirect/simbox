@@ -253,7 +253,8 @@ if rt_doc is not None:
             boot_status = "no_supported_iphone_devicetype"
 
     if do_boot and sim_udid:
-        bootstatus_timeout = 120.0
+        # Cold boots can spend several minutes preparing the shared cache.
+        bootstatus_timeout = 360.0
         raw_bs_timeout = os.environ.get("SIMBOX_BOOTSTATUS_TIMEOUT", "").strip()
         if raw_bs_timeout:
             try:

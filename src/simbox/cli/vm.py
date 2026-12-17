@@ -875,7 +875,9 @@ def handle_vm_command(
         script_args = ["--boot"] if args.boot else []
         bridge = _resolve_attr("IphoneBridge")(_resolve_attr("GuestSshClient")(ssh_cfg))
         with _resolve_guest_script(paths, "bootstrap-simulator.sh") as script:
-            _print_output(bridge.run_guest_script(script, args=script_args))
+            # Allow five 120 s simctl calls, up to 600 s for bootstatus and SSH overhead.
+            timeout = 1260.0 if args.boot else 300.0
+            _print_output(bridge.run_guest_script(script, args=script_args, timeout=timeout))
         return 0
 
     raise SimboxError(f"Unhandled vm subcommand: {args.vm_cmd!r}")

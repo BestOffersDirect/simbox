@@ -8,6 +8,7 @@ a saved progress file, so an interrupted setup resumes simply by running it agai
 from __future__ import annotations
 
 import re
+import stat
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass
@@ -167,11 +168,18 @@ def validate_xcode_source(path: Path) -> Path:
             hint="Pass Xcode.xip, Xcode.app, or XcodeSystemResources.pkg.",
         )
     try:
-        exists = path.exists()
+        mode = path.stat().st_mode
+    except FileNotFoundError as exc:
+        raise SimboxError(
+            f"Xcode source does not exist: {path}", hint=_XCODE_DOWNLOAD_HINT
+        ) from exc
     except OSError as exc:
         raise SimboxError(f"Cannot read Xcode source {path}: {exc}") from exc
-    if not exists:
-        raise SimboxError(f"Xcode source does not exist: {path}", hint=_XCODE_DOWNLOAD_HINT)
+    if path.suffix.lower() == ".app":
+        if not stat.S_ISDIR(mode):
+            raise SimboxError(f"Expected an Xcode application directory: {path}")
+    elif not stat.S_ISREG(mode):
+        raise SimboxError(f"Expected a regular Xcode archive file: {path}")
     return path.absolute()
 
 

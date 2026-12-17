@@ -54,6 +54,17 @@ from simbox.iphone import (
 )
 
 
+@pytest.fixture
+def oversized_json_integer() -> Iterator[str]:
+    original = sys.get_int_max_str_digits()
+    limit = sys.int_info.str_digits_check_threshold
+    try:
+        sys.set_int_max_str_digits(limit)
+        yield "9" * (limit + 1)
+    finally:
+        sys.set_int_max_str_digits(original)
+
+
 class TestParsersAndValidators:
     def test_env_probe_cmd_uses_no_tmp_files(self) -> None:
         assert "/tmp/" not in _ENV_PROBE_CMD
@@ -153,18 +164,24 @@ class TestParsersAndValidators:
         assert devices[1].state == "Unknown"
         assert devices[1].is_available is True
 
-    def test_parse_simctl_devices_wraps_json_integer_limit_error(self) -> None:
+    def test_parse_simctl_devices_wraps_json_integer_limit_error(
+        self, oversized_json_integer: str
+    ) -> None:
         # json.loads raises a plain ValueError (not JSONDecodeError) when an
-        # integer literal exceeds CPython's 4300-digit conversion limit.
+        # integer literal exceeds the configured conversion limit.
         sample = (
-            '{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [' + "9" * 5000 + "]}}"
+            '{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": ['
+            + oversized_json_integer
+            + "]}}"
         )
         with pytest.raises(IphoneBridgeError, match="Malformed JSON") as caught:
             parse_simctl_devices(sample)
         assert caught.value.hint and "retry" in caught.value.hint
 
-    def test_extract_runtime_names_returns_empty_on_integer_limit_error(self) -> None:
-        runtimes_json = '{"runtimes": [' + "9" * 5000 + "]}"
+    def test_extract_runtime_names_returns_empty_on_integer_limit_error(
+        self, oversized_json_integer: str
+    ) -> None:
+        runtimes_json = '{"runtimes": [{"name":"iOS 27.2","index":' + oversized_json_integer + "}]}"
         assert _extract_runtime_names(runtimes_json) == []
 
     @pytest.mark.parametrize(
@@ -243,9 +260,11 @@ class TestParsersAndValidators:
             assert parsed_bad.simctl_available is True
             assert parsed_bad.runtimes == []
 
-    def test_parse_guest_environment_wraps_json_integer_limit_error(self) -> None:
+    def test_parse_guest_environment_wraps_json_integer_limit_error(
+        self, oversized_json_integer: str
+    ) -> None:
         with pytest.raises(IphoneBridgeError, match="Malformed guest environment JSON") as caught:
-            parse_guest_environment('{"x": ' + "9" * 5000 + "}")
+            parse_guest_environment('{"x": ' + oversized_json_integer + "}")
         assert caught.value.hint is not None
         assert "retry" in caught.value.hint
 

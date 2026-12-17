@@ -384,6 +384,22 @@ def test_starter_runs_offline(
             assert not json.loads(capsys.readouterr().out)["ok"]
 
 
+@pytest.mark.parametrize("axis", ["postures", "appearances", "dynamic_types", "locales"])
+def test_preflight_counts_empty_axes_as_zero(
+    axis: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = tmp_path / "simbox.toml"
+    spec.write_text(
+        PROJECT + '[workflows.check]\nkind="preflight"\n'
+        '[sweeps.empty]\ndevices=["phone"]\n' + axis + "= []\n"
+        '[sweeps.normal]\ndevices=["phone"]\n'
+    )
+    assert main(["workflow", "run", "check", "--spec", str(spec), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["sweep_cases"] == {"empty": 0, "normal": 2}
+    assert any(axis in warning and "zero sweep cases" in warning for warning in report["warnings"])
+
+
 def test_preflight_is_never_a_command() -> None:
     from simbox.fabric.mesh_protocol import MeshJobRequest
     from simbox.fabric.runner import FabricStepRequest

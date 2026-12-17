@@ -169,6 +169,9 @@ def preflight_project(spec: SimboxProjectSpec) -> tuple[list[str], dict[str, int
     warnings = validate_project_spec(spec)
     cases = {}
     for sweep in spec.sweeps:
+        if sweep.empty_axes:
+            cases[sweep.name] = 0
+            continue
         plan = sweep_plan_from_spec(spec, sweep.name, dry_run=True)
         cases[sweep.name] = len(expand_sweep_matrix(plan, spec=spec))
     return warnings, cases

@@ -954,6 +954,20 @@ class SweepAxisSpec:
         if self.memory_budget_mb is not None:
             _validate_int(self.memory_budget_mb, "SweepAxisSpec.memory_budget_mb", minimum=1)
 
+    @property
+    def empty_axes(self) -> tuple[str, ...]:
+        """Return empty matrix axes. An omitted device list selects the project devices."""
+        return tuple(
+            name
+            for name, values in (
+                ("postures", self.postures),
+                ("appearances", self.appearances),
+                ("dynamic_types", self.dynamic_types),
+                ("locales", self.locales),
+            )
+            if not values
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,

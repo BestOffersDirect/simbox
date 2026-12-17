@@ -246,6 +246,26 @@ class TestSetup:
             assert message in capsys.readouterr().err
         assert machine.calls == []
 
+    @pytest.mark.parametrize("suffix", [".xip", ".pkg", ".app"])
+    def test_xcode_type_checked_before_download(
+        self, machine: FakeMachine, tmp_path: Path, suffix: str
+    ) -> None:
+        machine.engine = False
+        machine.parts = False
+        bad = tmp_path / ("bad" + suffix)
+        good = tmp_path / ("good" + suffix)
+        if suffix == ".app":
+            bad.touch()
+            good.mkdir()
+        else:
+            bad.mkdir()
+            good.touch()
+        assert main(["setup", "--yes", "--xcode", str(bad)]) == 1
+        assert machine.calls == []
+        alias = tmp_path / ("link" + suffix)
+        alias.symlink_to(good)
+        assert quickstart.validate_xcode_source(alias) == alias
+
     def test_needs_confirmation(
         self,
         machine: FakeMachine,

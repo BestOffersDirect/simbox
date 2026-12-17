@@ -898,16 +898,7 @@ def validate_project_spec(spec: SimboxProjectSpec) -> list[str]:
         )
 
     for sweep in spec.sweeps:
-        empty_axes = [
-            axis_name
-            for axis_name, values in (
-                ("postures", sweep.postures),
-                ("appearances", sweep.appearances),
-                ("dynamic_types", sweep.dynamic_types),
-                ("locales", sweep.locales),
-            )
-            if not values
-        ]
+        empty_axes = sweep.empty_axes
         if empty_axes:
             warnings.append(
                 f"Sweep {sweep.name!r} has empty matrix axis/axes ({', '.join(empty_axes)}); "
