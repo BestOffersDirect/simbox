@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.parametrize("args", [("--help",), (), ("--version",)])
+def test_cli_closed_stdout_pipe_exits_141_without_stderr(args: tuple[str, ...]) -> None:
+    """A consumer that closes stdout must not trigger Python's shutdown warning."""
+    repo_root = Path(__file__).resolve().parents[1]
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "simbox", *args],
+            cwd=repo_root,
+            env=env,
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+    finally:
+        os.close(write_fd)
+    _, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 141
+    assert stderr == b""
