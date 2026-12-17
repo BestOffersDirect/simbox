@@ -12,11 +12,10 @@ from typing import Any
 from simbox.core.fs import (
     atomic_write_json,
     ensure_free_disk_space,
-    fsync_dir,
-    try_rename_noreplace,
 )
 from simbox.core.validate import strict_json_loads
 from simbox.errors import FabricError, SshError
+from simbox.fabric.ios.export_support import RECEIPT_TIMEOUT, check_export_volume, publish_export
 from simbox.fabric.ios.ipa import MAX_IPA, inspect_ipa, private_root
 from simbox.ssh import GuestSshClient, SshConfig
 
@@ -72,11 +71,12 @@ def remote_export(
     )
     root = private_root(home)
     ensure_free_disk_space(root, 2 * MAX_IPA + (16 << 20))
+    check_export_volume(root)
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp)
         response = stage / "response"
         try:
-            client.run_stdout_to_file(command, response, max_bytes=8192, timeout=3900)
+            client.run_stdout_to_file(command, response, max_bytes=8192, timeout=RECEIPT_TIMEOUT)
             receipt = strict_json_loads(response.read_text(encoding="utf8"))
             if (
                 not isinstance(receipt, dict)
@@ -147,7 +147,5 @@ def remote_export(
         )
         atomic_write_json(result / "manifest.json", manifest, mode=0o600)
         dest = root / run
-        if not try_rename_noreplace(result, dest):
-            raise FabricError("Cannot publish a unique Linux export atomically")
-        fsync_dir(root)
+        publish_export(result, dest)
     return dict(manifest, artifact=str(dest / "app.ipa"))

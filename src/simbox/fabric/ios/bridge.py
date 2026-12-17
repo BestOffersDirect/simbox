@@ -95,7 +95,8 @@ async def check_target(lock: Any, device: Any, report: dict[str, Any]) -> None:
     ):
         raise ValueError
     report["stage"] = "locked"
-    if await lock.get_value(key="PasswordProtected") is not False:
+    report["unlocked"] = await lock.get_value(key="PasswordProtected") is False
+    if not report["unlocked"]:
         raise ValueError
 
 

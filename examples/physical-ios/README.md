@@ -32,9 +32,12 @@ authorized USB probe and pin before considering installation.
 For Android, use Linux, JDK 17, Android SDK platform 35 and build tools 35.0.0.
 Set `ANDROID_HOME` to that SDK and run `bash examples/physical-ios/android/build.sh`.
 It prints the APK path after verifying a disposable debug signature. It requires
-Git, OpenSSL, zip and GNU timeout. Each build uses a different key. Use an empty
-test AVD and never remove an existing app to make room. The `--fixture` option
-is only for testing compilation without a committed input revision.
+Git, OpenSSL, zip and GNU timeout. **Use a fresh, empty test AVD for each new APK.**
+Each build uses a new disposable key for the same package. Android rejects an
+update signed with another key (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). If you
+see this error, select a fresh AVD. Simbox never uninstalls the earlier probe
+or deletes its data. The `--fixture` option is only for testing compilation
+without a committed input revision.
 
 ## Run one authorized target
 

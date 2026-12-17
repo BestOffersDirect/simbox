@@ -332,6 +332,7 @@ class GuestSshClient:
                 self.config.user,
                 identity_key,
                 str(self.known_hosts_path),
+                self.config.require_known_host,
             ],
             separators=(",", ":"),
         ).encode("utf-8")

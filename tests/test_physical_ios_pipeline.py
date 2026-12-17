@@ -256,6 +256,8 @@ def test_export_and_download(
             assert mac["export_id"] in cmd
             dest.write_bytes(b"corrupt" if corrupt else content)
         else:
+            # Two Xcode builds, eight Git checks, Xcode version, codesign and profile CMS.
+            assert kw["timeout"] > 2 * 1800 + 10 * 60 + 10
             assert "--mac" not in cmd and REV in cmd and method in cmd
             dest.write_text(json.dumps(mac))
         return dest.stat().st_size
@@ -269,8 +271,9 @@ def test_export_and_download(
     assert Path(result["artifact"]).read_bytes() == content
     assert result["sha256"] == mac["sha256"]
     assert PROFILE not in str(result) and TEAM not in str(result)
-    with pytest.raises(FabricError, match="unique"):
+    with pytest.raises(FabricError, match="already exists"):
         transfer()
+    assert Path(result["artifact"]).read_bytes() == content
     mac["build"] = "2"
     with pytest.raises(FabricError, match="metadata"):
         transfer()
@@ -380,6 +383,9 @@ def test_usb_session(
     )
 
     async def get_value(*, key: str, **kw: Any) -> Any:
+        if key == "PasswordProtected" and action == "run" and not fail:
+            # The operator unlocks the device while the tunnel is being established.
+            return not modules.UserspaceRsdTunnel.called
         return {
             "PasswordProtected": fail == "locked",
             "DeveloperModeStatus": fail != "developer",
@@ -502,6 +508,7 @@ def test_usb_session(
     else:
         asyncio.run(bridge.execute(req, report))
         assert report["stage"] == "done"
+        assert report["unlocked"] is True
         assert bool(report.get("verified")) == (action in ("run", "manual"))
         assert bool(sent) == (action != "probe")
         if action == "probe":
@@ -666,3 +673,25 @@ def test_non_boolean_consent_is_never_authorization(tmp_path: Path) -> None:
     with pytest.raises(FabricError, match="boolean"):
         usb.device_action(tmp_path, "install", confirm="false")  # type: ignore[arg-type]
     assert not (tmp_path / "physical-ios").exists()
+
+
+@pytest.mark.parametrize("mac", [None, "user@mac"])
+def test_export_requires_exclusive_rename_before_build(
+    tmp_path: Path, tools: dict[str, Any], monkeypatch: pytest.MonkeyPatch, mac: str | None
+) -> None:
+    monkeypatch.setattr(
+        export,
+        "probe_darwin_hardware_provenance",
+        lambda: SimpleNamespace(is_genuine_apple_hardware=True),
+    )
+    monkeypatch.setattr(export, "_source", lambda *_: None)
+    build = Mock(return_value="Xcode 27.2")
+    remote = Mock()
+    monkeypatch.setattr(export, "_command", build)
+    monkeypatch.setattr(controller.GuestSshClient, "run_stdout_to_file", remote)
+    monkeypatch.setattr("simbox.core.fs.try_rename_noreplace", lambda *_: None)
+    with pytest.raises(FabricError, match="exclusive rename") as error:
+        export.export_app(tmp_path, *SOURCE, "debugging", dry_run=False, mac=mac)
+    assert "SIMBOX_HOME" in str(error.value.hint)
+    build.assert_not_called()
+    remote.assert_not_called()

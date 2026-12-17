@@ -26,6 +26,7 @@ timeout 60 "$tools/d8" --min-api 26 --lib "$jar" --output "$work" "$work"/classe
 timeout 30 "$tools/aapt2" link -I "$jar" --manifest AndroidManifest.xml -A "$work/assets" -o "$work/app.zip"
 timeout 10 zip -qj "$work/app.zip" "$work/classes.dex"
 timeout 10 "$tools/zipalign" -f 4 "$work/app.zip" "$work/aligned.apk"
+printf '%s\n' 'Use a fresh test AVD for this APK. Each build uses a new signing key.' >&2
 pass=$(timeout 5 openssl rand -hex 24)
 export pass
 timeout 30 keytool -genkeypair -alias probe -keyalg RSA -keysize 2048 -validity 30 \

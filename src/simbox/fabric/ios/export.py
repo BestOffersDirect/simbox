@@ -16,12 +16,16 @@ from simbox.core.fs import (
     atomic_write_bytes,
     atomic_write_json,
     ensure_free_disk_space,
-    fsync_dir,
-    try_rename_noreplace,
 )
 from simbox.core.subproc import c_locale_env, run_process_group_bounded
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.darwin_host import probe_darwin_hardware_provenance
+from simbox.fabric.ios.export_support import (
+    BUILD_TIMEOUT,
+    CHECK_TIMEOUT,
+    check_export_volume,
+    publish_export,
+)
 from simbox.fabric.ios.ipa import inspect_ipa, private_root, validate_identity
 
 
@@ -38,7 +42,7 @@ def _command(argv: list[str], stage: str, *, logs: bool = False) -> str:
             [executable, *argv[1:]],
             cwd=None,
             env=env,
-            timeout_seconds=1800 if logs else 60,
+            timeout_seconds=BUILD_TIMEOUT if logs else CHECK_TIMEOUT,
             max_stream_bytes=65536,
         )
     except SimboxError as exc:
@@ -128,16 +132,17 @@ def export_app(
         return result
     if not probe_darwin_hardware_provenance().is_genuine_apple_hardware:
         raise FabricError("Export requires an authorized Apple hardware Mac with Xcode")
-    _source(revision, project, scheme)
-    version = _command(["xcodebuild", "-version"], "Xcode version")
-    match = re.search(r"^Xcode ([0-9]+(?:\.[0-9]+){0,2})$", version, re.MULTILINE)
-    if not match:
-        raise FabricError("Unknown Xcode version")
     root = private_root(home) / "exports"
     root.mkdir(exist_ok=True, mode=0o700)
     if root.is_symlink() or root.stat().st_mode & 0o077 or root.stat().st_uid != os.getuid():
         raise FabricError("Expected a private export directory")
     ensure_free_disk_space(root, 5 << 30)
+    check_export_volume(root)
+    _source(revision, project, scheme)
+    version = _command(["xcodebuild", "-version"], "Xcode version")
+    match = re.search(r"^Xcode ([0-9]+(?:\.[0-9]+){0,2})$", version, re.MULTILINE)
+    if not match:
+        raise FabricError("Unknown Xcode version")
     run = secrets.token_hex(16)
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp)
@@ -226,7 +231,5 @@ def export_app(
             {k: v for k, v in result.items() if k != "artifact"},
             mode=0o600,
         )
-        if not try_rename_noreplace(publish, root / run):
-            raise FabricError("Cannot publish a unique Mac export atomically")
-        fsync_dir(root)
+        publish_export(publish, root / run)
     return result
