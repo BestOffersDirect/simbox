@@ -418,6 +418,11 @@ def handle_everyday_command(
         from simbox.native import DEFAULT_X86SIM_BOOT_TIMEOUT
 
         device = _pick_device(native, args.device, config=config)
+        if device.hung:
+            raise SimboxError(
+                f"Simulator {device.name!r} is hung.",
+                hint="Inspect 'simbox status' before stopping or restarting it.",
+            )
         if device.state == "running" and device.home:
             if args.json:
                 print_json({"ok": True, "device": device.name, "already_running": True})
@@ -432,6 +437,7 @@ def handle_everyday_command(
             ),
             gpu=_default_gpu(config),
         )
+        result.require_ready()
         if args.json:
             print_json({"ok": True, "already_running": False, **result.to_dict()})
         else:

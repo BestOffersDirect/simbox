@@ -87,8 +87,8 @@ Stop other simulators with `simbox stop --all`, or close some programs.
 
 ### `simbox doctor` says FAILED, but I only want simulators
 
-`doctor` also checks what macOS VMs need, such as Linux 7.2. If the last line says only macOS VMs
-are affected, your simulators are fine. Use `simbox status` instead.
+`doctor` also checks what macOS VMs need, such as Linux 7.2. Its passive checks cannot establish
+simulator readiness. Run `simbox status` to check the engine, assets and devices separately.
 
 ### `/dev/kvm` is missing or not accessible
 

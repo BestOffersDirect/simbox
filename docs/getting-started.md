@@ -90,6 +90,7 @@ simbox stop
 Turn on tab completion for your shell:
 
 ```bash
+mkdir -p ~/.local/share/bash-completion/completions
 simbox completion bash > ~/.local/share/bash-completion/completions/simbox
 ```
 

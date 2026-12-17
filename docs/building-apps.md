@@ -10,7 +10,8 @@ simbox setup --dev
 ```
 
 This installs Swift, [xtool](https://github.com/xtool-org/xtool), and an iOS SDK made from your
-`Xcode.xip`. You only do it once.
+`Xcode.xip`. If the archive is outside the current directory and `~/Downloads`, pass its
+path again with `simbox setup --dev --xcode /path/to/Xcode.xip`.
 
 React Native, Flutter, Rust, and some Xcode projects need extra tools. This command shows what you
 have and the exact command for each missing piece:
@@ -89,7 +90,7 @@ simbox dev device deploy . --lldb  # attach the debugger
 ## Ship to TestFlight
 
 This needs a paid Apple developer account. Read [Apple licensing risks](../NOTICE.md#apple-licensing-risks) first: use an authorized Mac with
-a supported Xcode for release builds. Rebuilding on a Mac later does not undo an earlier violation.
+a supported Xcode for release builds. Run both commands on that authorized Mac. They use the local toolchain and do not route to a mesh worker.
 
 ```bash
 simbox dev ship .             # build, sign, and validate

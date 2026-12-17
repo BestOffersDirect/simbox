@@ -397,6 +397,19 @@ class TestEverydayCommands:
         assert main(["stop", "mine", "--all"]) == 1
         capsys.readouterr()
 
+    def test_start_requires_confirmed_readiness(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.devices = [replace(_device("mine", state="running"), hung=True)]
+        assert main(["start", "--json"]) == 1
+        assert "hung" in json.loads(capsys.readouterr().out)["error"]
+        assert not machine.calls
+        machine.devices = [_device("mine")]
+        result = NativeBootResult("mine", 1.0, False, "unknown")
+        with patch.object(machine, "start_device", return_value=result):
+            assert main(["start", "--json"]) == 1
+        assert "home screen" in json.loads(capsys.readouterr().out)["error"]
+
     def test_start_uses_configured_device_and_refuses_unfinished_setup(
         self,
         machine: FakeMachine,

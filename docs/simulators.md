@@ -33,12 +33,13 @@ With one simulator, you never need to name it. With several, name one:
 simbox screenshot ipad -o home.png
 ```
 
-You can use the simulator's name or its kind. To set a default, see
+Use the simulator's name or its specific preset. An alias such as `ipad` selects the default
+iPad Pro model. For an iPad mini, use its name or `ipad-mini`. To set a default, see
 [Configuration](configuration.md).
 
 ## Create a simulator with your own name
 
-`simbox setup` creates one simulator of each kind. For more control:
+Bare `simbox setup` prepares one iPhone. Run setup for each additional kind, or choose a name and preset.
 
 ```bash
 simbox native create work-phone --preset iphone-18-pro-max

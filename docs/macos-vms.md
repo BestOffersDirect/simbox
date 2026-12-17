@@ -107,8 +107,8 @@ Install Xcode in the VM first, then:
 ```bash
 simbox vm bootstrap mymac --boot
 simbox iphone list mymac
-simbox iphone boot mymac "iPhone 17 Pro"
-simbox iphone screenshot mymac "iPhone 17 Pro" --out phone.png
+simbox iphone boot mymac simbox-iphone
+simbox iphone screenshot mymac simbox-iphone --out phone.png
 ```
 
 To let the VM reach a development server on your Linux machine, such as Metro on port 8081:
@@ -122,6 +122,7 @@ simbox iphone tunnel mymac --port-forward 8081
 If the VM already has Xcode, you can skip the `Xcode.xip` download for Linux simulators:
 
 ```bash
+simbox engine install --backend x86sim
 simbox native setup-xcode --from-vm mymac
 simbox setup
 ```
