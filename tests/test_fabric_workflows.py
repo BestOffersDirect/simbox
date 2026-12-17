@@ -357,3 +357,42 @@ def test_workflow_labels_are_bound_to_backend_and_locality(tmp_path: Path) -> No
     )
     merged = apply_spec_policies_to_manifests(local, [_linux("remote")])[0]
     assert "ci" in merged.labels and "remote" in merged.labels and "local" not in merged.labels
+
+
+@pytest.mark.parametrize(("flags", "count"), [([], 48), (["--no-duo", "--no-mac-node"], 8)])
+def test_starter_runs_offline(
+    flags: list[str],
+    count: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SIMBOX_CONSOLE_URL", "https://unused.invalid")
+    monkeypatch.delenv("SIMBOX_AUTH_TOKEN", raising=False)
+    with patch("simbox.fabric.runner.discover_fabric_executors", side_effect=AssertionError):
+        for args in (["fabric", "init", *flags], ["fabric", "validate"], ["workflow", "list"]):
+            assert main([*args, "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["ok"]
+        assert main(["workflow", "run", "verify-pr", "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["kind"] == "preflight"
+        assert report["sweep_cases"] == {"pr-visual": count}
+        assert bool(report["warnings"]) == bool(flags)
+        for override in (["--", "swift", "test"], ["--node", "mac"], ["--output", "file"]):
+            assert main(["workflow", "run", "verify-pr", "--json", *override]) == 1
+            assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_preflight_is_never_a_command() -> None:
+    from simbox.fabric.mesh_protocol import MeshJobRequest
+    from simbox.fabric.runner import FabricStepRequest
+
+    with pytest.raises(FabricError, match="preflight"):
+        parse_project_spec_toml(PROJECT + '[workflows.check]\nkind="preflight"\ncommand=["swift"]')
+    with pytest.raises(FabricError, match="Preflight"):
+        FabricStepRequest(step=StepKind.PREFLIGHT, command=("swift", "build"))
+    with pytest.raises(FabricError, match="Preflight"):
+        MeshJobRequest(
+            node_id="mac", op="run_step", params={"step_kind": "preflight", "command": ["swift"]}
+        )

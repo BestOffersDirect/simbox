@@ -52,7 +52,9 @@ from simbox.errors import ExitCode, SimboxError, classify_error_exit_code
 from simbox.logging_setup import configure_logging
 from simbox.paths import SimboxPaths
 
-_CLI_DESCRIPTION = "Run Apple simulators, build Apple apps, and run macOS VMs on Linux."
+_CLI_DESCRIPTION = (
+    "Run mobile workflows across Linux, team-owned Macs and Android with one simbox.toml."
+)
 
 _APPLE_NOTICE = (
     "Apple restricts Xcode and SDK use to Apple hardware running macOS. "
@@ -63,7 +65,7 @@ _APPLE_NOTICE = (
 )
 
 _CLI_EPILOG = f"""\
-New here? Run 'simbox setup', then 'simbox start'.
+Start offline with 'simbox fabric init' and 'simbox workflow run verify-pr'.
 Run 'simbox <command> --help' for details on any command.
 
 {_APPLE_NOTICE}
@@ -72,13 +74,13 @@ Exit codes: 0=ok, 1=error, 2=usage. Set SIMBOX_STRUCTURED_EXIT_CODES=1 for
 3=host not ready, 4=missing engine, 5=guest or simulator error."""
 
 COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Project workflows",
+        ("fabric", "workflow", "build", "test", "verify", "replay", "sweep", "state", "up", "down"),
+    ),
     ("Everyday commands", EVERYDAY_COMMANDS),
     ("Simulators and apps, in full", ("native", "dev", "turbo")),
     ("macOS virtual machines", ("vm", "snapshot", "iphone", "profiles", "drivers")),
-    (
-        "Projects with a simbox.toml",
-        ("up", "down", "fabric", "workflow", "build", "test", "verify", "replay", "sweep", "state"),
-    ),
     ("Other machines and tools", ("serve", "join", "mesh", "interop")),
     ("This machine", ("doctor", "engine", "host", "completion", "version")),
 )

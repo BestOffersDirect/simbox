@@ -1013,6 +1013,8 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             step_kind = StepKind(raw_step_kind).value
         except ValueError as exc:
             raise FabricError(f"Invalid step_kind {raw_step_kind!r}") from exc
+        if step_kind == StepKind.PREFLIGHT:
+            raise FabricError("Preflight cannot execute commands on a worker")
         cmd = list(validate_step_command(raw_params["command"]))
         cwd = validate_relative_exec_path(
             raw_params.get("cwd", "."), field_name="cwd", allow_dot=True

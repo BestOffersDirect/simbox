@@ -223,7 +223,7 @@ def register_workflow_parsers(
         "run",
         parents=[child_json],
         allow_abbrev=False,
-        help="Run a named workflow, optionally overriding argv after '--'.",
+        help="Run offline preflight or a named command. Only command steps accept argv after '--'.",
     )
     _add_step_runner_flags(run, backend_choices=_BUILD_BACKENDS)
 
@@ -612,6 +612,54 @@ def _handle_sharded_test(
     return 0 if result.ok else 1
 
 
+def _handle_preflight(args: argparse.Namespace, spec: SimboxProjectSpec) -> int:
+    from simbox.fabric.workflows import preflight_project
+
+    if (
+        args.cmd
+        or args.workspace is not None
+        or args.cwd != "."
+        or args.output is not None
+        or args.output_kind is not None
+        or args.source_rev is not None
+        or args.allow_dirty
+        or args.env
+        or args.platform is not None
+        or args.runtime is not None
+        or args.arch is not None
+        or args.gpu
+        or args.backend
+        or args.label
+        or args.node is not None
+        or args.op_id is not None
+        or args.enrollment_id is not None
+        or args.exec_timeout is not None
+        or args.console is not None
+        or args.token_env != AUTH_ENV_VAR
+    ):
+        raise FabricError("Offline preflight does not accept execution options or commands")
+    warnings, cases = preflight_project(spec)
+    if args.json:
+        _emit_json(
+            {
+                "ok": True,
+                "workflow": args.workflow,
+                "kind": "preflight",
+                "project_name": spec.project_name,
+                "sweep_cases": cases,
+                "warnings": warnings,
+                "dry_run": args.dry_run,
+            }
+        )
+    else:
+        print_output(f"Offline preflight passed for {spec.project_name}. No devices contacted.")
+        for name, count in cases.items():
+            print_output(f"{name}  {count} planned cases")
+        for warning in warnings:
+            print_output(f"Warning: {warning}")
+    return 0
+
+
 def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if args.command == "test":
         _validate_sharding(args)
@@ -623,6 +671,12 @@ def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
         )
     env_map = parse_kv_pairs(list(args.env or ()))
     spec, _ = load_optional_spec(args.spec)
+    if args.command == "workflow" and spec is not None:
+        from simbox.fabric.models import StepKind
+
+        step = next((w for w in spec.workflows if w.name == args.workflow), None)
+        if step and step.kind == StepKind.PREFLIGHT:
+            return _handle_preflight(args, spec)
     backend_enum = resolve_attr("BackendKind")
     preferred_backends = tuple(backend_enum(b) for b in (args.backend or ()))
     ws_root = optional_cli_path(args.workspace, "--workspace", err_cls=FabricError)

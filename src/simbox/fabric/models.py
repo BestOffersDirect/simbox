@@ -96,6 +96,7 @@ class HardwareProvenance(StrEnum):
 class StepKind(StrEnum):
     """Canonical execution fabric workflow step kinds."""
 
+    PREFLIGHT = "preflight"
     DEV_RUN = "dev-run"
     BUILD = "build"
     TEST = "test"
@@ -1032,6 +1033,10 @@ class WorkflowStepSpec:
     def __post_init__(self) -> None:
         validate_fabric_slug(self.name, "WorkflowStepSpec.name")
         _require_enum(StepKind, self.kind, "WorkflowStepSpec.kind")
+        if self.kind is StepKind.PREFLIGHT and (
+            self.command or self.device or self.preferred_backends or self.required_labels
+        ):
+            raise FabricError("Offline preflight workflows cannot specify commands or placement")
         for idx, arg in enumerate(_require_tuple(self.command, "WorkflowStepSpec.command")):
             _validate_str(
                 arg,

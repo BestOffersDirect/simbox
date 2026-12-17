@@ -118,8 +118,8 @@ class TestRenderAndRoundTrip:
         assert spec.sweeps[0].postures == ("0", "90", "180")
 
         assert [wf.name for wf in spec.workflows] == ["verify-pr"]
-        assert spec.workflows[0].kind == StepKind.VERIFY
-        assert spec.workflows[0].device == "iphone18"
+        assert spec.workflows[0].kind == StepKind.PREFLIGHT
+        assert not spec.workflows[0].command
         assert "probed" in rendered.lower()
 
         assert validate_project_spec(spec) == []
@@ -137,7 +137,7 @@ class TestRenderAndRoundTrip:
         assert [node.name for node in spec.nodes] == ["local-linux"]
         assert spec.sweeps[0].devices == ("iphone18",)
         assert spec.sweeps[0].postures == ("default",)
-        assert spec.workflows[0].preferred_backends == (BackendKind.LINUX_X86SIM,)
+        assert not spec.workflows[0].preferred_backends
 
         warnings = validate_project_spec(spec)
         assert any(

@@ -119,6 +119,8 @@ class FabricStepRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.step, StepKind):
             raise FabricError(f"step must be a StepKind, got {type(self.step).__name__}")
+        if self.step is StepKind.PREFLIGHT:
+            raise FabricError("Preflight cannot execute commands")
         clean_cmd = validate_step_command(self.command)
         clean_cwd = validate_relative_exec_path(self.cwd, field_name="cwd", allow_dot=True)
         clean_out = (

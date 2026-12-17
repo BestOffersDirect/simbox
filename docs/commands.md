@@ -18,12 +18,454 @@ and `--quiet` go before the command: `simbox --verbose up`.
 
 ## Command groups
 
+- **Project workflows:** [`fabric`](#simbox-fabric) · [`workflow`](#simbox-workflow) · [`build`](#simbox-build) · [`test`](#simbox-test) · [`verify`](#simbox-verify) · [`replay`](#simbox-replay) · [`sweep`](#simbox-sweep) · [`state`](#simbox-state) · [`up`](#simbox-up) · [`down`](#simbox-down)
 - **Everyday commands:** [`setup`](#simbox-setup) · [`status`](#simbox-status) · [`start`](#simbox-start) · [`stop`](#simbox-stop) · [`open`](#simbox-open) · [`screenshot`](#simbox-screenshot) · [`new`](#simbox-new) · [`run`](#simbox-run)
 - **Simulators and apps, in full:** [`native`](#simbox-native) · [`dev`](#simbox-dev) · [`turbo`](#simbox-turbo)
 - **macOS virtual machines:** [`vm`](#simbox-vm) · [`snapshot`](#simbox-snapshot) · [`iphone`](#simbox-iphone) · [`profiles`](#simbox-profiles) · [`drivers`](#simbox-drivers)
-- **Projects with a simbox.toml:** [`up`](#simbox-up) · [`down`](#simbox-down) · [`fabric`](#simbox-fabric) · [`workflow`](#simbox-workflow) · [`build`](#simbox-build) · [`test`](#simbox-test) · [`verify`](#simbox-verify) · [`replay`](#simbox-replay) · [`sweep`](#simbox-sweep) · [`state`](#simbox-state)
 - **Other machines and tools:** [`serve`](#simbox-serve) · [`join`](#simbox-join) · [`mesh`](#simbox-mesh) · [`interop`](#simbox-interop)
 - **This machine:** [`doctor`](#simbox-doctor) · [`engine`](#simbox-engine) · [`host`](#simbox-host) · [`completion`](#simbox-completion) · [`version`](#simbox-version)
+
+## Project workflows
+
+### simbox fabric
+
+Manage declarative simbox.toml specs, fabric nodes, policy routing, and artifacts.
+
+#### `simbox fabric up`
+
+Plan and apply declarative device topology from simbox.toml.
+
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
+- `--dry-run`: Compute and display the topology plan without mutating drivers or state.
+- `--no-rollback`: Disable best-effort rollback of newly booted devices on mid-apply errors.
+
+#### `simbox fabric down`
+
+Tear down active topology devices declared in simbox.toml.
+
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
+- `--dry-run`: Preview teardown actions without stopping devices or modifying state.
+
+#### `simbox fabric plan`
+
+Preview topology placement without mutating devices or state.
+
+- `--spec` `PATH`: Path to simbox.toml.
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+
+#### `simbox fabric init`
+
+Scaffold a starter simbox.toml project specification.
+
+- `--output` `PATH`: Output path for simbox.toml (default: ./simbox.toml).
+- `--name` `PROJECT`: Project identifier slug (default: my-apple-app).
+- `--no-mac-node`: Omit the starter local-mac node entry.
+- `--no-duo`: Omit the foldable iPhone Duo target device and posture sweep.
+- `--force`: Overwrite an existing simbox.toml file.
+
+#### `simbox fabric validate`
+
+Load and validate a simbox.toml project specification.
+
+- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
+
+#### `simbox fabric nodes`
+
+Probe local built-in drivers and list configured fabric nodes.
+
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+- `--spec` `PATH`: Optional path to simbox.toml to merge configured [nodes].
+
+#### `simbox fabric route`
+
+Explain and evaluate policy and capability routing for a workflow step.
+
+- `step`: Workflow step kind (e.g. dev-run, build, test, xctest, sign, release, verify, boot).
+- `--platform` `PLATFORM`: Required target platform (e.g. ios, macos, watchos).
+- `--runtime` `RUNTIME`: Required runtime version or identifier.
+- `--arch` `ARCH`: Required host CPU architecture (e.g. x86_64, arm64, aarch64).
+- `--gpu`: Require GPU acceleration on the selected node.
+- `--prefer` `BACKEND`: Preferred backend identifier (repeatable in priority order).
+- `--require-backend` `BACKEND`: Required backend identifier (hard eligibility filter; repeatable).
+- `--label` `LABEL`: Required node label (repeatable).
+- `--exclude` `NODE`: Node ID to exclude from candidate selection (repeatable).
+- `--spec` `PATH`: Optional path to simbox.toml for [policy] and [nodes].
+
+#### `simbox fabric artifact hash`
+
+Compute a deterministic SHA-256 manifest for a file, bundle, or directory.
+
+- `path`: Path to an .app, .xctestrun, .apk, .ipa, file, or dir.
+- `--kind` `KIND`: Explicit artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
+- `--store`: Store the fingerprinted artifact in the local content-addressed store.
+
+#### `simbox fabric artifact list`
+
+List stored content-addressed artifacts.
+
+#### `simbox fabric artifact verify`
+
+Verify a stored artifact's integrity against its SHA-256 manifest.
+
+- `artifact_id`: 64-character lowercase hex SHA-256 artifact ID.
+
+#### `simbox fabric status`
+
+Show persisted active fabric topology state.
+
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+
+#### `simbox fabric pool status`
+
+List warm pool slots and active lease/pending states.
+
+- `--backend` `BACKEND`: Optional backend filter (e.g. linux-x86sim, linux-kvm-vm, mac-native, android).
+
+#### `simbox fabric pool warm`
+
+Warm (thaw/wake/boot) a device slot in the local warm pool.
+
+- `device`: Device or VM name.
+- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).
+- `--preset` `PRESET`: Optional device/VM preset if cold creation is required.
+- `--lease-owner` `OWNER`: Optional lease owner identifier to hold on the warmed slot.
+- `--lease-ttl` `SECONDS`: Optional lease TTL in seconds (used with --lease-owner).
+- `--dry-run`: Preview the warm transition without executing backend mutations.
+
+#### `simbox fabric pool cool`
+
+Cool (freeze/standby/suspend/Quick Boot stop) an unleased warm pool slot.
+
+- `device`: Device or VM name.
+- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).
+- `--allow-stop`: Allow shutting down mac-native or non-suspendable mac-tart-vm slots.
+- `--dry-run`: Preview the cool transition without executing backend mutations.
+
+#### `simbox fabric pool acquire`
+
+Acquire an exclusive lease on a warm pool slot (optionally warming it).
+
+- `device`: Device or VM name.
+- `--backend` `BACKEND` (required): Target backend.
+- `--owner` `OWNER` (required): Lease owner identifier.
+- `--ttl` `SECONDS`: Lease TTL in seconds (default: 300).
+- `--preset` `PRESET`: Optional device/VM preset.
+- `--no-auto-warm`: Acquire lease metadata without warming the device.
+- `--dry-run`: Preview lease acquisition without mutating pool state.
+
+#### `simbox fabric pool release`
+
+Release an active warm pool slot lease (optionally cooling afterward).
+
+- `device`: Device or VM name.
+- `--backend` `BACKEND` (required): Target backend.
+- `--lease-id` `LEASE_ID`: Expected lease ID to release.
+- `--owner` `OWNER`: Expected lease owner.
+- `--force`: Force-release the slot lease regardless of owner or lease ID.
+- `--cool-after`: Cool the slot immediately after releasing the lease.
+- `--allow-stop`: Allow shutting down mac-native or mac-tart-vm when used with --cool-after.
+
+#### `simbox fabric pool reconcile`
+
+Reconcile pending warm pool transitions and expired leases against live drivers.
+
+- `--backend` `BACKEND`: Optional backend filter (repeatable).
+
+### simbox workflow
+
+List or run named workflows from simbox.toml.
+
+#### `simbox workflow list`
+
+Show declared workflows and effective commands.
+
+- `--spec` `FILE`: Path to simbox.toml spec.
+
+#### `simbox workflow run`
+
+Run offline preflight or a named command. Only command steps accept argv after '--'.
+
+- `NAME`: Workflow declared in simbox.toml.
+- `--workspace` `DIR`: Local workspace root directory (default: current working directory).
+- `--cwd` `REL`: Relative working directory inside workspace / worker exec_root (default: '.').
+- `--output` `REL`: Relative output artifact path to store/sync via CAS after exit 0.
+- `--output-kind` `KIND`: Optional explicit CAS artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
+- `--source-rev` `SHA`: Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.
+- `--allow-dirty`: Allow dirty git working tree when verifying --source-rev.
+- `--env` `KEY=VALUE`: Safe build env override (repeatable; loader/proxy/secret vars rejected).
+- `--platform` `PLATFORM`: Target platform constraint (e.g. ios).
+- `--runtime` `RUNTIME`: Target runtime constraint.
+- `--arch` `ARCH`: Required host architecture (e.g. arm64).
+- `--gpu`: Require GPU-capable node.
+- `--backend`: Prefer eligible backends in order (repeatable). Policy and step capabilities can select another backend. Use --node to pin placement. One of: `linux-x86sim`, `mac-native`.
+- `--label` `LABEL`: Required node label (repeatable).
+- `--node` `ID`: Pin a specific target node_id.
+- `--op-id` `OP_ID`: Reuse a stable remote operation ID to reattach without duplicating execution.
+- `--enrollment-id` `ID`: Expected remote mesh enrollment ID when reattaching to a pinned node.
+- `--spec` `FILE`: Path to simbox.toml spec.
+- `--timeout` `SECS`: Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).
+- `--dry-run`: Show policy-enforced routing plan without executing the command.
+- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+- `cmd` (optional): Allowlisted build/test command (pass after '--', e.g. -- swift build).
+
+### simbox build
+
+Route and execute a hybrid local/remote build, link, sign, or archive step.
+
+- `--workflow` `NAME`: Run a named build workflow.
+- `--step`: Fabric workflow step kind (default: build). One of: `build`, `kmp-link`, `xcode-asset`, `sign`, `archive`, `release`.
+- `--workspace` `DIR`: Local workspace root directory (default: current working directory).
+- `--cwd` `REL`: Relative working directory inside workspace / worker exec_root (default: '.').
+- `--output` `REL`: Relative output artifact path to store/sync via CAS after exit 0.
+- `--output-kind` `KIND`: Optional explicit CAS artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
+- `--source-rev` `SHA`: Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.
+- `--allow-dirty`: Allow dirty git working tree when verifying --source-rev.
+- `--env` `KEY=VALUE`: Safe build env override (repeatable; loader/proxy/secret vars rejected).
+- `--platform` `PLATFORM`: Target platform constraint (e.g. ios).
+- `--runtime` `RUNTIME`: Target runtime constraint.
+- `--arch` `ARCH`: Required host architecture (e.g. arm64).
+- `--gpu`: Require GPU-capable node.
+- `--backend`: Prefer eligible backends in order (repeatable). Policy and step capabilities can select another backend. Use --node to pin placement. One of: `linux-x86sim`, `mac-native`.
+- `--label` `LABEL`: Required node label (repeatable).
+- `--node` `ID`: Pin a specific target node_id.
+- `--op-id` `OP_ID`: Reuse a stable remote operation ID to reattach without duplicating execution.
+- `--enrollment-id` `ID`: Expected remote mesh enrollment ID when reattaching to a pinned node.
+- `--spec` `FILE`: Path to simbox.toml spec.
+- `--timeout` `SECS`: Remote waiter HTTP timeout in seconds (1..300; default: 120).
+- `--exec-timeout` `SECS`: Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).
+- `--dry-run`: Show policy-enforced routing plan without executing the command.
+- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+- `cmd`: Allowlisted build/test command (pass after '--', e.g. -- swift build).
+
+### simbox test
+
+Route and execute a hybrid local/remote test or XCTest step.
+
+- `--workflow` `NAME`: Run a named test workflow.
+- `--step`: Fabric workflow step kind (default: test). One of: `test`, `xctest`.
+- `--workspace` `DIR`: Local workspace root directory (default: current working directory).
+- `--cwd` `REL`: Relative working directory inside workspace / worker exec_root (default: '.').
+- `--output`, `--output-artifact` `REL`: Relative output artifact path to store/sync via CAS after exit 0.
+- `--output-kind` `KIND`: Optional explicit CAS artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
+- `--source-rev` `SHA`: Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.
+- `--allow-dirty`: Allow dirty git working tree when verifying --source-rev.
+- `--env` `KEY=VALUE`: Safe build env override (repeatable; loader/proxy/secret vars rejected).
+- `--platform` `PLATFORM`: Target platform constraint (e.g. ios).
+- `--runtime` `RUNTIME`: Target runtime constraint.
+- `--arch` `ARCH`: Required host architecture (e.g. arm64).
+- `--gpu`: Require GPU-capable node.
+- `--backend`: Prefer eligible backends in order (repeatable). Policy and step capabilities can select another backend. Use --node to pin placement. One of: `linux-x86sim`, `mac-native`.
+- `--label` `LABEL`: Required node label (repeatable).
+- `--node` `ID`: Pin a specific target node_id.
+- `--op-id` `OP_ID`: Reuse a stable remote operation ID to reattach without duplicating execution.
+- `--enrollment-id` `ID`: Expected remote mesh enrollment ID when reattaching to a pinned node.
+- `--spec` `FILE`: Path to simbox.toml spec.
+- `--timeout` `SECS`: Remote waiter HTTP timeout in seconds (1..300; default: 120).
+- `--exec-timeout` `SECS`: Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).
+- `--dry-run`: Show policy-enforced routing plan without executing the command.
+- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+- `cmd`: Allowlisted build/test command (pass after '--', e.g. -- swift build).
+- `--shards` `N`: Split test targets into up to N shards (1..64).
+- `--shard-target` `TARGET`: Test target or suite (repeatable). Replaces {targets} or appends to the command.
+- `--max-concurrency` `N`: Maximum concurrent shards (1..64, default 4).
+
+### simbox verify
+
+Run cross-backend differential verification and capture .simtrace on divergence.
+
+- `--bundle-id` `BUNDLE_ID`: Launch ID (inferred from --app or --artifact-id).
+- `--app` `PATH`: Local .app or Android APK to install via CAS.
+- `--artifact-id` `SHA256`: Pre-stored CAS artifact_id to install instead of --app.
+- `--device` `DEVICE`: Target simulator device name.
+- `--platform` `PLATFORM`: Simulator platform, including android (default: ios).
+- `--preset` `PRESET`: Target device preset (Android uses the default AVD profile).
+- `--runtime` `RUNTIME`: Optional target OS runtime selector.
+- `--arg` `ARG`: App launch argument (repeatable).
+- `--settle` `SECS`: Seconds to wait after launch before screenshot (0..30; default: 0).
+- `--max-diff` `RATIO`: Maximum allowed pixel diff ratio (0.0..1.0; default: 0.02).
+- `--tolerance` `DELTA`: Per-channel 8-bit tolerance 0..255 (default: 2).
+- `--baseline` `NODE_ID`: Explicit baseline node_id.
+- `--node` `NODE_ID`: Target node_id to include (repeatable).
+- `--backend`: Only verify on the listed simulator backends (repeatable). Use --node to select individual nodes. One of: `linux-x86sim`, `mac-native`, `android`.
+- `--keep-running`: Do not stop devices started during verification.
+- `--trace-out` `FILE`: Explicit output path for the .simtrace bundle.
+- `--always-trace`: Write a .simtrace bundle even when differential verification passes.
+- `--timeout` `SECS`: Per-action timeout in seconds (1..300; default: 120).
+- `--spec` `FILE`: Path to simbox.toml spec.
+- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+
+### simbox replay
+
+Verify, inspect, extract, or safely re-run a tamper-evident .simtrace bundle.
+
+- `bundle`: Path to the .simtrace bundle.
+- `--extract` `DIR`: Extract verified .simtrace contents atomically into DIR.
+- `--force`: Allow replacing a non-empty --extract target directory.
+- `--re-run`: Re-run declarative verification from verified replay metadata against live nodes.
+- `--trace-out` `FILE`: Output path for a new .simtrace bundle if --re-run diverges.
+- `--spec` `FILE`: Optional simbox.toml policy/node spec applied during --re-run.
+- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+
+### simbox sweep
+
+Run a visual, foldable, Liquid-Glass, and accessibility matrix sweep.
+
+- `--spec` `PATH`: Path to simbox.toml.
+- `--name` `NAME`: Named [sweeps.&lt;name>] table from simbox.toml (or custom sweep name).
+- `--bundle-id` `BUNDLE_ID`: Target app bundle identifier.
+- `--app` `PATH`: Optional local .app or Android APK path.
+- `--artifact-id` `ARTIFACT_ID`: Optional CAS artifact ID.
+- `--device` `DEVICE`: Device name to include in matrix (repeatable; overrides spec sweep devices).
+- `--platform` `PLATFORM`: Fallback platform for devices not declared in simbox.toml (default: ios).
+- `--preset` `PRESET`: Fallback preset for undeclared devices (Android uses the default AVD profile).
+- `--runtime` `RUNTIME`: Optional target runtime selector (overrides spec-declared device runtimes when passed).
+- `--posture` `POSTURE`: Posture axis value: default, folded, unfolded, both, half-portrait, half-landscape, 0, 90, 180.
+- `--appearance` `APPEARANCE`: Appearance axis value: light, dark, liquid-glass.
+- `--dynamic-type` `DYNAMIC_TYPE`: Dynamic Type axis value (XS..XXXL, AX1..AX5).
+- `--locale` `LOCALE`: Locale axis value (e.g. en_US, ar_SA, ja_JP).
+- `--baselines-dir` `DIR`: Directory holding visual baseline PNGs (&lt;cell_id>.png).
+- `--diff-out` `DIR`: Directory where diff PNGs are written on visual regressions.
+- `--update-baselines`: Atomically record/update visual (and a11y) baselines instead of diffing.
+- `--allow-degraded-baselines`: Permit publishing or verifying baselines even when the backend skipped unsupported UI axes.
+- `--max-diff` `MAX_DIFF`: Maximum allowed pixel diff ratio (0.0..1.0; overrides spec).
+- `--channel-tolerance` `CHANNEL_TOLERANCE`: Per-channel 8-bit pixel tolerance (0..255, default: 2).
+- `--launch-budget-ms` `LAUNCH_BUDGET_MS`: Optional launch latency budget in milliseconds (overrides spec).
+- `--memory-budget-mb` `MEMORY_BUDGET_MB`: Optional memory footprint budget in megabytes (overrides spec).
+- `--a11y`: Capture and audit the accessibility tree for each matrix cell.
+- `--a11y-baselines-dir` `DIR`: Directory holding accessibility baseline JSON files (implies --a11y).
+- `--min-touch-target` `MIN_TOUCH_TARGET`: Minimum interactive touch-target size in pt (default: 44.0).
+- `--strict-axes`: Fail closed when a backend does not support a requested UI axis or a11y capture.
+- `--settle` `SETTLE`: Seconds to settle between app launch and screenshot capture (default: 0.0).
+- `--keep-running`: Keep simulators booted after the sweep completes.
+- `--dry-run`: Expand matrix and route cells under policy without booting or modifying devices.
+- `--target-node` `TARGET_NODE`: Pin sweep execution to a specific node_id.
+- `--backend`: Prefer a simulator backend (repeatable). Android lacks UI configuration and accessibility capture. Use --target-node to pin placement. One of: `mac-native`, `linux-x86sim`, `android`.
+- `--label` `LABEL`: Required node label (repeatable; e.g. gpu:amd).
+- `--html-report` `PATH`: Write an offline HTML matrix with embedded PNGs (except on dry runs).
+- `--trace-out` `PATH`: Write a tamper-evident .simtrace diagnostic bundle on sweep failure (or always).
+- `--always-write-trace`: Write --trace-out even when all sweep cells pass.
+- `--timeout` `TIMEOUT`: Per-operation timeout in seconds (default: 120.0).
+- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+- `launch_args` (optional): Optional app launch arguments (pass after '--').
+
+### simbox state
+
+Pack, verify, extract, diff, capture, and restore portable .simstate fixtures.
+
+#### `simbox state pack`
+
+Pack app-container files, defaults, and permissions into a .simstate fixture.
+
+- `dest`: Output .simstate archive path.
+- `--name` `NAME` (required): Fixture name slug.
+- `--bundle-id` `BUNDLE_ID` (required): Target app bundle identifier.
+- `--platform` `PLATFORM`: Target platform (default: ios).
+- `--files-dir` `DIR`: Directory containing Documents/, Library/Preferences/, etc.
+- `--defaults-json` `PATH`: Optional JSON file containing raw UserDefaults key/value pairs.
+- `--encoded-defaults`: Interpret --defaults-json as already-encoded Simbox plist marker JSON (for lossless data/date markers).
+- `--permission` `SERVICE=ACTION`: TCC permission mapping (repeatable, e.g. photos=grant).
+- `--notes` `NOTES`: Optional fixture description.
+- `--no-redact`: Disable automatic secret redaction on defaults/notes.
+
+#### `simbox state inspect`
+
+Verify and display metadata for a .simstate fixture.
+
+- `state_file`: Path to .simstate archive.
+
+#### `simbox state verify`
+
+Stream-verify SHA-256 integrity and safety limits of a .simstate fixture.
+
+- `state_file`: Path to .simstate archive.
+
+#### `simbox state extract`
+
+Verify and atomically extract a .simstate fixture to a directory.
+
+- `state_file`: Path to .simstate archive.
+- `dest_dir`: Destination directory.
+- `--overwrite`: Replace existing destination.
+
+#### `simbox state diff`
+
+Compare two verified .simstate fixtures.
+
+- `left_state`: Baseline .simstate archive.
+- `right_state`: Candidate .simstate archive.
+
+#### `simbox state capture`
+
+Capture live app state from a simulator/device into a .simstate fixture.
+
+- `device`: Target simulator/device name.
+- `bundle_id`: Target app bundle identifier.
+- `dest`: Output .simstate archive path.
+- `--name` `NAME`: Optional fixture name slug.
+- `--platform` `PLATFORM`: Target platform (default: ios).
+- `--permission` `SERVICE=ACTION`: Additional TCC permission metadata to record (repeatable).
+- `--notes` `NOTES`: Optional fixture notes.
+- `--no-redact`: Disable automatic secret redaction on captured defaults/notes.
+- `--spec` `PATH`: Path to simbox.toml.
+- `--target-node` `TARGET_NODE`: Pin execution to a specific node_id.
+- `--backend`: Prefer a backend with app state capture and restore (repeatable). One of: `linux-x86sim`, `mac-native`.
+- `--timeout` `TIMEOUT`: Operation timeout in seconds (default: 120.0).
+- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+
+#### `simbox state restore`
+
+Verify and restore a .simstate fixture onto a target simulator/device.
+
+- `state_file`: Path to .simstate archive.
+- `device`: Target simulator/device name.
+- `--bundle-id` `BUNDLE_ID`: Optional bundle_id assertion (must match fixture bundle_id).
+- `--strict-permissions`: Fail closed when the target backend cannot apply fixture TCC permissions.
+- `--spec` `PATH`: Path to simbox.toml.
+- `--target-node` `TARGET_NODE`: Pin execution to a specific node_id.
+- `--backend`: Prefer a backend with app state capture and restore (repeatable). One of: `linux-x86sim`, `mac-native`.
+- `--timeout` `TIMEOUT`: Operation timeout in seconds (default: 120.0).
+- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+
+### simbox up
+
+Plan and apply declarative device topology from simbox.toml.
+
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
+- `--dry-run`: Compute and display the topology plan without mutating drivers or state.
+- `--no-rollback`: Disable best-effort rollback of newly booted devices on mid-apply errors.
+
+### simbox down
+
+Tear down active topology devices declared in simbox.toml.
+
+- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
+- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
+- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
+- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
+- `--dry-run`: Preview teardown actions without stopping devices or modifying state.
 
 ## Everyday commands
 
@@ -1529,448 +1971,6 @@ Stage a SHA-256 verified OpenCore driver overlay bundle + guest installer.
 
 - `--reims-src` `REIMS_SRC`: Path to reims-vgpu source checkout (default: managed engine source dir).
 - `--out` `OUT` (required): Destination directory for staged overlay artifacts and installer script.
-
-## Projects with a simbox.toml
-
-### simbox up
-
-Plan and apply declarative device topology from simbox.toml.
-
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
-- `--dry-run`: Compute and display the topology plan without mutating drivers or state.
-- `--no-rollback`: Disable best-effort rollback of newly booted devices on mid-apply errors.
-
-### simbox down
-
-Tear down active topology devices declared in simbox.toml.
-
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
-- `--dry-run`: Preview teardown actions without stopping devices or modifying state.
-
-### simbox fabric
-
-Manage declarative simbox.toml specs, fabric nodes, policy routing, and artifacts.
-
-#### `simbox fabric up`
-
-Plan and apply declarative device topology from simbox.toml.
-
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
-- `--dry-run`: Compute and display the topology plan without mutating drivers or state.
-- `--no-rollback`: Disable best-effort rollback of newly booted devices on mid-apply errors.
-
-#### `simbox fabric down`
-
-Tear down active topology devices declared in simbox.toml.
-
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
-- `--dry-run`: Preview teardown actions without stopping devices or modifying state.
-
-#### `simbox fabric plan`
-
-Preview topology placement without mutating devices or state.
-
-- `--spec` `PATH`: Path to simbox.toml.
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-
-#### `simbox fabric init`
-
-Scaffold a starter simbox.toml project specification.
-
-- `--output` `PATH`: Output path for simbox.toml (default: ./simbox.toml).
-- `--name` `PROJECT`: Project identifier slug (default: my-apple-app).
-- `--no-mac-node`: Omit the starter local-mac node entry.
-- `--no-duo`: Omit the foldable iPhone Duo target device and posture sweep.
-- `--force`: Overwrite an existing simbox.toml file.
-
-#### `simbox fabric validate`
-
-Load and validate a simbox.toml project specification.
-
-- `--spec` `PATH`: Path to simbox.toml (defaults to upward discovery from CWD).
-
-#### `simbox fabric nodes`
-
-Probe local built-in drivers and list configured fabric nodes.
-
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-- `--spec` `PATH`: Optional path to simbox.toml to merge configured [nodes].
-
-#### `simbox fabric route`
-
-Explain and evaluate policy and capability routing for a workflow step.
-
-- `step`: Workflow step kind (e.g. dev-run, build, test, xctest, sign, release, verify, boot).
-- `--platform` `PLATFORM`: Required target platform (e.g. ios, macos, watchos).
-- `--runtime` `RUNTIME`: Required runtime version or identifier.
-- `--arch` `ARCH`: Required host CPU architecture (e.g. x86_64, arm64, aarch64).
-- `--gpu`: Require GPU acceleration on the selected node.
-- `--prefer` `BACKEND`: Preferred backend identifier (repeatable in priority order).
-- `--require-backend` `BACKEND`: Required backend identifier (hard eligibility filter; repeatable).
-- `--label` `LABEL`: Required node label (repeatable).
-- `--exclude` `NODE`: Node ID to exclude from candidate selection (repeatable).
-- `--spec` `PATH`: Optional path to simbox.toml for [policy] and [nodes].
-
-#### `simbox fabric artifact hash`
-
-Compute a deterministic SHA-256 manifest for a file, bundle, or directory.
-
-- `path`: Path to an .app, .xctestrun, .apk, .ipa, file, or dir.
-- `--kind` `KIND`: Explicit artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
-- `--store`: Store the fingerprinted artifact in the local content-addressed store.
-
-#### `simbox fabric artifact list`
-
-List stored content-addressed artifacts.
-
-#### `simbox fabric artifact verify`
-
-Verify a stored artifact's integrity against its SHA-256 manifest.
-
-- `artifact_id`: 64-character lowercase hex SHA-256 artifact ID.
-
-#### `simbox fabric status`
-
-Show persisted active fabric topology state.
-
-- `--console-url`, `--console` `URL`: Include enrolled mesh workers from this console.
-- `--token-env` `TOKEN_ENV`: Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).
-- `--mesh-timeout` `MESH_TIMEOUT`: Mesh client timeout in seconds (default 30).
-
-#### `simbox fabric pool status`
-
-List warm pool slots and active lease/pending states.
-
-- `--backend` `BACKEND`: Optional backend filter (e.g. linux-x86sim, linux-kvm-vm, mac-native, android).
-
-#### `simbox fabric pool warm`
-
-Warm (thaw/wake/boot) a device slot in the local warm pool.
-
-- `device`: Device or VM name.
-- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).
-- `--preset` `PRESET`: Optional device/VM preset if cold creation is required.
-- `--lease-owner` `OWNER`: Optional lease owner identifier to hold on the warmed slot.
-- `--lease-ttl` `SECONDS`: Optional lease TTL in seconds (used with --lease-owner).
-- `--dry-run`: Preview the warm transition without executing backend mutations.
-
-#### `simbox fabric pool cool`
-
-Cool (freeze/standby/suspend/Quick Boot stop) an unleased warm pool slot.
-
-- `device`: Device or VM name.
-- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).
-- `--allow-stop`: Allow shutting down mac-native or non-suspendable mac-tart-vm slots.
-- `--dry-run`: Preview the cool transition without executing backend mutations.
-
-#### `simbox fabric pool acquire`
-
-Acquire an exclusive lease on a warm pool slot (optionally warming it).
-
-- `device`: Device or VM name.
-- `--backend` `BACKEND` (required): Target backend.
-- `--owner` `OWNER` (required): Lease owner identifier.
-- `--ttl` `SECONDS`: Lease TTL in seconds (default: 300).
-- `--preset` `PRESET`: Optional device/VM preset.
-- `--no-auto-warm`: Acquire lease metadata without warming the device.
-- `--dry-run`: Preview lease acquisition without mutating pool state.
-
-#### `simbox fabric pool release`
-
-Release an active warm pool slot lease (optionally cooling afterward).
-
-- `device`: Device or VM name.
-- `--backend` `BACKEND` (required): Target backend.
-- `--lease-id` `LEASE_ID`: Expected lease ID to release.
-- `--owner` `OWNER`: Expected lease owner.
-- `--force`: Force-release the slot lease regardless of owner or lease ID.
-- `--cool-after`: Cool the slot immediately after releasing the lease.
-- `--allow-stop`: Allow shutting down mac-native or mac-tart-vm when used with --cool-after.
-
-#### `simbox fabric pool reconcile`
-
-Reconcile pending warm pool transitions and expired leases against live drivers.
-
-- `--backend` `BACKEND`: Optional backend filter (repeatable).
-
-### simbox workflow
-
-List or run named workflows from simbox.toml.
-
-#### `simbox workflow list`
-
-Show declared workflows and effective commands.
-
-- `--spec` `FILE`: Path to simbox.toml spec.
-
-#### `simbox workflow run`
-
-Run a named workflow, optionally overriding argv after '--'.
-
-- `NAME`: Workflow declared in simbox.toml.
-- `--workspace` `DIR`: Local workspace root directory (default: current working directory).
-- `--cwd` `REL`: Relative working directory inside workspace / worker exec_root (default: '.').
-- `--output` `REL`: Relative output artifact path to store/sync via CAS after exit 0.
-- `--output-kind` `KIND`: Optional explicit CAS artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
-- `--source-rev` `SHA`: Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.
-- `--allow-dirty`: Allow dirty git working tree when verifying --source-rev.
-- `--env` `KEY=VALUE`: Safe build env override (repeatable; loader/proxy/secret vars rejected).
-- `--platform` `PLATFORM`: Target platform constraint (e.g. ios).
-- `--runtime` `RUNTIME`: Target runtime constraint.
-- `--arch` `ARCH`: Required host architecture (e.g. arm64).
-- `--gpu`: Require GPU-capable node.
-- `--backend`: Prefer eligible backends in order (repeatable). Policy and step capabilities can select another backend. Use --node to pin placement. One of: `linux-x86sim`, `mac-native`.
-- `--label` `LABEL`: Required node label (repeatable).
-- `--node` `ID`: Pin a specific target node_id.
-- `--op-id` `OP_ID`: Reuse a stable remote operation ID to reattach without duplicating execution.
-- `--enrollment-id` `ID`: Expected remote mesh enrollment ID when reattaching to a pinned node.
-- `--spec` `FILE`: Path to simbox.toml spec.
-- `--timeout` `SECS`: Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).
-- `--dry-run`: Show policy-enforced routing plan without executing the command.
-- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-- `cmd` (optional): Allowlisted build/test command (pass after '--', e.g. -- swift build).
-
-### simbox build
-
-Route and execute a hybrid local/remote build, link, sign, or archive step.
-
-- `--workflow` `NAME`: Run a named build workflow.
-- `--step`: Fabric workflow step kind (default: build). One of: `build`, `kmp-link`, `xcode-asset`, `sign`, `archive`, `release`.
-- `--workspace` `DIR`: Local workspace root directory (default: current working directory).
-- `--cwd` `REL`: Relative working directory inside workspace / worker exec_root (default: '.').
-- `--output` `REL`: Relative output artifact path to store/sync via CAS after exit 0.
-- `--output-kind` `KIND`: Optional explicit CAS artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
-- `--source-rev` `SHA`: Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.
-- `--allow-dirty`: Allow dirty git working tree when verifying --source-rev.
-- `--env` `KEY=VALUE`: Safe build env override (repeatable; loader/proxy/secret vars rejected).
-- `--platform` `PLATFORM`: Target platform constraint (e.g. ios).
-- `--runtime` `RUNTIME`: Target runtime constraint.
-- `--arch` `ARCH`: Required host architecture (e.g. arm64).
-- `--gpu`: Require GPU-capable node.
-- `--backend`: Prefer eligible backends in order (repeatable). Policy and step capabilities can select another backend. Use --node to pin placement. One of: `linux-x86sim`, `mac-native`.
-- `--label` `LABEL`: Required node label (repeatable).
-- `--node` `ID`: Pin a specific target node_id.
-- `--op-id` `OP_ID`: Reuse a stable remote operation ID to reattach without duplicating execution.
-- `--enrollment-id` `ID`: Expected remote mesh enrollment ID when reattaching to a pinned node.
-- `--spec` `FILE`: Path to simbox.toml spec.
-- `--timeout` `SECS`: Remote waiter HTTP timeout in seconds (1..300; default: 120).
-- `--exec-timeout` `SECS`: Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).
-- `--dry-run`: Show policy-enforced routing plan without executing the command.
-- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-- `cmd`: Allowlisted build/test command (pass after '--', e.g. -- swift build).
-
-### simbox test
-
-Route and execute a hybrid local/remote test or XCTest step.
-
-- `--workflow` `NAME`: Run a named test workflow.
-- `--step`: Fabric workflow step kind (default: test). One of: `test`, `xctest`.
-- `--workspace` `DIR`: Local workspace root directory (default: current working directory).
-- `--cwd` `REL`: Relative working directory inside workspace / worker exec_root (default: '.').
-- `--output`, `--output-artifact` `REL`: Relative output artifact path to store/sync via CAS after exit 0.
-- `--output-kind` `KIND`: Optional explicit CAS artifact kind (app-bundle, xctestrun, apk, ipa, file, directory).
-- `--source-rev` `SHA`: Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.
-- `--allow-dirty`: Allow dirty git working tree when verifying --source-rev.
-- `--env` `KEY=VALUE`: Safe build env override (repeatable; loader/proxy/secret vars rejected).
-- `--platform` `PLATFORM`: Target platform constraint (e.g. ios).
-- `--runtime` `RUNTIME`: Target runtime constraint.
-- `--arch` `ARCH`: Required host architecture (e.g. arm64).
-- `--gpu`: Require GPU-capable node.
-- `--backend`: Prefer eligible backends in order (repeatable). Policy and step capabilities can select another backend. Use --node to pin placement. One of: `linux-x86sim`, `mac-native`.
-- `--label` `LABEL`: Required node label (repeatable).
-- `--node` `ID`: Pin a specific target node_id.
-- `--op-id` `OP_ID`: Reuse a stable remote operation ID to reattach without duplicating execution.
-- `--enrollment-id` `ID`: Expected remote mesh enrollment ID when reattaching to a pinned node.
-- `--spec` `FILE`: Path to simbox.toml spec.
-- `--timeout` `SECS`: Remote waiter HTTP timeout in seconds (1..300; default: 120).
-- `--exec-timeout` `SECS`: Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).
-- `--dry-run`: Show policy-enforced routing plan without executing the command.
-- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-- `cmd`: Allowlisted build/test command (pass after '--', e.g. -- swift build).
-- `--shards` `N`: Split test targets into up to N shards (1..64).
-- `--shard-target` `TARGET`: Test target or suite (repeatable). Replaces {targets} or appends to the command.
-- `--max-concurrency` `N`: Maximum concurrent shards (1..64, default 4).
-
-### simbox verify
-
-Run cross-backend differential verification and capture .simtrace on divergence.
-
-- `--bundle-id` `BUNDLE_ID`: Launch ID (inferred from --app or --artifact-id).
-- `--app` `PATH`: Local .app or Android APK to install via CAS.
-- `--artifact-id` `SHA256`: Pre-stored CAS artifact_id to install instead of --app.
-- `--device` `DEVICE`: Target simulator device name.
-- `--platform` `PLATFORM`: Simulator platform, including android (default: ios).
-- `--preset` `PRESET`: Target device preset (Android uses the default AVD profile).
-- `--runtime` `RUNTIME`: Optional target OS runtime selector.
-- `--arg` `ARG`: App launch argument (repeatable).
-- `--settle` `SECS`: Seconds to wait after launch before screenshot (0..30; default: 0).
-- `--max-diff` `RATIO`: Maximum allowed pixel diff ratio (0.0..1.0; default: 0.02).
-- `--tolerance` `DELTA`: Per-channel 8-bit tolerance 0..255 (default: 2).
-- `--baseline` `NODE_ID`: Explicit baseline node_id.
-- `--node` `NODE_ID`: Target node_id to include (repeatable).
-- `--backend`: Only verify on the listed simulator backends (repeatable). Use --node to select individual nodes. One of: `linux-x86sim`, `mac-native`, `android`.
-- `--keep-running`: Do not stop devices started during verification.
-- `--trace-out` `FILE`: Explicit output path for the .simtrace bundle.
-- `--always-trace`: Write a .simtrace bundle even when differential verification passes.
-- `--timeout` `SECS`: Per-action timeout in seconds (1..300; default: 120).
-- `--spec` `FILE`: Path to simbox.toml spec.
-- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-
-### simbox replay
-
-Verify, inspect, extract, or safely re-run a tamper-evident .simtrace bundle.
-
-- `bundle`: Path to the .simtrace bundle.
-- `--extract` `DIR`: Extract verified .simtrace contents atomically into DIR.
-- `--force`: Allow replacing a non-empty --extract target directory.
-- `--re-run`: Re-run declarative verification from verified replay metadata against live nodes.
-- `--trace-out` `FILE`: Output path for a new .simtrace bundle if --re-run diverges.
-- `--spec` `FILE`: Optional simbox.toml policy/node spec applied during --re-run.
-- `--console`, `--console-url` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-
-### simbox sweep
-
-Run a visual, foldable, Liquid-Glass, and accessibility matrix sweep.
-
-- `--spec` `PATH`: Path to simbox.toml.
-- `--name` `NAME`: Named [sweeps.&lt;name>] table from simbox.toml (or custom sweep name).
-- `--bundle-id` `BUNDLE_ID`: Target app bundle identifier.
-- `--app` `PATH`: Optional local .app or Android APK path.
-- `--artifact-id` `ARTIFACT_ID`: Optional CAS artifact ID.
-- `--device` `DEVICE`: Device name to include in matrix (repeatable; overrides spec sweep devices).
-- `--platform` `PLATFORM`: Fallback platform for devices not declared in simbox.toml (default: ios).
-- `--preset` `PRESET`: Fallback preset for undeclared devices (Android uses the default AVD profile).
-- `--runtime` `RUNTIME`: Optional target runtime selector (overrides spec-declared device runtimes when passed).
-- `--posture` `POSTURE`: Posture axis value: default, folded, unfolded, both, half-portrait, half-landscape, 0, 90, 180.
-- `--appearance` `APPEARANCE`: Appearance axis value: light, dark, liquid-glass.
-- `--dynamic-type` `DYNAMIC_TYPE`: Dynamic Type axis value (XS..XXXL, AX1..AX5).
-- `--locale` `LOCALE`: Locale axis value (e.g. en_US, ar_SA, ja_JP).
-- `--baselines-dir` `DIR`: Directory holding visual baseline PNGs (&lt;cell_id>.png).
-- `--diff-out` `DIR`: Directory where diff PNGs are written on visual regressions.
-- `--update-baselines`: Atomically record/update visual (and a11y) baselines instead of diffing.
-- `--allow-degraded-baselines`: Permit publishing or verifying baselines even when the backend skipped unsupported UI axes.
-- `--max-diff` `MAX_DIFF`: Maximum allowed pixel diff ratio (0.0..1.0; overrides spec).
-- `--channel-tolerance` `CHANNEL_TOLERANCE`: Per-channel 8-bit pixel tolerance (0..255, default: 2).
-- `--launch-budget-ms` `LAUNCH_BUDGET_MS`: Optional launch latency budget in milliseconds (overrides spec).
-- `--memory-budget-mb` `MEMORY_BUDGET_MB`: Optional memory footprint budget in megabytes (overrides spec).
-- `--a11y`: Capture and audit the accessibility tree for each matrix cell.
-- `--a11y-baselines-dir` `DIR`: Directory holding accessibility baseline JSON files (implies --a11y).
-- `--min-touch-target` `MIN_TOUCH_TARGET`: Minimum interactive touch-target size in pt (default: 44.0).
-- `--strict-axes`: Fail closed when a backend does not support a requested UI axis or a11y capture.
-- `--settle` `SETTLE`: Seconds to settle between app launch and screenshot capture (default: 0.0).
-- `--keep-running`: Keep simulators booted after the sweep completes.
-- `--dry-run`: Expand matrix and route cells under policy without booting or modifying devices.
-- `--target-node` `TARGET_NODE`: Pin sweep execution to a specific node_id.
-- `--backend`: Prefer a simulator backend (repeatable). Android lacks UI configuration and accessibility capture. Use --target-node to pin placement. One of: `mac-native`, `linux-x86sim`, `android`.
-- `--label` `LABEL`: Required node label (repeatable; e.g. gpu:amd).
-- `--html-report` `PATH`: Write an offline HTML matrix with embedded PNGs (except on dry runs).
-- `--trace-out` `PATH`: Write a tamper-evident .simtrace diagnostic bundle on sweep failure (or always).
-- `--always-write-trace`: Write --trace-out even when all sweep cells pass.
-- `--timeout` `TIMEOUT`: Per-operation timeout in seconds (default: 120.0).
-- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-- `launch_args` (optional): Optional app launch arguments (pass after '--').
-
-### simbox state
-
-Pack, verify, extract, diff, capture, and restore portable .simstate fixtures.
-
-#### `simbox state pack`
-
-Pack app-container files, defaults, and permissions into a .simstate fixture.
-
-- `dest`: Output .simstate archive path.
-- `--name` `NAME` (required): Fixture name slug.
-- `--bundle-id` `BUNDLE_ID` (required): Target app bundle identifier.
-- `--platform` `PLATFORM`: Target platform (default: ios).
-- `--files-dir` `DIR`: Directory containing Documents/, Library/Preferences/, etc.
-- `--defaults-json` `PATH`: Optional JSON file containing raw UserDefaults key/value pairs.
-- `--encoded-defaults`: Interpret --defaults-json as already-encoded Simbox plist marker JSON (for lossless data/date markers).
-- `--permission` `SERVICE=ACTION`: TCC permission mapping (repeatable, e.g. photos=grant).
-- `--notes` `NOTES`: Optional fixture description.
-- `--no-redact`: Disable automatic secret redaction on defaults/notes.
-
-#### `simbox state inspect`
-
-Verify and display metadata for a .simstate fixture.
-
-- `state_file`: Path to .simstate archive.
-
-#### `simbox state verify`
-
-Stream-verify SHA-256 integrity and safety limits of a .simstate fixture.
-
-- `state_file`: Path to .simstate archive.
-
-#### `simbox state extract`
-
-Verify and atomically extract a .simstate fixture to a directory.
-
-- `state_file`: Path to .simstate archive.
-- `dest_dir`: Destination directory.
-- `--overwrite`: Replace existing destination.
-
-#### `simbox state diff`
-
-Compare two verified .simstate fixtures.
-
-- `left_state`: Baseline .simstate archive.
-- `right_state`: Candidate .simstate archive.
-
-#### `simbox state capture`
-
-Capture live app state from a simulator/device into a .simstate fixture.
-
-- `device`: Target simulator/device name.
-- `bundle_id`: Target app bundle identifier.
-- `dest`: Output .simstate archive path.
-- `--name` `NAME`: Optional fixture name slug.
-- `--platform` `PLATFORM`: Target platform (default: ios).
-- `--permission` `SERVICE=ACTION`: Additional TCC permission metadata to record (repeatable).
-- `--notes` `NOTES`: Optional fixture notes.
-- `--no-redact`: Disable automatic secret redaction on captured defaults/notes.
-- `--spec` `PATH`: Path to simbox.toml.
-- `--target-node` `TARGET_NODE`: Pin execution to a specific node_id.
-- `--backend`: Prefer a backend with app state capture and restore (repeatable). One of: `linux-x86sim`, `mac-native`.
-- `--timeout` `TIMEOUT`: Operation timeout in seconds (default: 120.0).
-- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
-
-#### `simbox state restore`
-
-Verify and restore a .simstate fixture onto a target simulator/device.
-
-- `state_file`: Path to .simstate archive.
-- `device`: Target simulator/device name.
-- `--bundle-id` `BUNDLE_ID`: Optional bundle_id assertion (must match fixture bundle_id).
-- `--strict-permissions`: Fail closed when the target backend cannot apply fixture TCC permissions.
-- `--spec` `PATH`: Path to simbox.toml.
-- `--target-node` `TARGET_NODE`: Pin execution to a specific node_id.
-- `--backend`: Prefer a backend with app state capture and restore (repeatable). One of: `linux-x86sim`, `mac-native`.
-- `--timeout` `TIMEOUT`: Operation timeout in seconds (default: 120.0).
-- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
-- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
 
 ## Other machines and tools
 

@@ -824,6 +824,8 @@ def _handle_fabric_init(args: argparse.Namespace) -> int:
         _emit_json({"ok": True, "path": str(written), "project_name": project_name})
     else:
         print_output(f"Created {written} (project: {project_name})")
+        if args.output is None:
+            print_output("Run 'simbox workflow run verify-pr' to check the project offline.")
     return 0
 
 
