@@ -1431,6 +1431,25 @@ class TestProtocolSanitizationAndProbeAll:
         assert res_prop[0].status is NodeStatus.READY
         assert prop_calls == 1
 
+        def probe_until_started(
+            registry: DriverRegistry, *started: _threading.Event
+        ) -> list[NodeCapabilityManifest]:
+            from types import SimpleNamespace
+
+            # Expire the probe budget only after every driver enters. A busy
+            # runner may otherwise exhaust it before a worker even starts.
+            # Keep a real upper bound in case a worker never reaches its gate.
+            limit = _time.monotonic() + 5.0
+
+            def clock() -> float:
+                if all(event.is_set() for event in started) or _time.monotonic() >= limit:
+                    return 1.0
+                return 0.0
+
+            with monkeypatch.context() as patch:
+                patch.setattr(proto_mod, "time", SimpleNamespace(monotonic=clock))
+                return registry.probe_all(timeout=0.05)
+
         # 2. Hung driver is not re-entered while previous probe is running, and recovers once done.
         hung_entered = _threading.Event()
         hung_release = _threading.Event()
@@ -1469,8 +1488,8 @@ class TestProtocolSanitizationAndProbeAll:
         reg_hung.register(hung_drv)
         hung_prop_guard = True
         try:
-            first = reg_hung.probe_all(timeout=0.05)
-            assert hung_entered.wait(timeout=2.0)
+            first = probe_until_started(reg_hung, hung_entered)
+            assert hung_entered.is_set()
             assert first[0].status is NodeStatus.OFFLINE
             assert hung_calls == 1
 
@@ -1494,7 +1513,8 @@ class TestProtocolSanitizationAndProbeAll:
         finally:
             hung_prop_guard = False
             hung_release.set()
-            assert hung_exited.wait(timeout=5.0)
+            if hung_entered.is_set():
+                assert hung_exited.wait(timeout=5.0)
 
         # Wait briefly for worker finally block to release in-flight tracking, then probe succeeds.
         deadline_wait = _time.monotonic() + 2.0
@@ -1508,26 +1528,29 @@ class TestProtocolSanitizationAndProbeAll:
         assert hung_calls == 2
 
         # 3. Slot 2 finishing AFTER deadline while slot 1 builds offline manifest is rejected.
+        slot1_entered = _threading.Event()
+        slot2_entered = _threading.Event()
         slot1_release = _threading.Event()
         slot2_allow_finish = _threading.Event()
-        slot2_done = _threading.Event()
+        slot2_worker: _threading.Thread | None = None
 
         class _SlowSlot1(_StubProbeDriver):
             def probe_capabilities(
                 self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
             ) -> NodeCapabilityManifest:
-                slot1_release.wait(timeout=5.0)
+                slot1_entered.set()
+                slot1_release.wait(timeout=15.0)
                 return super().probe_capabilities(node_id=node_id, labels=labels)
 
         class _LateSlot2(_StubProbeDriver):
             def probe_capabilities(
                 self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
             ) -> NodeCapabilityManifest:
-                slot2_allow_finish.wait(timeout=5.0)
-                try:
-                    return super().probe_capabilities(node_id=node_id, labels=labels)
-                finally:
-                    slot2_done.set()
+                nonlocal slot2_worker
+                slot2_worker = _threading.current_thread()
+                slot2_entered.set()
+                slot2_allow_finish.wait(timeout=15.0)
+                return super().probe_capabilities(node_id=node_id, labels=labels)
 
         orig_offline = proto_mod._offline_probe_manifest
 
@@ -1540,9 +1563,11 @@ class TestProtocolSanitizationAndProbeAll:
         ) -> NodeCapabilityManifest:
             if backend is BackendKind.LINUX_X86SIM and not slot2_allow_finish.is_set():
                 slot2_allow_finish.set()
-                assert slot2_done.wait(timeout=5.0)
-                # Give worker thread a moment to record completed_at and signal done.set().
-                _time.sleep(0.02)
+                # Ensure the late result has actually been recorded before
+                # the registry examines it, independent of CPU scheduling.
+                assert slot2_worker is not None
+                slot2_worker.join(timeout=5.0)
+                assert not slot2_worker.is_alive()
             return orig_offline(driver, backend, labels, warning, **kwargs)
 
         monkeypatch.setattr(proto_mod, "_offline_probe_manifest", _release_slot2_after_deadline)
@@ -1550,7 +1575,8 @@ class TestProtocolSanitizationAndProbeAll:
         reg_late.register(_SlowSlot1(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED))
         reg_late.register(_LateSlot2(BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE))
         try:
-            late_res = reg_late.probe_all(timeout=0.05)
+            late_res = probe_until_started(reg_late, slot1_entered, slot2_entered)
+            assert slot1_entered.is_set() and slot2_entered.is_set()
             assert late_res[0].status is NodeStatus.OFFLINE
             assert late_res[1].status is NodeStatus.OFFLINE
         finally:

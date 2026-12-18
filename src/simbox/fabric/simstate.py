@@ -13,12 +13,13 @@ import os
 import plistlib
 import re
 import secrets
+import shutil
 import stat
 import tarfile
 import tempfile
 import xml.parsers.expat
 import zlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1784,6 +1785,42 @@ def _select_state_driver(
     return manifest, driver
 
 
+@contextlib.contextmanager
+def _state_workspace(paths: SimboxPaths, operation: str) -> Iterator[Path]:
+    """Keep transfer staging and cleanup anchored to a private directory."""
+    root = (paths.home / "state-work").absolute()
+    name = f"{operation}-{secrets.token_hex(12)}"
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise FabricError(f"Cannot open state-work directory {root}: {exc}") from exc
+    try:
+        try:
+            if os.fstat(fd).st_uid != os.geteuid():
+                raise FabricError(f"Not the owner of state-work directory {root}")
+            os.fchmod(fd, 0o700)
+            os.mkdir(name, mode=0o700, dir_fd=fd)
+        except OSError as exc:
+            raise FabricError(f"Cannot prepare state-work directory {root}: {exc}") from exc
+        try:
+            try:
+                if not os.path.samestat(root.lstat(), os.fstat(fd)):
+                    raise FabricError(f"Replaced state-work directory {root}")
+            except OSError as exc:
+                raise FabricError(f"Cannot verify state-work directory {root}: {exc}") from exc
+            yield root / name
+        finally:
+            try:
+                shutil.rmtree(name, dir_fd=fd)
+            except OSError as exc:
+                raise FabricError(
+                    f"Cannot remove state-work directory {root / name}: {exc}"
+                ) from exc
+    finally:
+        os.close(fd)
+
+
 def capture_device_state(
     paths: SimboxPaths,
     *,
@@ -1830,13 +1867,7 @@ def capture_device_state(
         preferred_backends=preferred_backends,
     )
 
-    work_root = paths.home / "state-work"
-    work_root.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(work_root, 0o700)
-
-    with tempfile.TemporaryDirectory(prefix="capture-", dir=work_root) as tmp_str:
-        stage_dir = Path(tmp_str)
+    with _state_workspace(paths, "capture") as stage_dir:
         cap_res = driver.capture_app_state(
             clean_dev, clean_bundle, stage_dir, timeout=clean_timeout
         )
@@ -1930,13 +1961,8 @@ def restore_device_state(
         raise FabricError("strict_permissions must be a bool")
     requested_bundle = validate_driver_bundle_id(bundle_id) if bundle_id is not None else None
 
-    work_root = paths.home / "state-work"
-    work_root.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(work_root, 0o700)
-
-    with tempfile.TemporaryDirectory(prefix="restore-", dir=work_root) as tmp_str:
-        extracted_dir = Path(tmp_str) / "extracted"
+    with _state_workspace(paths, "restore") as stage_dir:
+        extracted_dir = stage_dir / "extracted"
         extracted_dir.mkdir(mode=0o700)
         with contextlib.suppress(OSError):
             os.chmod(extracted_dir, 0o700)

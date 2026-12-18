@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import signal
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -292,3 +293,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for bucket in buckets:
         reordered.extend(bucket)
     items[:] = reordered
+
+
+@pytest.fixture
+def python_sigint_handler() -> Iterator[None]:
+    """Background shells can start pytest with SIGINT ignored."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)

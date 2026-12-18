@@ -6,8 +6,9 @@ import argparse
 import os
 import sys
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from contextvars import ContextVar
-from typing import Any, NoReturn, TypeVar, overload
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 
 from simbox import get_version
 from simbox.cli.acceptance import handle_acceptance, register_acceptance
@@ -132,10 +133,42 @@ class _CliUsageError(Exception):
         self.message = message
 
 
+if TYPE_CHECKING:
+    from _typeshed import SupportsWrite
+
+
 class _SimboxArgumentParser(argparse.ArgumentParser):
     """ArgumentParser preserving ``--`` forwarded tails consistently across CPython 3.12.0+."""
 
     double_dash_tail_dest: str | None = None
+
+    def _print_message(self, message: str, file: SupportsWrite[str] | None = None) -> None:
+        # argparse suppresses OSError, including EPIPE on unbuffered stdout.
+        if file is not None and file is sys.stdout:
+            if message:
+                try:
+                    file.write(message)
+                except OSError as exc:
+                    raise SystemExit(_stdout_error(exc)) from None
+            return
+        super()._print_message(message, file)
+
+    def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
+        """Flush argparse output before ``SystemExit`` reaches interpreter shutdown.
+
+        Help and version actions call ``ArgumentParser.exit`` directly, so the
+        outer ``main`` exception handler cannot translate a pipe closed by the
+        consumer.  Flushing here makes that path deterministic and replaces the
+        Python stream after ``EPIPE`` so shutdown does not emit a second error.
+        """
+        if message:
+            self._print_message(message, sys.stderr)
+        if status == 0:
+            try:
+                sys.stdout.flush()
+            except OSError as exc:
+                raise SystemExit(_stdout_error(exc)) from None
+        raise SystemExit(status)
 
     def error(self, message: str) -> NoReturn:
         if _JSON_USAGE_ERRORS.get():
@@ -367,39 +400,46 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     raise SimboxError(f"Unhandled command: {args.command!r}")
 
 
-def _silence_broken_stdout() -> None:
-    """Redirect stdout fd to /dev/null so interpreter shutdown flush never exits 120."""
+def _stdout_error(exc: OSError) -> int:
+    """Replace failed stdout so interpreter shutdown cannot retry the write.
+
+    Do not replace the descriptor underneath ``sys.stdout``.  Test runners and
+    embedders may own that descriptor and still need to read it during their
+    teardown.  A descriptor-level ``dup2`` therefore turns an otherwise
+    handled broken pipe into an ``EBADF`` during pytest capture teardown.
+    """
     try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        finally:
-            os.close(devnull)
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        sys.stdout = open(  # noqa: SIM115 - intentionally retained until process shutdown
+            os.devnull,
+            "w",
+            encoding=encoding,
+            errors="backslashreplace",
+        )
     except (OSError, ValueError):
         pass
+    if isinstance(exc, BrokenPipeError):
+        return int(ExitCode.BROKEN_PIPE)
+    with suppress(OSError):
+        print(f"error: cannot write to stdout: {exc}", file=sys.stderr)
+    return int(ExitCode.GENERAL_ERROR)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv in (["--version"], ["-V"]):
-        try:
-            sys.stdout.write(f"simbox {get_version()}\n")
-            sys.stdout.flush()
-        except BrokenPipeError:
-            _silence_broken_stdout()
-            return int(ExitCode.BROKEN_PIPE)
-        raise SystemExit(0)
-    if raw_argv == ["version"]:
-        try:
-            sys.stdout.write(f"simbox {get_version()}\n")
-            sys.stdout.flush()
-            return int(ExitCode.OK)
-        except BrokenPipeError:
-            _silence_broken_stdout()
-            return int(ExitCode.BROKEN_PIPE)
-
-    pre_json = _argv_requests_json(raw_argv)
     try:
+        if raw_argv in (["--version"], ["-V"], ["version"]):
+            version = get_version()
+            try:
+                sys.stdout.write(f"simbox {version}\n")
+                sys.stdout.flush()
+            except OSError as exc:
+                return _stdout_error(exc)
+            if raw_argv == ["version"]:
+                return int(ExitCode.OK)
+            raise SystemExit(0)
+
+        pre_json = _argv_requests_json(raw_argv)
         parser = build_parser()
         token = _JSON_USAGE_ERRORS.set(pre_json)
         try:
@@ -413,6 +453,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command is None:
             parser.print_help()
+            try:
+                sys.stdout.flush()
+            except OSError as exc:
+                return _stdout_error(exc)
             return int(ExitCode.OK)
         want_json = bool(getattr(args, "json", False))
         structured_rc = _use_structured_exit_codes()
@@ -462,10 +506,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             rc = int(ExitCode.GENERAL_ERROR)
-        sys.stdout.flush()
+        try:
+            sys.stdout.flush()
+        except OSError as exc:
+            return _stdout_error(exc)
         return rc
     except KeyboardInterrupt:
         return int(ExitCode.INTERRUPTED)
-    except BrokenPipeError:
-        _silence_broken_stdout()
-        return int(ExitCode.BROKEN_PIPE)
+    except BrokenPipeError as exc:
+        return _stdout_error(exc)
