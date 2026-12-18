@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 
@@ -143,10 +144,12 @@ class _SimboxArgumentParser(argparse.ArgumentParser):
 
     def _print_message(self, message: str, file: SupportsWrite[str] | None = None) -> None:
         # argparse suppresses OSError, including EPIPE on unbuffered stdout.
-        # Let main handle failed writes just as it handles failed flushes.
         if file is not None and file is sys.stdout:
             if message:
-                file.write(message)
+                try:
+                    file.write(message)
+                except OSError as exc:
+                    raise SystemExit(_stdout_error(exc)) from None
             return
         super()._print_message(message, file)
 
@@ -163,9 +166,8 @@ class _SimboxArgumentParser(argparse.ArgumentParser):
         if status == 0:
             try:
                 sys.stdout.flush()
-            except BrokenPipeError:
-                _silence_broken_stdout()
-                raise SystemExit(int(ExitCode.BROKEN_PIPE)) from None
+            except OSError as exc:
+                raise SystemExit(_stdout_error(exc)) from None
         raise SystemExit(status)
 
     def error(self, message: str) -> NoReturn:
@@ -398,8 +400,8 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     raise SimboxError(f"Unhandled command: {args.command!r}")
 
 
-def _silence_broken_stdout() -> None:
-    """Replace stdout so shutdown flushes cannot report the broken pipe.
+def _stdout_error(exc: OSError) -> int:
+    """Replace failed stdout so interpreter shutdown cannot retry the write.
 
     Do not replace the descriptor underneath ``sys.stdout``.  Test runners and
     embedders may own that descriptor and still need to read it during their
@@ -416,29 +418,28 @@ def _silence_broken_stdout() -> None:
         )
     except (OSError, ValueError):
         pass
+    if isinstance(exc, BrokenPipeError):
+        return int(ExitCode.BROKEN_PIPE)
+    with suppress(OSError):
+        print(f"error: cannot write to stdout: {exc}", file=sys.stderr)
+    return int(ExitCode.GENERAL_ERROR)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv in (["--version"], ["-V"]):
-        try:
-            sys.stdout.write(f"simbox {get_version()}\n")
-            sys.stdout.flush()
-        except BrokenPipeError:
-            _silence_broken_stdout()
-            return int(ExitCode.BROKEN_PIPE)
-        raise SystemExit(0)
-    if raw_argv == ["version"]:
-        try:
-            sys.stdout.write(f"simbox {get_version()}\n")
-            sys.stdout.flush()
-            return int(ExitCode.OK)
-        except BrokenPipeError:
-            _silence_broken_stdout()
-            return int(ExitCode.BROKEN_PIPE)
-
-    pre_json = _argv_requests_json(raw_argv)
     try:
+        if raw_argv in (["--version"], ["-V"], ["version"]):
+            version = get_version()
+            try:
+                sys.stdout.write(f"simbox {version}\n")
+                sys.stdout.flush()
+            except OSError as exc:
+                return _stdout_error(exc)
+            if raw_argv == ["version"]:
+                return int(ExitCode.OK)
+            raise SystemExit(0)
+
+        pre_json = _argv_requests_json(raw_argv)
         parser = build_parser()
         token = _JSON_USAGE_ERRORS.set(pre_json)
         try:
@@ -451,12 +452,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             _JSON_USAGE_ERRORS.reset(token)
 
         if args.command is None:
+            parser.print_help()
             try:
-                parser.print_help()
                 sys.stdout.flush()
-            except BrokenPipeError:
-                _silence_broken_stdout()
-                return int(ExitCode.BROKEN_PIPE)
+            except OSError as exc:
+                return _stdout_error(exc)
             return int(ExitCode.OK)
         want_json = bool(getattr(args, "json", False))
         structured_rc = _use_structured_exit_codes()
@@ -506,10 +506,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             rc = int(ExitCode.GENERAL_ERROR)
-        sys.stdout.flush()
+        try:
+            sys.stdout.flush()
+        except OSError as exc:
+            return _stdout_error(exc)
         return rc
     except KeyboardInterrupt:
         return int(ExitCode.INTERRUPTED)
-    except BrokenPipeError:
-        _silence_broken_stdout()
-        return int(ExitCode.BROKEN_PIPE)
+    except BrokenPipeError as exc:
+        return _stdout_error(exc)
