@@ -5,6 +5,15 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-18
+
+### Fixed
+
+- CLI help and version commands exit with status 141 without a Python shutdown warning when a pipe closes early, including with unbuffered output.
+- The xtool version command now invokes `xtool --version`.
+- Remote builds pinned to a Git revision recheck HEAD before collecting the output artifact. A changed revision fails the build even when dirty files are allowed.
+- State capture and restore reject a symlink at `SIMBOX_HOME/state-work` and use a private staging directory for each operation.
+
 ## [0.1.2] - 2026-12-18
 
 Live Mac, Tart and signing verification remain open for 0.2.0.
@@ -115,6 +124,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.1.5]: https://github.com/anshpay/simbox/compare/v0.1.2...v0.1.5
 [0.1.2]: https://github.com/anshpay/simbox/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/anshpay/simbox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anshpay/simbox/releases/tag/v0.1.0

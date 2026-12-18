@@ -2,8 +2,8 @@
 
 ## Run an offline workflow
 
-From a checkout of this 0.1.2 candidate, install the CLI with [uv](https://docs.astral.sh/uv/getting-started/installation/).
-Use Python 3.12 or newer. The older 0.1.1 release lacks these commands.
+From the root of your Simbox checkout, install the CLI with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Use Python 3.12 or newer.
 
 ```bash
 uv tool install .
