@@ -5,6 +5,12 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-19
+
+### Added
+
+- `simbox state diff --require-identical` returns exit status 1 when verified fixture contents differ while preserving the full diff in human and JSON output. Fixture names, state IDs and timestamps remain ignored.
+
 ## [0.1.5] - 2026-12-18
 
 ### Fixed
@@ -124,6 +130,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.1.6]: https://github.com/anshpay/simbox/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/anshpay/simbox/compare/v0.1.2...v0.1.5
 [0.1.2]: https://github.com/anshpay/simbox/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/anshpay/simbox/compare/v0.1.0...v0.1.1
