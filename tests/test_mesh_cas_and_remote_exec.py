@@ -577,7 +577,8 @@ class TestFeatureGatingAndRemoteExec:
             "> build/Out.app/Info.plist\n"
             'printf "binary-data" > build/Out.app/Out\n'
             "chmod 755 build/Out.app/Out\n"
-            'if [ "$1" = move-head ]; then git commit --allow-empty -qm moved; fi\n'
+            'if [ "$1" = move-head ]; then '
+            "git commit --allow-empty -qm moved; echo MOVED >&2; fi\n"
             'echo "BUILD_OK"\n',
             encoding="utf-8",
         )
@@ -696,6 +697,11 @@ class TestFeatureGatingAndRemoteExec:
                 assert not moved.ok
                 assert "does not match" in moved.detail
                 assert head_rev in moved.detail
+                assert moved.data["source_rev"] == head_rev
+                assert moved.data["exit_code"] == 0
+                assert "BUILD_OK" in moved.data["stdout"]
+                assert "MOVED" in moved.data["stderr"]
+                assert "artifact_id" not in moved.data
                 assert not moved.artifacts
             finally:
                 stop.set()
