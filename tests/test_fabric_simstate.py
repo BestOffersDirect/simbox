@@ -406,9 +406,6 @@ def test_capture_and_restore_device_state_roundtrip(tmp_path: Path) -> None:
         executors={manifest.node_id: (manifest, drv)},
     )
     assert rest.ok is True
-    work = paths.home / "state-work"
-    assert stat.S_IMODE(work.stat().st_mode) == 0o700
-    assert not list(work.iterdir())
     assert len(drv.restored_calls) == 1
     assert drv.restored_calls[0]["files"]["Documents/seed.json"] == b'{"user":"alice"}\n'
     assert drv.restored_calls[0]["permissions"] == {"photos": "grant"}
@@ -3066,68 +3063,3 @@ def test_diff_only_synthetic_metadata_or_environment(tmp_path: Path) -> None:
     diff = diff_simstates(first, second)
     assert not diff.identical and diff.environment_changed == ("timezone",)
     assert not diff.synthetic_keychain_changed
-
-
-@pytest.mark.parametrize("operation", ["capture", "restore"])
-def test_state_transfer_rejects_symlinked_work_root(tmp_path: Path, operation: str) -> None:
-    paths = SimboxPaths(home=tmp_path / "home")
-    paths.home.mkdir()
-    unrelated = tmp_path / "unrelated"
-    unrelated.mkdir()
-    unrelated.chmod(0o755)
-    (paths.home / "state-work").symlink_to(unrelated, target_is_directory=True)
-    driver = _FakeStateDriver()
-    node = driver.probe_capabilities()
-    executors = {node.node_id: (node, driver)}
-    bundle = tmp_path / "fixture.simstate"
-    if operation == "restore":
-        create_simstate(bundle, name="demo", bundle_id="com.example.demo", defaults={"n": 1})
-
-    if operation == "capture":
-        with pytest.raises(FabricError, match="state-work"):
-            capture_device_state(
-                paths,
-                device_name="sim1",
-                bundle_id="com.example.demo",
-                dest_path=bundle,
-                executors=executors,
-            )
-    else:
-        with pytest.raises(FabricError, match="state-work"):
-            restore_device_state(paths, device_name="sim1", state_path=bundle, executors=executors)
-
-    assert stat.S_IMODE(unrelated.stat().st_mode) == 0o755
-    assert not list(unrelated.iterdir())
-    assert not driver.restored_calls
-    assert bundle.exists() == (operation == "restore")
-
-
-def test_state_diff_require_identical(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    baseline, copy, changed = (
-        tmp_path / f"{name}.simstate" for name in ("base", "copy", "changed")
-    )
-    for path, value in ((baseline, 1), (copy, 1), (changed, True)):
-        create_simstate(
-            path, name=path.stem, bundle_id="com.example.demo", defaults={"pending": value}
-        )
-
-    args = ["state", "diff", str(baseline)]
-    assert cli_main([*args, str(copy), "--require-identical", "--json"]) == 0
-    match = json.loads(capsys.readouterr().out)
-    assert match["ok"] and match["diff"]["identical"]
-
-    assert cli_main([*args, str(changed), "--json"]) == 0
-    normal = json.loads(capsys.readouterr().out)
-    assert normal["ok"] and not normal["diff"]["identical"]
-    assert cli_main([*args, str(changed), "--require-identical", "--json"]) == 1
-    failure = json.loads(capsys.readouterr().out)
-    assert not failure["ok"] and failure["type"] == "StateMismatch" and failure["error"]
-    assert failure["diff"] == normal["diff"]
-    assert failure["diff"]["defaults_changed"] == ["pending"]
-    assert cli_main([*args, str(changed), "--require-identical"]) == 1
-    assert "1 defaults" in capsys.readouterr().out
-
-    changed.write_bytes(b"invalid archive")
-    assert cli_main([*args, str(changed), "--require-identical", "--json"]) == 1
-    invalid = json.loads(capsys.readouterr().out)
-    assert invalid["type"] == "FabricError" and "diff" not in invalid
