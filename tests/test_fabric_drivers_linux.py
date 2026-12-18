@@ -8474,6 +8474,7 @@ class TestLinuxKvmVmDriver:
         assert res_q35_conflict.data["expected_profile"] == "macos27-x64-hybrid"
         mock_mgr.create_vm.assert_not_called()
 
+    @pytest.mark.usefixtures("python_sigint_handler")
     @pytest.mark.parametrize("interrupt", [False, True])
     def test_cont_object_delivered_before_newline(self, tmp_path: Path, interrupt: bool) -> None:
         import signal

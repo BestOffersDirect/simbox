@@ -10082,6 +10082,7 @@ def test_partial_freeze_preserves_only_unconfirmed_resumes(
         assert not records
 
 
+@pytest.mark.usefixtures("python_sigint_handler")
 def test_round90_sigint_defer_retry_selection_and_exited_pid_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
