@@ -111,4 +111,4 @@ simbox completion bash > ~/.local/share/bash-completion/completions/simbox
 For zsh or fish, replace `bash` with `zsh` or `fish` and save the output in that shell's completion
 folder.
 
-State fixture comparison is documented in [docs/state-diff.md](docs/state-diff.md).
+To fail a CI job when saved app data changes, [compare state fixtures](state-diff.md).

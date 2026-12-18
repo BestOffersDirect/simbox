@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `simbox state diff --require-identical` returns exit status 1 when verified fixture contents differ while preserving the full diff in human and JSON output. Fixture names, state IDs and timestamps remain ignored.
+- `simbox state diff --require-identical` returns exit status 1 when verified fixture contents differ while preserving the human-readable summary and the full JSON diff. Fixture names, state IDs and timestamps remain ignored.
 
 ## [0.1.5] - 2026-12-18
 
