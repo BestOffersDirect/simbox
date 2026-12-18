@@ -144,6 +144,12 @@ def register_state_parsers(
     diff_p.add_argument("left_state", help="Baseline .simstate archive.")
     diff_p.add_argument("right_state", help="Candidate .simstate archive.")
 
+    diff_p.add_argument(
+        "--require-identical",
+        action="store_true",
+        help="Exit 1 if fixture contents differ. Ignore names, state IDs and timestamps.",
+    )
+
     cap_p = state_sub.add_parser(
         "capture",
         parents=[child_json],
@@ -290,8 +296,12 @@ def handle_state_command(
         left = require_cli_path(args.left_state, "left_state", err_cls=FabricError)
         right = require_cli_path(args.right_state, "right_state", err_cls=FabricError)
         diff = resolve_attr("diff_simstates")(left, right)
+        mismatch = args.require_identical and not diff.identical
         if want_json:
-            emit_fabric_json({"ok": True, "diff": diff.to_dict()}, domain="state")
+            payload = {"ok": not mismatch, "diff": diff.to_dict()}
+            if mismatch:
+                payload.update(type="StateMismatch", error="Verified fixture contents differ")
+            emit_fabric_json(payload, domain="state")
         else:
             status = "identical" if diff.identical else "changed"
             summary_parts = [
@@ -310,7 +320,7 @@ def handle_state_command(
             if diff.keychain_stubs_changed:
                 summary_parts.append(f"{len(diff.keychain_stubs_changed)} keychain stub change(s)")
             print_output("; ".join(summary_parts) + ".")
-        return 0
+        return 1 if mismatch else 0
 
     if cmd == "capture":
         spec, _ = load_optional_spec(getattr(args, "spec", None))
