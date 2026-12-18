@@ -413,17 +413,6 @@ Compare two verified .simstate fixtures.
 - `right_state`: Candidate .simstate archive.
 - `--require-identical`: Exit 1 if fixture contents differ. Ignore names, state IDs and timestamps.
 
-Example, with JSON output for CI:
-
-```console
-$ simbox state diff baseline.simstate candidate.simstate --require-identical --json
-{"ok":true,"diff":{"identical":true,...}}
-$ echo $?
-0
-```
-
-When verified contents differ, the command still reports the complete diff and exits with status `1`. A corrupt or unreadable archive is reported as a structured `FabricError` with no diff payload.
-
 #### `simbox state capture`
 
 Capture live app state from a simulator/device into a .simstate fixture.
