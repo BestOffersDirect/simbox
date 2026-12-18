@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
-from typing import Any, NoReturn, TypeVar, overload
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 
 from simbox import get_version
 from simbox.cli.acceptance import handle_acceptance, register_acceptance
@@ -132,10 +132,23 @@ class _CliUsageError(Exception):
         self.message = message
 
 
+if TYPE_CHECKING:
+    from _typeshed import SupportsWrite
+
+
 class _SimboxArgumentParser(argparse.ArgumentParser):
     """ArgumentParser preserving ``--`` forwarded tails consistently across CPython 3.12.0+."""
 
     double_dash_tail_dest: str | None = None
+
+    def _print_message(self, message: str, file: SupportsWrite[str] | None = None) -> None:
+        # argparse suppresses OSError, including EPIPE on unbuffered stdout.
+        # Let main handle failed writes just as it handles failed flushes.
+        if file is not None and file is sys.stdout:
+            if message:
+                file.write(message)
+            return
+        super()._print_message(message, file)
 
     def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
         """Flush argparse output before ``SystemExit`` reaches interpreter shutdown.

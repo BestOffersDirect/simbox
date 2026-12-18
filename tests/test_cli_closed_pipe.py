@@ -8,13 +8,31 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("args", [("--help",), (), ("--version",)])
-def test_cli_closed_stdout_pipe_exits_141_without_stderr(args: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("unbuffered", [False, True], ids=["buffered", "unbuffered"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        (),
+        ("--help",),
+        ("vm", "--help"),
+        ("fabric", "--help"),
+        ("--version",),
+        ("version",),
+        ("-v", "--version"),
+    ],
+)
+def test_cli_closed_stdout_pipe_exits_141_without_stderr(
+    args: tuple[str, ...], unbuffered: bool
+) -> None:
     """A consumer that closes stdout must not trigger Python's shutdown warning."""
     repo_root = Path(__file__).resolve().parents[1]
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
     env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    if unbuffered:
+        env["PYTHONUNBUFFERED"] = "1"
+    else:
+        env.pop("PYTHONUNBUFFERED", None)
     try:
         proc = subprocess.Popen(
             [sys.executable, "-m", "simbox", *args],
