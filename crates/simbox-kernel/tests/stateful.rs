@@ -105,6 +105,34 @@ fn forged_owner_slot_and_reordered_log_fail_closed() {
     ));
 }
 
+#[test]
+fn uncertain_table_rejects_foreign_slot_before_uncertainty_fence() {
+    let mut uncertain = Table::open(
+        segment("uncertain"),
+        Log {
+            fail: Some(false),
+            ..Log::default()
+        },
+    )
+    .unwrap();
+    let proof = evidence(&uncertain, Observation::RunningAndUnfrozen);
+    assert!(matches!(
+        uncertain.acquire(owner(true), &proof),
+        Err(LeaseError::Uncertain)
+    ));
+
+    let mut foreign = Table::open(segment("foreign"), Log::default()).unwrap();
+    let proof = evidence(&foreign, Observation::RunningAndUnfrozen);
+    let grant = foreign.acquire(owner(true), &proof).unwrap();
+    drop(foreign);
+
+    let error = uncertain
+        .release(grant)
+        .expect_err("a foreign-slot grant must be retained");
+    assert_eq!(error.error(), &LeaseError::Fenced);
+    assert!(error.into_grant().is_some());
+}
+
 fn scope(project: bool, target: bool, role: GrantRole) -> Scope {
     Scope {
         project: segment(if project { "p" } else { "q" }),

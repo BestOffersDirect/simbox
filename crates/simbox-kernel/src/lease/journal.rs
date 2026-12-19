@@ -85,15 +85,11 @@ impl Journal for FileJournal {
     }
 
     fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
-        let entries = self.read_entries()?;
+        // The complete prefix was checksummed at lock/replay time. The
+        // exclusive file lock, byte length and tracked revision fence make
+        // the append path bounded. A later reopen performs full validation.
         let expected_revision = self.last_revision.next().ok_or(LeaseError::Exhausted)?;
-        if entry.revision != expected_revision
-            || entries
-                .last()
-                .map(|item| item.revision)
-                .unwrap_or(MonotonicGen::ZERO)
-                != self.last_revision
-        {
+        if entry.revision != expected_revision {
             return Err(LeaseError::InvalidLog);
         }
         let json = serde_json::to_vec(entry).map_err(|_| LeaseError::InvalidLog)?;

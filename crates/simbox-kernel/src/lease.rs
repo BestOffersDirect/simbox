@@ -308,11 +308,16 @@ impl<J: Journal> LeaseFencingTable<J> {
         grant: LeaseGrant<P>,
         event: Event,
     ) -> Result<LeaseGrant<Q>, LeaseOpError<LeaseGrant<P>>> {
-        if grant.slot != self.snapshot().map_err(LeaseOpError::Uncertain)?.slot {
+        // Check identity before consulting the uncertainty fence. A grant
+        // sent to a different table remains usable by its owning table.
+        if grant.slot != self.snapshot.slot {
             return Err(LeaseOpError::Retained {
                 grant,
                 error: LeaseError::Fenced,
             });
+        }
+        if self.uncertain {
+            return Err(LeaseOpError::Uncertain(LeaseError::Uncertain));
         }
         if let Err(error) = self.commit(event, grant.owner.clone(), grant.generation) {
             return match error {
