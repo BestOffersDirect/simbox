@@ -129,6 +129,125 @@ small = cli("shrink", "--trace", "trace.json", "--retries", "2", "--cmd", sys.ex
 assert small["failure_id"] == "expenses:42:missing" and small["trace"] == ["offline","enqueue","upgrade"], small
 assert small["original_steps"] == 12 and small["passes"] + small["failures"] == 2 * small["probes"]
 
+# Exercise lost acknowledgments on a real TCP connection. The backend records
+# commits separately from the response status visible to a retrying client.
+refund_spec = root / "refund.simspec"
+refund_spec.write_text("""version = 1
+[[invariants]]
+kind = "http_at_most_once"
+path = "wire.jsonl"
+endpoint = "/refunds"
+
+[[invariants]]
+kind = "sqlite_query_assert"
+path = "refunds.db"
+query = "SELECT count(*) FROM refunds WHERE op_id='refund-42'"
+op = "<="
+expected = 1
+""")
+
+
+upload = root / "upload.py"
+upload.write_text(r"""
+import json, sqlite3, subprocess, sys
+from pathlib import Path
+from threading import Thread
+from http.client import HTTPConnection, RemoteDisconnected
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+mode = sys.argv[1]
+world = Path.cwd()
+replaying = len(sys.argv) > 2
+events = json.load(sys.stdin) if replaying else ["drop_after_commit", "upload", "retry"]
+
+class Refunds(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        key = self.headers["Idempotency-Key"]
+        with sqlite3.connect(self.server.db) as db:
+            if mode == "fixed":
+                cursor = db.execute("INSERT INTO refunds SELECT ? WHERE NOT EXISTS (SELECT 1 FROM refunds WHERE op_id=?)", (key,key))
+            elif mode == "legacy":
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("SELECT 1 FROM refunds WHERE op_id=?", (key,)).fetchone()
+                cursor = None if existing else db.execute("INSERT INTO refunds VALUES (?)", (key,))
+            else:
+                cursor = db.execute("INSERT INTO refunds VALUES (?)", (key,))
+        db.close()
+        row = dict(method="POST", path=self.path, status=201, idempotency_key=key,
+                   body=body, committed=cursor is not None and cursor.rowcount == 1)
+        with self.server.wire.open("a") as stream:
+            print(json.dumps(row), file=stream)
+        if self.server.drop:
+            self.server.drop = False
+            self.close_connection = True
+            return
+        self.send_response_only(201)
+        self.end_headers()
+
+
+with HTTPServer(("127.0.0.1", 0), Refunds) as server:
+    server.db = world / "refunds.db"
+    server.wire = world / "wire.jsonl"
+    server.wire.touch()
+    server.drop = False
+    with sqlite3.connect(server.db) as db_conn:
+        db_conn.execute("CREATE TABLE refunds(op_id TEXT)")
+    db_conn.close()
+    thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    try:
+        retry = False
+        for event in events:
+            if event == "drop_after_commit":
+                server.drop = True
+                continue
+            if event != "upload" and not (event == "retry" and retry):
+                continue
+            http = HTTPConnection(*server.server_address, timeout=3)
+            try:
+                http.request("POST", "/refunds", '{"amount":42}', {"Idempotency-Key":"refund-42"})
+                assert http.getresponse().status == 201
+                retry = False
+            except RemoteDisconnected:
+                retry = True
+            finally:
+                http.close()
+    finally:
+        server.shutdown()
+        thread.join(3)
+if replaying:
+    result = subprocess.run([sys.argv[2], "verify", "--spec", sys.argv[3], "--spec-sha256",
+                             sys.argv[4], "--world", ".", "--json"], timeout=5)
+    sys.exit(result.returncode)
+assert not retry and not server.drop
+""")
+upload_cmd = [sys.executable, "-I", str(upload)]
+compare = ["equiv", "--from", start, "--spec", refund_spec, "--spec-sha256", sha(refund_spec),
+           "--seed", "91", "--old", *upload_cmd, "legacy", "--new", *upload_cmd]
+duplicate = cli(*compare, "broken", status=1)
+assert duplicate["first_difference"]["kind"] == "extra_row", duplicate
+assert duplicate["first_difference"]["key"] == {"rowid":2}
+assert duplicate["receipt"]["first_difference"]["kind"] == "http_duplicate"
+dedup = cli(*compare, "fixed")
+assert dedup["equivalent"] and dedup["receipt"]["passed"]
+events = ["open","drop_after_commit","tick","upload","back","retry","close"]
+Path("faults.json").write_text(json.dumps(events))
+minimal = cli("shrink", "--trace", "faults.json", "--cmd", *upload_cmd, "broken", binary, refund_spec, sha(refund_spec))
+assert minimal["trace"] == ["drop_after_commit","upload","retry"], minimal
+assert minimal["failure_id"] == duplicate["receipt"]["failure_id"]
+for protected in (False, True):
+    world = root / ("dedup" if protected else "duplicate")
+    world.mkdir()
+    subprocess.run([*upload_cmd, "fixed" if protected else "broken"], cwd=world, timeout=10, check=True)
+    result = cli("verify", "--spec", refund_spec, "--spec-sha256", sha(refund_spec),
+                 "--world", world, status=int(not protected))
+    assert result["passed"] == protected
+    if not protected:
+        assert result["first_difference"]["kind"] == "http_duplicate"
+    assert len((world / "wire.jsonl").read_text().splitlines()) == 2
+print("Lost HTTP acknowledgement reproduced, duplicate commit detected, idempotent retry passed")
+
 def request(method, **params):
     return dict(jsonrpc="2.0", method=method, params=params)
 

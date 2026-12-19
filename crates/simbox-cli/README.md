@@ -105,4 +105,4 @@ Launch `simbox-v2 mcp` over stdio. Send newline-delimited JSON-RPC 2.0 messages.
 
 Limits include 1 MiB per MCP request, 16 MiB per structured file or SQLite value, 1 GiB per file, 4 GiB and 250,000 entries per world, 30 seconds per command, 64 KiB replay stdout and 1,024 trace events. The shrinker allows 1–10 trials per probe, with a 10,000-probe budget and a five-minute cutoff for starting new trials.
 
-Run `tests/release-e2e.sh /absolute/path/to/simbox` from this crate to exercise migration, shrink, verification, bisect and MCP against an installed binary. This test needs Python 3 with the standard SQLite module. Mixed wheels use `--no-default-features --features python-compat` to preserve legacy commands through the wheel's virtual environment.
+Run `tests/release-e2e.sh /absolute/path/to/simbox` from this crate to exercise migration, a real HTTP retry after a lost acknowledgement, shrink, verification, bisect and MCP against an installed binary. This test needs Python 3 with the standard SQLite module. Mixed wheels use `--no-default-features --features python-compat` to preserve legacy commands through the wheel's virtual environment.
