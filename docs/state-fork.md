@@ -69,18 +69,26 @@ a fresh directory with `simbox state extract parent.simstate rollback`.
 
 ## Check recovery after a rebuild
 
-For a checkpoint from a real capture, use a disposable target with the same
-app installed on a ready, supported backend. Set `device` to its name and
-substitute the captured bundle ID below. Restore writes app data. Capture
-again to a fresh path and compare the result.
+Use a disposable target with the same app installed on a ready, supported
+backend. Restore writes app data. Set `device` to the target name and use
+the bundle ID and platform from the checkpoint.
+
+First run `simbox state inspect changed.simstate --json` and check
+`fixture.permissions`. Neither Linux x86sim nor macOS capture reads the
+device’s TCC permissions. Repeat each declared `--permission SERVICE=ACTION`
+when recapturing, or strict comparison will report the missing declarations
+even if every file matches. Omit the flag if the checkpoint declares none.
+
+For example, for an iOS checkpoint with only `photos=grant`, recapture to a
+fresh path and compare the result.
 
 ```bash
 simbox state restore changed.simstate "$device"
-simbox state capture "$device" com.example.demo restored.simstate
+simbox state capture "$device" com.example.demo restored.simstate --permission photos=grant
 simbox state diff changed.simstate restored.simstate --require-identical
 ```
 
-Linux x86sim cannot observe or apply TCC permissions. A permission declared
-at capture records intent only. Use `--strict-permissions` on restore to
-reject unsupported permissions before writing files. The offline example
-above checks archive recovery only.
+A match verifies the recorded permission declarations. It cannot confirm
+that the device granted access. Linux x86sim cannot apply TCC permissions.
+Use `--strict-permissions` on restore to reject unsupported permissions before
+writing files. The offline example above checks archive recovery only.

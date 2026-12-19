@@ -8,6 +8,7 @@ import plistlib
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -50,13 +51,14 @@ def test_rebuild_from_checkpoint(
     parent = tmp_path / "parent.simstate"
     child = tmp_path / "child.simstate"
 
-    def run(*args: str, status: int = 0) -> None:
+    def run(*args: str, status: int = 0) -> dict[str, Any]:
         code = main(["state", *args, "--json"])
-        result = json.loads(capsys.readouterr().out)
+        result: dict[str, Any] = json.loads(capsys.readouterr().out)
         assert code == status, result
         assert result["ok"] == (status == 0)
         if args[0] == "restore" and status == 0:
             assert any("photos" in warning for warning in result["warnings"])
+        return result
 
     run("capture", "iphone18", bundle, str(parent), "--permission", "photos=grant")
     digest = hashlib.sha256(parent.read_bytes()).hexdigest()
@@ -81,6 +83,13 @@ def test_rebuild_from_checkpoint(
     assert not container.exists()
     run("restore", str(child), "iphone18")
     assert record.read_bytes() == b"lunch" and plistlib.loads(prefs.read_bytes()) == defaults
+    undeclared = tmp_path / "undeclared.simstate"
+    run("capture", "iphone18", bundle, str(undeclared))
+    mismatch = run("diff", str(child), str(undeclared), "--require-identical", status=1)
+    assert mismatch["type"] == "StateMismatch"
+    assert mismatch["diff"]["permissions_changed"] == {"photos": ["grant", None]}
+    assert not mismatch["diff"]["modified_files"]
+
     copy = tmp_path / "copy.simstate"
     run("capture", "iphone18", bundle, str(copy), "--permission", "photos=grant")
     run("diff", str(child), str(copy), "--require-identical")
