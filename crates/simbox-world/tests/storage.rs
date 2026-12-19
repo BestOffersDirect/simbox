@@ -1,0 +1,227 @@
+mod common;
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::Path,
+};
+
+use rusqlite::Connection;
+use simbox_world::{
+    CrashPlan, CrashPrefix, WorldStore,
+    cow::{clone_file_cow, clone_tree_cow},
+};
+
+fn names(path: &Path) -> Vec<String> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[test]
+fn private_inodes_safe_modes_and_no_clobber() {
+    let tmp = common::Fixture::new();
+    let src = tmp.path().join("src");
+    let file = src.join("data");
+    fs::create_dir(&src).unwrap();
+    fs::write(&file, "data").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o6751)).unwrap();
+    let out = tmp.path().join("out");
+    let method = clone_file_cow(&file, &out).unwrap();
+    eprintln!("clone method {method:?}");
+    assert_ne!(
+        file.metadata().unwrap().ino(),
+        out.metadata().unwrap().ino()
+    );
+    assert_eq!(out.metadata().unwrap().mode() & 0o7777, 0o751);
+    fs::write(&out, "changed").unwrap();
+    assert!(clone_file_cow(&file, &out).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "data");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "changed");
+    assert!(clone_tree_cow(&src, src.join("child")).is_err());
+    let dest = tmp.path().join("copy");
+    clone_tree_cow(&src, &dest).unwrap();
+    assert_eq!(fs::read_to_string(dest.join("data")).unwrap(), "data");
+    assert!(clone_tree_cow(&src, &dest).is_err());
+}
+
+#[test]
+fn symlinks_are_refused_and_replaced_forks_are_never_cleaned() {
+    let tmp = common::Fixture::new();
+    let app = tmp.path().join("app");
+    let secret = tmp.path().join("other");
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    fs::create_dir(&app).unwrap();
+    fs::write(&secret, b"private").unwrap();
+    symlink(&secret, app.join("escape")).unwrap();
+    assert!(store.snap_dir(&app, 0).is_err());
+    assert!(clone_file_cow(app.join("escape"), tmp.path().join("leak")).is_err());
+    assert!(clone_tree_cow(&app, tmp.path().join("tree")).is_err());
+    assert!(!tmp.path().join("tree").exists());
+    assert!(names(&root.join("snapshots")).is_empty());
+    fs::remove_file(app.join("escape")).unwrap();
+    let snap = store.snap_dir(&app, 0).unwrap();
+    assert!(store.fork_world(&snap.digest, "../danger").is_err());
+    assert!(store.fork_world("../../etc", "bad").is_err());
+    let fork = store.fork_world(&snap.digest, "test").unwrap();
+    let path = fork.path().to_path_buf();
+    fs::rename(&path, tmp.path().join("moved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("precious"), "keep").unwrap();
+    assert!(fork.cleanup().is_err());
+    assert!(path.join("precious").exists());
+    let fork = store.fork_world(&snap.digest, "second").unwrap();
+    symlink(&secret, fork.path().join("link")).unwrap();
+    fork.cleanup().unwrap();
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "private");
+}
+
+#[test]
+fn stable_digest_duplicate_publication_and_tampering() {
+    let tmp = common::Fixture::new();
+    let src = tmp.path().join("src");
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    fs::create_dir_all(src.join("nested/empty")).unwrap();
+    fs::write(src.join("nested/a"), b"old").unwrap();
+    let snapshot = store.snap_dir(&src, 12).unwrap();
+    assert_eq!(snapshot, store.snap_dir(&src, 12).unwrap());
+    assert_eq!(names(&root.join("snapshots")).len(), 1);
+    assert_ne!(snapshot.digest, store.snap_dir(&src, 13).unwrap().digest);
+    let id = &snapshot.digest;
+    let fork = store.fork_world(id, "a").unwrap();
+    assert!(fork.path().join("nested/empty").exists());
+    assert!(store.fork_world(id, "a").is_err());
+    assert_eq!(names(&root.join("forks")), ["a"]);
+    fs::write(fork.path().join("nested/a"), b"new").unwrap();
+    assert_ne!(store.snap_dir(fork.path(), 12).unwrap().digest, *id);
+    let data = root.join(format!("snapshots/{id}.simworld/data/nested/a"));
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&data, "bad").unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(store.fork_world(id, "bad").is_err());
+    assert!(store.snap_dir(&src, 12).is_err());
+    assert!(
+        names(&root.join("snapshots"))
+            .iter()
+            .all(|p| p.ends_with(".simworld"))
+    );
+}
+
+#[test]
+fn boot_every_crash_prefix_with_real_sqlite() {
+    let tmp = common::Fixture::new();
+    let app = tmp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("cfg"), "v1").unwrap();
+    let db_path = app.join("ledger.db");
+    common::wal_batch(
+        &db_path,
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE ledger (value INTEGER); INSERT INTO ledger VALUES(1);",
+    );
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let plan = CrashPlan::capture(&store, &app, 0, 123, || {
+        common::wal_batch(&db_path, "BEGIN; INSERT INTO ledger VALUES(2),(3); COMMIT;");
+        fs::write(app.join("cfg.tmp"), "v2")?;
+        fs::rename(app.join("cfg.tmp"), app.join("cfg"))?;
+        fs::write(app.join("extra.tmp"), "draft")
+    })
+    .unwrap();
+    let (before, after) = plan.snapshots();
+    assert_eq!(
+        plan.prefixes(),
+        CrashPlan::between(&store, before, after, 123)
+            .unwrap()
+            .prefixes()
+    );
+    assert_ne!(
+        plan.prefixes(),
+        CrashPlan::between(&store, before, after, 124)
+            .unwrap()
+            .prefixes()
+    );
+    let mut seen = (false, false, false);
+    for (index, prefix) in plan.prefixes().iter().enumerate() {
+        let fork = plan.materialize(index, "case").unwrap();
+        if let CrashPrefix::Wal { bytes, .. } = prefix {
+            seen.0 = true;
+            assert_eq!(
+                fork.path().join("ledger.db-wal").metadata().unwrap().len(),
+                *bytes
+            );
+            assert!(!fork.path().join("ledger.db-shm").exists());
+        }
+        if let CrashPrefix::PendingRename { path, temp } = prefix
+            && *path == Path::new("cfg")
+        {
+            seen.1 = true;
+            assert_eq!(fs::read_to_string(fork.path().join("cfg")).unwrap(), "v1");
+            assert_eq!(fs::read_to_string(fork.path().join(temp)).unwrap(), "v2");
+        }
+        if matches!(prefix, CrashPrefix::Upgrade { .. }) {
+            seen.2 = true;
+        }
+        let reopened = Connection::open(fork.path().join("ledger.db")).unwrap();
+        let integrity: String = reopened
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "{prefix:?}");
+        let count: i32 = reopened
+            .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
+            .unwrap();
+        assert!(matches!(count, 1 | 3), "{prefix:?}");
+        match prefix {
+            CrashPrefix::Before | CrashPrefix::Wal { .. } => assert_eq!(count, 1),
+            CrashPrefix::After => assert_eq!(count, 3),
+            _ => (),
+        }
+        drop(reopened);
+        fork.cleanup().unwrap();
+    }
+    assert_eq!(seen, (true, true, true));
+}
+
+#[test]
+fn refuse_same_process_sqlite_locks_before_opening_source() {
+    let tmp = common::Fixture::new();
+    let src = tmp.path().join("app");
+    fs::create_dir(&src).unwrap();
+    let db = Connection::open(src.join("state")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; CREATE TABLE t(id); BEGIN IMMEDIATE; INSERT INTO t VALUES(1);",
+    )
+    .unwrap();
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    assert_eq!(
+        store.snap_dir(&src, 0).unwrap_err().kind(),
+        std::io::ErrorKind::ResourceBusy
+    );
+    assert!(clone_file_cow(src.join("state"), tmp.path().join("copy")).is_err());
+    assert!(clone_tree_cow(&src, tmp.path().join("tree")).is_err());
+    db.execute_batch("COMMIT;").unwrap();
+    drop(db);
+    store.snap_dir(&src, 0).unwrap();
+}
+
+#[test]
+fn reject_replaced_store_and_oversized_sparse_file_without_staging() {
+    let tmp = common::Fixture::new();
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    let snap = store.snap_dir(&app, 100).unwrap();
+    fs::File::create(app.join("sparse"))
+        .unwrap()
+        .set_len(65 * 1024 * 1024 * 1024)
+        .unwrap();
+    assert!(store.snap_dir(&app, 0).is_err());
+    assert_eq!(names(&root.join("snapshots")).len(), 1);
+    fs::rename(root.join("forks"), root.join("hidden")).unwrap();
+    symlink(&app, root.join("forks")).unwrap();
+    assert!(store.fork_world(&snap.digest, "fork").is_err());
+    assert!(names(&root.join("hidden")).is_empty());
+    assert_eq!(names(&app), ["sparse"]);
+}

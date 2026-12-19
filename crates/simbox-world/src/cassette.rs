@@ -1,0 +1,342 @@
+//! Record only sanitized HTTP messages. Replay owns no network destination.
+use std::{collections::BTreeMap, io};
+
+use http_body_util::Full;
+use hyper::{HeaderMap, Request, Response, body::Bytes, header};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    fault_proxy::{BODY_LIMIT, HEADER_LIMIT},
+    invalid,
+};
+
+const LIMIT: usize = 16 * 1024 * 1024;
+const RECORDS: usize = 1024;
+const MASK: &str = "[redacted]";
+
+type Headers = Vec<(String, String)>;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Cassette {
+    exchanges: Vec<Exchange>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Exchange {
+    request: Message,
+    response: Reply,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Message {
+    method: String,
+    target: String,
+    headers: Headers,
+    body: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Reply {
+    status: u16,
+    headers: Headers,
+    body: String,
+}
+
+fn sensitive(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "auth",
+        "cookie",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "credential",
+        "session",
+        "signature",
+        "privatekey",
+        "bearer",
+        "csrf",
+    ]
+    .iter()
+    .any(|name| normalized.contains(name))
+        || matches!(normalized.as_str(), "key" | "pwd" | "code" | "sig")
+        || normalized.ends_with("key")
+}
+
+fn embedded_secret(raw: &str) -> bool {
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let lower = decoded.to_ascii_lowercase();
+    lower.contains("bearer ")
+        || lower.contains("basic ")
+        || lower.contains("eyj") && lower.matches('.').count() >= 2
+        || (lower.contains("://") && lower.contains('@'))
+        || (lower.contains(['=', '/', '?', ':']) && sensitive(&lower))
+}
+
+/// Hide credentials in path parameters, signed URLs and common reset links.
+/// The original path is still used for forwarding and fault matching.
+pub(crate) fn safe_path(path: &str) -> String {
+    let mut mask_next = false;
+    let mut out = String::new();
+    for (i, part) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let decoded = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
+        let key = sensitive(&decoded)
+            || matches!(
+                decoded.to_ascii_lowercase().as_str(),
+                "reset" | "verify" | "invite" | "activate" | "magic-link"
+            );
+        if mask_next
+            || embedded_secret(part)
+            || decoded.contains([';', '?', '=', '/'])
+            || part.len() > 128
+        {
+            out.push_str(MASK);
+        } else {
+            out.push_str(part);
+        }
+        mask_next = key;
+    }
+    out
+}
+
+fn pairs(raw: &str) -> String {
+    let mut out = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in form_urlencoded::parse(raw.as_bytes()) {
+        out.append_pair(
+            if embedded_secret(&k) { MASK } else { &k },
+            if sensitive(&k) || embedded_secret(&v) {
+                MASK
+            } else {
+                &v
+            },
+        );
+    }
+    out.finish()
+}
+
+fn clean_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, value) in fields {
+                if sensitive(key) {
+                    *value = MASK.into();
+                } else {
+                    clean_json(value);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(clean_json),
+        serde_json::Value::String(s) if embedded_secret(s) => {
+            *s = MASK.to_owned();
+        }
+        _ => (),
+    }
+}
+
+fn body(bytes: &[u8], headers: &HeaderMap) -> String {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return MASK.into();
+    };
+    if headers.contains_key(header::CONTENT_ENCODING) || text.contains('\0') {
+        return MASK.into();
+    }
+    if let Ok(mut json) = serde_json::from_str(text) {
+        clean_json(&mut json);
+        return json.to_string();
+    }
+    let ty = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ty.starts_with("application/x-www-form-urlencoded") {
+        return pairs(text);
+    }
+    // Opaque or malformed structured data cannot be safely scrubbed as text.
+    if ty.contains("json") || ty.contains("multipart") || sensitive(text) || embedded_secret(text) {
+        return MASK.into();
+    }
+    text.into()
+}
+
+fn headers(input: &HeaderMap) -> Headers {
+    input
+        .iter()
+        .filter_map(|(name, value)| {
+            if sensitive(name.as_str())
+                || matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "content-encoding"
+                        | "referer"
+                        | "location"
+                        | "date"
+                        | "x-simbox-virtual-time-ms"
+                        | "forwarded"
+                        | "x-forwarded-for"
+                )
+            {
+                return None;
+            }
+            let value = value.to_str().ok()?;
+            if embedded_secret(value) {
+                return None;
+            }
+            Some((name.to_string(), value.to_owned()))
+        })
+        .collect()
+}
+
+impl Message {
+    fn capture(request: &Request<Bytes>) -> Self {
+        let uri = request.uri();
+        let mut target = safe_path(uri.path());
+        if let Some(query) = uri.query() {
+            target.push('?');
+            target.push_str(&pairs(query));
+        }
+        Self {
+            method: request.method().to_string(),
+            target,
+            headers: headers(request.headers()),
+            body: body(request.body(), request.headers()),
+        }
+    }
+}
+
+impl Exchange {
+    fn size(&self) -> usize {
+        let headers = self
+            .request
+            .headers
+            .iter()
+            .chain(&self.response.headers)
+            .map(|(k, v)| k.len() + v.len() + 64)
+            .sum::<usize>();
+        self.request.method.len()
+            + self.request.target.len()
+            + headers
+            + self.response.body.len()
+            + self.request.body.len()
+    }
+}
+
+impl Cassette {
+    pub fn len(&self) -> usize {
+        self.exchanges.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.exchanges.is_empty()
+    }
+
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.len() > RECORDS || self.exchanges.iter().map(Exchange::size).sum::<usize>() > LIMIT
+        {
+            return Err(invalid("cassette too large"));
+        }
+        for x in &self.exchanges {
+            if !(200..=599).contains(&x.response.status)
+                || x.response
+                    .headers
+                    .iter()
+                    .any(|(k, v)| sensitive(k) || embedded_secret(v))
+                || x.response.body.len() > BODY_LIMIT
+                || x.request.body.len() > BODY_LIMIT
+                || x.response.headers.len() > 100
+                || x.response
+                    .headers
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len() + 4)
+                    .sum::<usize>()
+                    > HEADER_LIMIT
+            {
+                return Err(invalid("invalid or oversized cassette message"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replay(
+        &self,
+        index: usize,
+        request: &Request<Bytes>,
+    ) -> io::Result<Response<Full<Bytes>>> {
+        let x = self
+            .exchanges
+            .get(index)
+            .ok_or_else(|| invalid("cassette exhausted"))?;
+        let key = Message::capture(request);
+        if x.request.method != key.method
+            || x.request.target != key.target
+            || x.request.body != key.body
+        {
+            return Err(invalid("cassette request mismatch"));
+        }
+        let mut res = Response::builder().status(x.response.status);
+        for (key, value) in &x.response.headers {
+            res = res.header(key, value);
+        }
+        let mut res = res
+            .body(Full::new(Bytes::copy_from_slice(
+                x.response.body.as_bytes(),
+            )))
+            .map_err(io::Error::other)?;
+        crate::fault_proxy::strip_transport_headers(res.headers_mut());
+        Ok(res)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Recorder {
+    used: usize,
+    overflow: bool,
+    entries: BTreeMap<u64, Exchange>,
+}
+
+impl Recorder {
+    pub fn record(
+        &mut self,
+        id: u64,
+        request: &Request<Bytes>,
+        response: &Response<Bytes>,
+    ) -> bool {
+        let exchange = Exchange {
+            request: Message::capture(request),
+            response: Reply {
+                status: response.status().as_u16(),
+                headers: headers(response.headers()),
+                body: body(response.body(), response.headers()),
+            },
+        };
+        self.used = self.used.saturating_add(exchange.size());
+        if self.used > LIMIT
+            || self.entries.len() >= RECORDS
+            || exchange.response.body.len() > BODY_LIMIT
+            || exchange.request.body.len() > BODY_LIMIT
+        {
+            self.overflow = true;
+            return false;
+        }
+        self.entries.insert(id, exchange);
+        true
+    }
+
+    pub fn finish(&self) -> io::Result<Cassette> {
+        if self.overflow {
+            return Err(invalid("recording exceeded cassette limits"));
+        }
+        Ok(Cassette {
+            exchanges: self.entries.values().cloned().collect(),
+        })
+    }
+}

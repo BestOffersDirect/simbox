@@ -1,0 +1,453 @@
+//! Immutable, content-addressed worlds. Publication is a single directory rename.
+//!
+//! Quiesce the application's writers for the duration of capture. Close same-process
+//! handles first. A quiescent SQLite WAL in a separate process is fine. The whole tree is checked against the staged bytes.
+//! No snapshot operation opens SQLite itself or checkpoints the original DB.
+
+use std::{
+    collections::BTreeMap,
+    fs::{File, Metadata},
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use rustix::fs::FileType;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{cow, invalid, open_files::OpenFiles};
+
+const WORLD_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub mode: u32,
+    pub size: u64,
+    /// None denotes a directory, including empty directories.
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: u32,
+    pub epoch_ms: i64,
+    pub metadata: BTreeMap<String, String>,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldSnapshot {
+    pub digest: String,
+    pub manifest: Manifest,
+}
+
+pub struct WorldFork {
+    path: PathBuf,
+    stage: cow::Stage,
+    pub parent_digest: String,
+    pub epoch_ms: i64,
+}
+
+impl WorldFork {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Delete only this fork. Dropping a handle leaves its workspace intact.
+    pub fn cleanup(mut self) -> io::Result<()> {
+        self.stage.cleanup()
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+impl From<&Metadata> for Stamp {
+    fn from(m: &Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        }
+    }
+}
+
+// Only reuse a previously verified hash on an unchanged inode in the private
+// store. Bound memory by caching the most recently opened tree.
+type Cache = BTreeMap<PathBuf, (Stamp, String)>;
+
+fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(Vec<Entry>, Cache)> {
+    let mut path_budget = MANIFEST_LIMIT as usize;
+    let mut remaining = WORLD_LIMIT;
+    let mut entries = Vec::new();
+    let mut stamps = Cache::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(path) = pending.pop() {
+        let dir = cow::descend(root, &path)?;
+        for name in cow::names(&dir)? {
+            let path = path.join(&name);
+            path_budget = path_budget
+                .checked_sub(path.as_os_str().len())
+                .ok_or_else(|| invalid("world paths too large"))?;
+            if path.components().count() > 256
+                || entries.len() >= cow::MAX_ENTRIES
+                || path.to_str().is_none()
+            {
+                return Err(invalid(
+                    "invalid UTF-8 path or world exceeds depth or entry limit",
+                ));
+            }
+            let entry = match cow::kind(&dir, &name)? {
+                FileType::Directory => {
+                    let child = cow::subdir(&dir, &name)?;
+                    pending.push(path.clone());
+                    Entry {
+                        path,
+                        mode: child.metadata()?.mode() & 0o777,
+                        size: 0,
+                        sha256: None,
+                    }
+                }
+                FileType::RegularFile => {
+                    let file = cow::open_source(&dir, &name, protected)?;
+                    let meta = file.metadata()?;
+                    remaining = remaining
+                        .checked_sub(meta.len())
+                        .ok_or_else(|| invalid("world exceeds 64 GiB"))?;
+                    let stamp = Stamp::from(&meta);
+                    let hash = match cache.get(&path) {
+                        Some((old, hash)) if old == &stamp => hash.clone(),
+                        _ => cow::hash(&file)?,
+                    };
+                    if stamp != Stamp::from(&file.metadata()?) {
+                        return Err(invalid("file changed during capture"));
+                    }
+                    stamps.insert(path.clone(), (stamp, hash.clone()));
+                    Entry {
+                        path,
+                        mode: meta.mode() & 0o777,
+                        size: meta.len(),
+                        sha256: Some(hash),
+                    }
+                }
+                _ => return Err(invalid("symlink or special file in world")),
+            };
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((entries, stamps))
+}
+
+pub(crate) struct Image {
+    data: File,
+    stamps: Arc<Cache>,
+    pub manifest: Manifest,
+}
+
+impl Image {
+    pub(crate) fn file(&self, path: &Path) -> io::Result<File> {
+        let file = cow::regular(
+            &cow::parent(&self.data, path)?,
+            path.file_name()
+                .ok_or_else(|| invalid("missing file name"))?,
+        )?;
+        self.check_file(path, &file)?;
+        Ok(file)
+    }
+
+    fn check_file(&self, path: &Path, file: &File) -> io::Result<()> {
+        let actual = Stamp::from(&file.metadata()?);
+        if self
+            .stamps
+            .get(path)
+            .is_none_or(|(stamp, _)| *stamp != actual)
+        {
+            return Err(invalid("file changed after verification"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Material<'a> {
+    pub source: &'a Image,
+    pub entry: &'a Entry,
+    pub truncate: Option<u64>,
+}
+
+pub(crate) type Layout<'a> = BTreeMap<PathBuf, Material<'a>>;
+
+impl Image {
+    pub(crate) fn layout(&self) -> Layout<'_> {
+        self.manifest
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    Material {
+                        source: self,
+                        entry,
+                        truncate: None,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+pub struct WorldStore {
+    root: PathBuf,
+    snapshots: File,
+    forks: File,
+    cache: Mutex<Arc<Cache>>,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sealed_mode(entry: &Entry) -> u32 {
+    if entry.sha256.is_some() { 0o400 } else { 0o500 }
+}
+
+fn verify(data: &File, manifest: &Manifest, cache: &Cache) -> io::Result<Cache> {
+    let (actual, stamps) = inventory(data, cache, &OpenFiles::default())?;
+    if actual.len() != manifest.entries.len()
+        || actual.iter().zip(&manifest.entries).any(|(a, b)| {
+            a.path != b.path || a.mode != sealed_mode(b) || a.size != b.size || a.sha256 != b.sha256
+        })
+    {
+        return Err(invalid("snapshot contents do not match manifest"));
+    }
+    Ok(stamps)
+}
+
+impl WorldStore {
+    /// Use a dedicated store outside the application tree.
+    pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = cow::directory(root.as_ref(), true)?;
+        let root = root.as_ref().canonicalize()?;
+        let child = |name: &str| match cow::mkdir(&dir, name.as_ref()) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => cow::subdir(&dir, name.as_ref()),
+            result => result,
+        };
+        let store = Self {
+            snapshots: child("snapshots")?,
+            forks: child("forks")?,
+            root,
+            cache: Mutex::default(),
+        };
+        dir.sync_all()?;
+        store.check_storage()?;
+        Ok(store)
+    }
+
+    fn check_storage(&self) -> io::Result<()> {
+        let root = cow::directory(&self.root, false)?;
+        cow::ensure_owned(&root, "snapshots".as_ref(), &self.snapshots)?;
+        cow::ensure_owned(&root, "forks".as_ref(), &self.forks)?;
+        for dir in [&root, &self.snapshots, &self.forks] {
+            if dir.metadata()?.mode() & 0o022 != 0 {
+                return Err(invalid("store must not be writable by other users"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn snap_dir(&self, path: impl AsRef<Path>, epoch_ms: i64) -> io::Result<WorldSnapshot> {
+        self.snap_with_metadata(path, epoch_ms, BTreeMap::new())
+    }
+
+    pub fn snap_with_metadata(
+        &self,
+        path: impl AsRef<Path>,
+        epoch_ms: i64,
+        metadata: BTreeMap<String, String>,
+    ) -> io::Result<WorldSnapshot> {
+        self.check_storage()?;
+        if metadata.len() > 1024
+            || metadata
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+                > 1024 * 1024
+        {
+            return Err(invalid("excessive snapshot metadata"));
+        }
+        let data = cow::directory(path.as_ref(), false)?;
+        // A fork can itself be snapped. Never include the store in its own input.
+        if !path
+            .as_ref()
+            .canonicalize()?
+            .starts_with(self.root.join("forks"))
+        {
+            cow::reject_overlap(path.as_ref(), &self.root)?;
+        }
+        let (entries, stamps) = inventory(&data, &Cache::new(), &OpenFiles::current()?)?;
+        let image = Image {
+            data,
+            stamps: Arc::new(stamps),
+            manifest: Manifest {
+                format: 1,
+                epoch_ms,
+                metadata,
+                entries,
+            },
+        };
+        let bytes = serde_json::to_vec(&image.manifest)?;
+        if bytes.len() as u64 > MANIFEST_LIMIT {
+            return Err(invalid("manifest too large"));
+        }
+        let digest = digest(&bytes);
+        let mut stage = cow::Stage::new(&self.snapshots)?;
+        let tree = cow::mkdir(&stage.dir, "data".as_ref())?;
+        assemble(&tree, image.layout(), true)?;
+        let stamps = verify(&tree, &image.manifest, &Cache::new())?;
+        if inventory(&image.data, &image.stamps, &OpenFiles::current()?)?.0
+            != image.manifest.entries
+        {
+            return Err(invalid("source changed during capture"));
+        }
+        let mut manifest = cow::create_file(&stage.dir, "manifest.json".as_ref())?;
+        manifest.write_all(&bytes)?;
+        cow::set_mode(&manifest, 0o400)?;
+        cow::set_mode(&stage.dir, 0o500)?;
+        self.check_storage()?;
+        match stage.publish(format!("{digest}.simworld").as_ref()) {
+            Ok(()) => {
+                *self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(stamps)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                self.image(&digest)?;
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(WorldSnapshot {
+            digest,
+            manifest: image.manifest,
+        })
+    }
+
+    pub fn inspect(&self, digest: &str) -> io::Result<Manifest> {
+        Ok(self.image(digest)?.manifest)
+    }
+
+    pub(crate) fn image(&self, id: &str) -> io::Result<Image> {
+        self.check_storage()?;
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("expected a SHA-256 digest"));
+        }
+        let dir = cow::subdir(&self.snapshots, format!("{id}.simworld").as_ref())?;
+        let file = cow::regular(&dir, "manifest.json".as_ref())?;
+        let data = cow::subdir(&dir, "data".as_ref())?;
+        if dir.metadata()?.mode() & 0o7777 != 0o500
+            || data.metadata()?.mode() & 0o7777 != 0o500
+            || file.metadata()?.mode() & 0o7777 != 0o400
+            || cow::names(&dir)?.len() != 2
+        {
+            return Err(invalid("unsealed snapshot"));
+        }
+        let mut bytes = Vec::new();
+        file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MANIFEST_LIMIT || digest(&bytes) != id {
+            return Err(invalid("invalid snapshot digest"));
+        }
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        if manifest.format != 1 {
+            return Err(invalid("unknown world format"));
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache = Arc::new(verify(&data, &manifest, &cache)?);
+        Ok(Image {
+            data,
+            manifest,
+            stamps: Arc::clone(&cache),
+        })
+    }
+
+    pub fn fork_world(&self, parent_digest: &str, label: &str) -> io::Result<WorldFork> {
+        let image = self.image(parent_digest)?;
+        self.branch(
+            parent_digest,
+            label,
+            image.manifest.epoch_ms,
+            image.layout(),
+        )
+    }
+
+    pub(crate) fn branch(
+        &self,
+        id: &str,
+        label: &str,
+        epoch_ms: i64,
+        layout: Layout<'_>,
+    ) -> io::Result<WorldFork> {
+        if label.len() > 128
+            || !label.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err(invalid("expected a single safe fork label"));
+        }
+        self.check_storage()?;
+        let mut stage = cow::Stage::new(&self.forks)?;
+        assemble(&stage.dir, layout, false)?;
+        self.check_storage()?;
+        stage.publish(label.as_ref())?;
+        Ok(WorldFork {
+            path: self.root.join("forks").join(label),
+            stage,
+            parent_digest: id.into(),
+            epoch_ms,
+        })
+    }
+}
+
+fn assemble(root: &File, layout: Layout<'_>, seal: bool) -> io::Result<()> {
+    let mut directories = Vec::new();
+    for (path, material) in layout {
+        let parent = cow::parent(root, &path)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("missing file name"))?;
+        let entry = material.entry;
+        if entry.sha256.is_none() {
+            cow::mkdir(&parent, name)?;
+            directories.push((path, if seal { 0o500 } else { entry.mode | 0o700 }));
+        } else {
+            let src = material.source.file(&entry.path)?;
+            // Truncated WALs need a writable handle. Use the original
+            // exclusive creation descriptor even on APFS, never reopen by name.
+            let (out, _) = cow::clone_into(&src, &parent, name, material.truncate.is_none())?;
+            material.source.check_file(&entry.path, &src)?;
+            if let Some(len) = material.truncate {
+                out.set_len(len)?;
+            }
+            cow::set_mode(&out, if seal { 0o400 } else { entry.mode | 0o600 })?;
+        }
+    }
+    for (path, mode) in directories.into_iter().rev() {
+        cow::set_mode(&cow::descend(root, &path)?, mode)?;
+    }
+    cow::set_mode(root, if seal { 0o500 } else { 0o700 })
+}
