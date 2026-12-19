@@ -1,0 +1,125 @@
+name: v2 Nightly
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 2 * * *"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.*"
+      - ".github/packaging/**"
+      - ".github/scripts/v2-*"
+      - ".github/workflows/v2-*.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/v2-ci.yml
+
+  native:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install maturin==1.16.0 tomli-w==1.2.0
+      - run: bash .github/scripts/v2-smoke.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: target/native/
+          if-no-files-found: error
+          overwrite: true
+
+  bundle:
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist
+          digest-mismatch: error
+      - working-directory: dist
+        run: |
+          wheels=(simbox-*.whl)
+          test "${#wheels[@]}" = 3
+          sha256sum simbox-x86_64-unknown-linux-gnu simbox-aarch64-apple-darwin \
+            simbox-x86_64-apple-darwin "${wheels[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-dist
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  containers:
+    needs: [checks, bundle]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      nightly: true
+
+  publish:
+    needs: containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-dist
+          path: dist
+          digest-mismatch: error
+      - name: Update only the rolling nightly prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          notes="Preview from $GITHUB_SHA. See https://github.com/$GH_REPO/blob/$GITHUB_SHA/NOTICE.md for Apple licensing restrictions."
+          if gh release view nightly --json isPrerelease,assets > ../previous.json; then
+            jq -e '.isPrerelease' ../previous.json
+            gh release upload nightly --clobber simbox-* SHA256SUMS.txt
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true
+            gh release edit nightly --prerelease --notes "$notes"
+            while IFS= read -r asset; do
+              if [[ "$asset" == simbox-*.whl && ! -f "$asset" ]]; then
+                gh release delete-asset nightly "$asset" --yes
+              fi
+            done < <(jq -r '.assets[].name' ../previous.json)
+          else
+            gh release create nightly --target "$GITHUB_SHA" --prerelease --title Nightly \
+              --notes "$notes" simbox-* SHA256SUMS.txt
+          fi

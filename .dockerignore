@@ -24,3 +24,5 @@ deploy
 **/*.keystore
 **/xcuserdata
 **/DerivedData
+
+target

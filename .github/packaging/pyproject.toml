@@ -1,0 +1,10 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "crates/simbox-cli/Cargo.toml"
+bindings = "bin"
+python-source = "src"
+python-packages = ["simbox"]
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]

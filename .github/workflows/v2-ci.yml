@@ -1,0 +1,60 @@
+name: v2 CI
+
+on:
+  pull_request:
+  merge_group:
+  # Every main push and daily build calls these same gates from v2-nightly.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+
+  protocols:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Select protocol checks
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n "$BASE" ]]; then
+            git diff --name-only "$BASE" HEAD -- specs crates/simbox-kernel Cargo.toml Cargo.lock > changes
+            if [[ ! -s changes ]]; then exit 0; fi
+          fi
+          if compgen -G 'specs/*.qnt' >/dev/null; then echo 'quint=true' >> "$GITHUB_OUTPUT"; fi
+          if git grep -q 'kani::proof' -- crates/simbox-kernel/src; then echo 'kani=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Check Quint models and run seeded simulations
+        if: steps.scope.outputs.quint == 'true'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/quint" @informalsystems/quint@0.35.0
+          export PATH="$RUNNER_TEMP/quint/node_modules/.bin:$PATH"
+          for model in specs/*.qnt; do
+            quint typecheck "$model"
+            quint test "$model" --backend=typescript
+            quint run "$model" --invariant=inv --backend=typescript --seed=20261220 --max-samples=1000 --max-steps=30
+          done
+      - name: Check bounded kernel proofs
+        if: steps.scope.outputs.kani == 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          cargo kani -p simbox-kernel --lib

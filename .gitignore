@@ -45,3 +45,6 @@ DerivedData/
 *.apk.idsig
 *.jks
 *.keystore
+
+# Rust workspace
+/target/

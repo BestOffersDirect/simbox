@@ -17,6 +17,8 @@ Start with an [offline project check](getting-started.md), then [build once, com
 
 ## Working on simbox
 
+See the [v2 vision](v2/VISION.md), [roadmap](v2/ROADMAP.md), [Rust architecture](v2/ARCHITECTURE.md) and [release process](v2/RELEASE_PROCESS.md) for the native preview.
+
 - [CONTRIBUTING.md](../CONTRIBUTING.md): set up a development copy and run the checks.
 - [ARCHITECTURE.md](../ARCHITECTURE.md): how the code is organized.
 - [COMMON_ISSUES.md](../COMMON_ISSUES.md): mistakes past reviews caught. Read it before changing code.
