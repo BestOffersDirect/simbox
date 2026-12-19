@@ -15,6 +15,14 @@ fn segment(value: &str) -> SafeSegment {
     value.parse().unwrap()
 }
 
+fn test_path(name: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("{name}-{}.jsonl", std::process::id()));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
 #[test]
 fn digest_text_is_canonical() {
     let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -256,10 +264,7 @@ fn observation<J: Journal>(table: &LeaseFencingTable<J>, observation: Observatio
 
 #[test]
 fn file_replay_preserves_evidence_and_refuses_torn_tail() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("test-lease-{}.jsonl", std::process::id()));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let path = test_path("test-lease");
     let create = OpenOptions::new()
         .read(true)
         .write(true)
@@ -351,9 +356,7 @@ fn precommit_failures_preserve_grants_and_capacity() {
         )
         .unwrap();
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("test-lease-capacity-{}.jsonl", std::process::id()));
+    let path = test_path("test-lease-capacity");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -374,12 +377,7 @@ fn precommit_failures_preserve_grants_and_capacity() {
 
 #[test]
 fn journal_serializes_reads_and_rejects_repeated_revisions() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!(
-            "test-lease-concurrent-{}.jsonl",
-            std::process::id()
-        ));
+    let path = test_path("test-lease-concurrent");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
