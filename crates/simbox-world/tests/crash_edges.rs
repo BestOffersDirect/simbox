@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 mod common;
 
 use std::{collections::BTreeSet, fs, path::Path};

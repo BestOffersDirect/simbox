@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 mod common;
 use std::{fs, io, net::SocketAddr, path::Path, time::Duration};
 
