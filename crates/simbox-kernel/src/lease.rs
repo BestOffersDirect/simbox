@@ -68,6 +68,31 @@ pub enum LeaseError {
     Uncertain,
 }
 
+/// A transition can fail before any journal write. In that case ownership of
+/// the move-only grant is returned so the caller can correct its evidence or
+/// target and retry. An uncertain append deliberately contains no grant,
+/// because the journal may already contain the transition.
+#[derive(Debug)]
+pub enum LeaseOpError<P> {
+    Retained { grant: P, error: LeaseError },
+    Uncertain(LeaseError),
+}
+
+impl<P> LeaseOpError<P> {
+    pub fn error(&self) -> &LeaseError {
+        match self {
+            Self::Retained { error, .. } | Self::Uncertain(error) => error,
+        }
+    }
+
+    pub fn into_grant(self) -> Option<P> {
+        match self {
+            Self::Retained { grant, .. } => Some(grant),
+            Self::Uncertain(_) => None,
+        }
+    }
+}
+
 /// A trusted adapter must hold the exclusive writer lock, read a complete
 /// authenticated prefix, and atomically append only the next revision.
 /// Return success only after durable commit. Never truncate on an error.
@@ -223,9 +248,16 @@ impl<J: Journal> LeaseFencingTable<J> {
         let next = current.advance(&entry)?;
         // Fail closed even if an adapter unwinds after a successful append.
         self.uncertain = true;
-        self.journal
-            .append(&entry)
-            .map_err(|_| LeaseError::Uncertain)?;
+        match self.journal.append(&entry) {
+            Ok(()) => {}
+            Err(LeaseError::Exhausted) => {
+                // The journal rejected this before writing. Keep the
+                // in-memory state usable and expose the capacity error.
+                self.uncertain = false;
+                return Err(LeaseError::Exhausted);
+            }
+            Err(_) => return Err(LeaseError::Uncertain),
+        }
         self.snapshot = next;
         self.uncertain = false;
         Ok(())
@@ -275,11 +307,19 @@ impl<J: Journal> LeaseFencingTable<J> {
         &mut self,
         grant: LeaseGrant<P>,
         event: Event,
-    ) -> Result<LeaseGrant<Q>, LeaseError> {
-        if grant.slot != self.snapshot()?.slot {
-            return Err(LeaseError::Fenced);
+    ) -> Result<LeaseGrant<Q>, LeaseOpError<LeaseGrant<P>>> {
+        if grant.slot != self.snapshot().map_err(LeaseOpError::Uncertain)?.slot {
+            return Err(LeaseOpError::Retained {
+                grant,
+                error: LeaseError::Fenced,
+            });
         }
-        self.commit(event, grant.owner.clone(), grant.generation)?;
+        if let Err(error) = self.commit(event, grant.owner.clone(), grant.generation) {
+            return match error {
+                LeaseError::Uncertain => Err(LeaseOpError::Uncertain(error)),
+                error => Err(LeaseOpError::Retained { grant, error }),
+            };
+        }
         Ok(LeaseGrant {
             slot: grant.slot,
             owner: grant.owner,
@@ -288,7 +328,10 @@ impl<J: Journal> LeaseFencingTable<J> {
         })
     }
 
-    pub fn release(&mut self, grant: LeaseGrant) -> Result<LeaseGrant<Released>, LeaseError> {
+    pub fn release(
+        &mut self,
+        grant: LeaseGrant,
+    ) -> Result<LeaseGrant<Released>, LeaseOpError<LeaseGrant>> {
         self.transition(grant, Event::Release)
     }
 
@@ -296,7 +339,7 @@ impl<J: Journal> LeaseFencingTable<J> {
     pub fn begin_cool(
         &mut self,
         grant: LeaseGrant<Released>,
-    ) -> Result<LeaseGrant<Cooling>, LeaseError> {
+    ) -> Result<LeaseGrant<Cooling>, LeaseOpError<LeaseGrant<Released>>> {
         self.transition(grant, Event::BeginCool)
     }
 
@@ -304,8 +347,10 @@ impl<J: Journal> LeaseFencingTable<J> {
         &mut self,
         grant: LeaseGrant<Cooling>,
         evidence: &Evidence,
-    ) -> Result<(), LeaseError> {
-        self.confirm(evidence, Observation::AllEffectsCleared)?;
+    ) -> Result<(), LeaseOpError<LeaseGrant<Cooling>>> {
+        if let Err(error) = self.confirm(evidence, Observation::AllEffectsCleared) {
+            return Err(LeaseOpError::Retained { grant, error });
+        }
         self.transition::<_, ()>(grant, Event::FinishCool)?;
         Ok(())
     }

@@ -88,7 +88,10 @@ fn forged_owner_slot_and_reordered_log_fail_closed() {
     let (mut table, valid) = leased("d", true);
     for other in [leased("d", false).1, leased("other", true).1] {
         assert_eq!(table.check(&other), Err(LeaseError::Fenced));
-        assert!(matches!(table.release(other), Err(LeaseError::Fenced)));
+        assert!(matches!(
+            table.release(other),
+            Err(error) if error.error() == &LeaseError::Fenced
+        ));
     }
     let released = table.release(valid).unwrap();
     let (mut foreign, other) = leased("d", false);
@@ -189,11 +192,18 @@ proptest! {
                     let valid = model == Leased(grant.owner().clone()) && grant.generation().get() == generation;
                     prop_assert_eq!(table.check(&grant).is_ok(), valid);
                     let id = grant.owner().clone();
-                    let result = table.release(grant);
-                    prop_assert_eq!(result.is_ok(), valid);
-                    if valid {
-                        released.push(result.unwrap());
-                        model = Released(id);
+                    match (valid, table.release(grant)) {
+                        (true, Ok(next)) => {
+                            released.push(next);
+                            model = Released(id);
+                        }
+                        (false, Err(error)) => {
+                            prop_assert_eq!(error.error(), &LeaseError::Fenced);
+                            active.push(error.into_grant().expect("known pre-commit fence"));
+                        }
+                        (expected, result) => {
+                            prop_assert_eq!(result.is_ok(), expected);
+                        }
                     }
                 }
                 5 if !released.is_empty() => {
@@ -201,16 +211,29 @@ proptest! {
                     let grant = released.remove(index);
                     let id = grant.owner().clone();
                     let valid = model == Released(id.clone()) && grant.generation().get() == generation;
-                    let result = table.begin_cool(grant);
-                    prop_assert_eq!(result.is_ok(), valid);
-                    if valid {
-                        cooling = result.ok();
-                        model = Cooling(id);
+                    match (valid, table.begin_cool(grant)) {
+                        (true, Ok(next)) => {
+                            cooling = Some(next);
+                            model = Cooling(id);
+                        }
+                        (false, Err(error)) => {
+                            prop_assert_eq!(error.error(), &LeaseError::Fenced);
+                            released.push(error.into_grant().expect("known pre-commit fence"));
+                        }
+                        (expected, result) => {
+                            prop_assert_eq!(result.is_ok(), expected);
+                        }
                     }
                 }
                 6 if cooling.is_some() => {
-                    table.finish_cool(cooling.take().unwrap(), &clear).unwrap();
-                    model = Idle;
+                    let grant = cooling.take().unwrap();
+                    match table.finish_cool(grant, &clear) {
+                        Ok(()) => model = Idle,
+                        Err(error) => {
+                            cooling = Some(error.into_grant().expect("affirmative evidence"));
+                            prop_assert!(false, "clear evidence should finish cooling");
+                        }
+                    }
                 }
                 7 => {
                     table = Table::open(segment("d"), table.into_journal()).unwrap();

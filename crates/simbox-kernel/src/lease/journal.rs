@@ -2,8 +2,9 @@
 //! creation with mode 0600, parent fsync and retention of the stable inode.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Mutex;
 
-use crate::Sha256Digest;
+use crate::{MonotonicGen, Sha256Digest};
 
 use super::{Journal, LeaseError, Transition};
 
@@ -14,6 +15,8 @@ pub struct FileJournal {
     file: File,
     bytes: u64,
     max_bytes: u64,
+    read_lock: Mutex<()>,
+    last_revision: MonotonicGen,
 }
 
 fn uncertain(_: std::io::Error) -> LeaseError {
@@ -22,7 +25,7 @@ fn uncertain(_: std::io::Error) -> LeaseError {
 
 impl FileJournal {
     /// The caller sets a trusted allocation budget for the entire log.
-    /// Exhaustion requires an operator to increase the budget before retry.
+    /// Exhaustion is checked before writing any bytes.
     pub fn lock(file: File, max_bytes: u64) -> Result<Self, LeaseError> {
         file.try_lock().map_err(|_| LeaseError::Uncertain)?;
         let meta = file.metadata().map_err(uncertain)?;
@@ -31,16 +34,22 @@ impl FileJournal {
         }
         // A previous writer may have crashed between write and fsync.
         file.sync_all().map_err(uncertain)?;
-        Ok(Self {
+        let mut journal = Self {
             file,
             bytes: meta.len(),
             max_bytes,
-        })
+            read_lock: Mutex::new(()),
+            last_revision: MonotonicGen::ZERO,
+        };
+        let entries = journal.read_entries()?;
+        journal.last_revision = entries
+            .last()
+            .map(|entry| entry.revision)
+            .unwrap_or(MonotonicGen::ZERO);
+        Ok(journal)
     }
-}
 
-impl Journal for FileJournal {
-    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+    fn read_entries(&self) -> Result<Vec<Transition>, LeaseError> {
         let mut file = &self.file;
         file.rewind().map_err(uncertain)?;
         let mut data = Vec::new();
@@ -67,8 +76,26 @@ impl Journal for FileJournal {
         }
         Ok(entries)
     }
+}
+
+impl Journal for FileJournal {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        let _guard = self.read_lock.lock().map_err(|_| LeaseError::Uncertain)?;
+        self.read_entries()
+    }
 
     fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        let entries = self.read_entries()?;
+        let expected_revision = self.last_revision.next().ok_or(LeaseError::Exhausted)?;
+        if entry.revision != expected_revision
+            || entries
+                .last()
+                .map(|item| item.revision)
+                .unwrap_or(MonotonicGen::ZERO)
+                != self.last_revision
+        {
+            return Err(LeaseError::InvalidLog);
+        }
         let json = serde_json::to_vec(entry).map_err(|_| LeaseError::InvalidLog)?;
         let mut line = Sha256Digest::of(&json).to_string().into_bytes();
         line.extend(json);
@@ -84,6 +111,7 @@ impl Journal for FileJournal {
         self.file.write_all(&line).map_err(uncertain)?;
         self.file.sync_all().map_err(uncertain)?;
         self.bytes = size;
+        self.last_revision = entry.revision;
         Ok(())
     }
 }

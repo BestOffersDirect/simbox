@@ -43,15 +43,19 @@ internals, whole archive parsing and the correctness of external adapters.
   `0600` and a durable directory entry. Pass its exclusive read/write handle
   to `FileJournal::lock` with a bounded log size. Never replace the inode,
   reset a generation or share a cloned descriptor. Record checksums detect
-  damage. Access controls must prevent rollback or forgery.
+  damage. Reads are serialized, and a repeated revision is rejected before
+  writing. Access controls must prevent rollback or forgery.
 - Take the slot revision before an inventory probe, then pass that revision
   and the same identity with the result. Unknown, frozen or conflicting
   observations cannot establish readiness. Hold the grant through the effect,
   check it before dispatch, and consume it on release. Reserve cooldown with
   the released handle before touching the device. On interruption, reopen the
-  journal. Resolve only after clearing every retained effect. A failed append
-  makes the table unusable until replay. A damaged journal fails closed and
-  retains the original bytes for recovery.
+  journal. Resolve only after clearing every retained effect. A capacity
+  rejection occurs before writing and preserves the table for retry. Any
+  ambiguous append makes the table unusable until replay. A damaged journal
+  fails closed and retains the original bytes for recovery. Release, cooldown
+  and finish failures that happen before a commit return the move-only grant
+  inside `LeaseOpError`, so callers can correct the evidence and retry.
 - Issue fresh random 32-byte tokens and keep the authoritative grant under
   the revocation lock. Present the exact role, project and target on every
   use. The validity interval is `[issued_at, expires_at)`. The caller supplies

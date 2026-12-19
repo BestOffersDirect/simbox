@@ -1,6 +1,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+use std::thread;
 
 use super::*;
 use grant::*;
@@ -322,10 +324,113 @@ fn file_replay_preserves_evidence_and_refuses_torn_tail() {
         .unwrap()
         .write_all(b"partial")
         .unwrap();
-    assert!(matches!(
-        LeaseFencingTable::open(slot, open().unwrap()),
-        Err(LeaseError::InvalidLog)
-    ));
+    assert!(matches!(open(), Err(LeaseError::InvalidLog)));
     assert!(fs::read(&path).unwrap().starts_with(&bytes));
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn precommit_failures_preserve_grants_and_capacity() {
+    let mut table = LeaseFencingTable::open(segment("slot"), MemoryJournal::default()).unwrap();
+    let owner = RunId::new("owner").unwrap();
+    let active = table
+        .acquire(owner, &observation(&table, Observation::RunningAndUnfrozen))
+        .unwrap();
+    let released = table.release(active).unwrap();
+    let cooling = table.begin_cool(released).unwrap();
+    let unknown = observation(&table, Observation::Unknown);
+    let cooling = table
+        .finish_cool(cooling, &unknown)
+        .expect_err("unknown evidence must retain the grant")
+        .into_grant()
+        .expect("known precommit failure");
+    table
+        .finish_cool(
+            cooling,
+            &observation(&table, Observation::AllEffectsCleared),
+        )
+        .unwrap();
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("test-lease-capacity-{}.jsonl", std::process::id()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let mut exhausted =
+        LeaseFencingTable::open(segment("slot"), FileJournal::lock(file, 1).unwrap()).unwrap();
+    let proof = observation(&exhausted, Observation::RunningAndUnfrozen);
+    assert!(matches!(
+        exhausted.acquire(RunId::new("owner").unwrap(), &proof),
+        Err(LeaseError::Exhausted)
+    ));
+    assert_eq!(exhausted.snapshot().unwrap().state, SlotState::Idle);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn journal_serializes_reads_and_rejects_repeated_revisions() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "test-lease-concurrent-{}.jsonl",
+            std::process::id()
+        ));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let table =
+        LeaseFencingTable::open(segment("slot"), FileJournal::lock(file, 65536).unwrap()).unwrap();
+    let mut journal = table.into_journal();
+    let mut entries = journal.load().unwrap();
+    assert!(entries.is_empty());
+    let mut table = LeaseFencingTable::open(segment("slot"), journal).unwrap();
+    let _grant = table
+        .acquire(
+            RunId::new("owner").unwrap(),
+            &observation(&table, Observation::RunningAndUnfrozen),
+        )
+        .unwrap();
+    journal = table.into_journal();
+    entries = journal.load().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(journal.append(&entries[0]), Err(LeaseError::InvalidLog));
+    let journal = Arc::new(journal);
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let journal = Arc::clone(&journal);
+                scope.spawn(move || journal.load().unwrap().len())
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), 1);
+        }
+    });
+    drop(journal);
+    fs::remove_file(path).unwrap();
+}
+
+#[derive(Default)]
+struct MemoryJournal {
+    entries: Vec<Transition>,
+}
+
+impl Journal for MemoryJournal {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        Ok(self.entries.clone())
+    }
+
+    fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        self.entries.push(entry.clone());
+        Ok(())
+    }
 }
