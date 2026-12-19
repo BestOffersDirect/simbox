@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/simbox-kernel",
+    "crates/simbox-world",
+    "crates/simbox-verify",
+    "crates/simbox-cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+simbox-kernel = { path = "crates/simbox-kernel" }
+simbox-world = { path = "crates/simbox-world" }
+simbox-verify = { path = "crates/simbox-verify" }
+turmoil = "0.7.2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -83,8 +83,9 @@ def test_native_build_matrix_and_artifacts() -> None:
     assert "sha256sum image.tar image-id.txt tags.txt > checksums.sha256" in export["run"]
 
 
-def test_publish_only_consumes_tested_artifacts_on_push() -> None:
-    assert PUBLISH["if"] == "github.event_name == 'push'"
+def test_publish_only_consumes_tested_artifacts_on_tag_or_nightly() -> None:
+    assert PUBLISH["if"] == "github.event_name == 'push' || inputs.nightly"
+    assert "value=nightly${{ matrix.suffix }}" in build_inputs("docker/metadata-action")["tags"]
     assert set(PUBLISH["needs"]) == NEEDS
     assert PUBLISH["strategy"]["matrix"] == {"target": ["runtime", "gpu"]}
     assert PUBLISH["permissions"] == {"packages": "write"}

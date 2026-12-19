@@ -4,19 +4,14 @@ on:
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
+  # v2 publication is gated by the calling Nightly or Release workflow.
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        default: false
   push:
-    branches: [main]
-    tags: ["v*"]
-    paths:
-      - "deploy/**"
-      - "render.yaml"
-      - ".do/**"
-      - ".github/scripts/**"
-      - "Dockerfile"
-      - ".dockerignore"
-      - "pyproject.toml"
-      - "src/simbox/**"
-      - ".github/workflows/docker.yml"
+    tags: ["v0.1.*"]
   # Required on every PR (including stacked PRs targeting non-main branches),
   # including changes outside the current Python tree.
   pull_request:
@@ -71,7 +66,7 @@ jobs:
 
   railway-template:
     # Check the public setup page without provisioning or requiring Railway credentials.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'schedule' && !inputs.nightly) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions: {}
     timeout-minutes: 3
@@ -143,7 +138,8 @@ jobs:
           labels: |
             org.opencontainers.image.description=Linux simulator and VM orchestrator. Check Apple's hardware and hosting restrictions before setup. Violations can put apps and developer membership at risk. See https://github.com/${{ github.repository }}/blob/main/NOTICE.md#apple-licensing-risks
           tags: |
-            type=raw,value=${{ matrix.flavor }},enable={{is_default_branch}}
+            type=raw,value=nightly${{ matrix.suffix }},enable=${{ inputs.nightly == true }}
+            type=raw,value=${{ matrix.flavor }},enable=${{ github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.1.') && !contains(github.ref_name, '-') }}
             type=semver,pattern={{version}},suffix=${{ matrix.suffix }}
             type=sha,prefix=sha-,suffix=${{ matrix.suffix }}
 
@@ -188,7 +184,7 @@ jobs:
           PYTHON="$pw_py" bash .github/scripts/deploy-smoke.sh "$(head -n1 <<< "$IMAGE_TAGS")"
 
       - name: Export tested image artifact (${{ matrix.target }})
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.nightly
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
@@ -206,7 +202,7 @@ jobs:
           (cd "$out_dir" && sha256sum image.tar image-id.txt tags.txt > checksums.sha256)
 
       - name: Upload tested image artifact (${{ matrix.target }})
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.nightly
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tested-image-${{ matrix.target }}-${{ matrix.arch }}
@@ -217,7 +213,7 @@ jobs:
           overwrite: true
 
   publish:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || inputs.nightly
     needs: [templates, build-and-publish]
     timeout-minutes: 20
     runs-on: ubuntu-24.04

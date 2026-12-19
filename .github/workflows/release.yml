@@ -10,6 +10,9 @@ permissions:
 
 jobs:
   build-and-verify:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,9 +69,52 @@ jobs:
               assert guest.joinpath(name).is_file(), f"missing {name}"
           PY
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: dist
-        run: sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+      - name: Find a successful main Nightly for this exact release commit
+        id: nightly
+        if: ${{ !startsWith(github.ref_name, 'v0.1.') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_PYPI: ${{ vars.PUBLISH_PYPI }}
+        run: |
+          set -euo pipefail
+          test "$PUBLISH_PYPI" = true
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME"
+          test -s crates/simbox-cli/tests/release-e2e.sh
+          git grep -q 'kani::proof' -- crates/simbox-kernel/src
+          compgen -G 'specs/*.qnt' >/dev/null
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/v2-nightly.yml/runs?branch=main&head_sha=$GITHUB_SHA&status=success" |
+            jq -er --arg sha "$GITHUB_SHA" 'first(.workflow_runs[] |
+              select(.head_sha == $sha and .head_branch == "main" and .conclusion == "success"
+                and (.event == "push" or .event == "schedule")) | .id)')
+          echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - name: Retrieve the smoke-tested native binaries and mixed wheels
+        if: ${{ !startsWith(github.ref_name, 'v0.1.') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.nightly.outputs.run-id }}
+          name: nightly-dist
+          path: nightly
+          digest-mismatch: error
+
+      - name: Verify promoted files and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_NAME" != v0.1.* ]]; then
+            (
+              cd nightly
+              wheels=(simbox-"${GITHUB_REF_NAME#v}"-*.whl)
+              test "${#wheels[@]}" = 3
+              files=(simbox-x86_64-unknown-linux-gnu simbox-aarch64-apple-darwin simbox-x86_64-apple-darwin "${wheels[@]}")
+              sha256sum "${files[@]}" | diff - SHA256SUMS.txt
+              cp "${files[@]}" ../dist/
+            )
+          fi
+          cd dist
+          sha256sum simbox-* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -87,6 +133,9 @@ jobs:
         with:
           name: release-dist
           path: dist
+          digest-mismatch: error
+
+      - run: (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -98,9 +147,25 @@ jobs:
             Violations can lead to app rejection or removal, certificate revocation or loss of developer membership.
             [Read the risks and Apple terms](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/NOTICE.md#apple-licensing-risks)
           files: |
-            dist/*.whl
-            dist/*.tar.gz
+            dist/simbox-*
             dist/SHA256SUMS.txt
+
+      - name: Verify public GitHub downloads against the build manifest
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --dir downloaded
+          cmp dist/SHA256SUMS.txt downloaded/SHA256SUMS.txt
+          (cd downloaded && sha256sum -c SHA256SUMS.txt)
+
+  containers:
+    needs: github-release
+    if: ${{ !startsWith(github.ref_name, 'v0.1.') }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
 
   publish-pypi:
     needs: github-release
@@ -115,6 +180,9 @@ jobs:
         with:
           name: release-dist
           path: dist
+          digest-mismatch: error
+
+      - run: (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Stage wheel and sdist for PyPI (excluding SHA256SUMS.txt)
         run: |
@@ -125,3 +193,14 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist-pypi
+
+      - name: Verify published PyPI file digests
+        run: |
+          set -euo pipefail
+          curl -fsS --proto '=https' --max-time 15 --retry 5 --retry-all-errors \
+            "https://pypi.org/pypi/simbox/${GITHUB_REF_NAME#v}/json" -o published.json
+          for file in dist-pypi/*; do
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg name "${file##*/}" --arg hash "$digest" \
+              'any(.urls[]; .filename == $name and .digests.sha256 == $hash)' published.json
+          done

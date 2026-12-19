@@ -3,6 +3,12 @@
 # Contains ZERO proprietary Apple binaries, SDKs, Xcode files, or Simulator runtimes.
 # Users supply their own lawfully obtained Apple tools at runtime on the /data volume.
 
+FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS native
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p simbox-cli --bin simbox
+
 # Use the target platform throughout. Ubuntu supplies native tini, FUSE and
 # Mesa (including lavapipe) for both linux/amd64 and linux/arm64.
 FROM ubuntu:24.04 AS base
@@ -58,6 +64,7 @@ CMD ["simbox", "serve", "start"]
 
 # Default CPU / lavapipe software-Vulkan target (works headless without /dev/dri or /dev/fuse).
 FROM base AS cpu
+COPY --from=native /build/target/release/simbox /usr/local/bin/simbox-v2
 LABEL org.opencontainers.image.title="simbox" \
       org.opencontainers.image.description="Clean-room Linux orchestrator & onboarding gateway for Apple Simulators and Swift/xtool dev loops" \
       org.opencontainers.image.source="https://github.com/anshpay/simbox" \

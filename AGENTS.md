@@ -25,3 +25,13 @@ When a user asks for one-click deploy, cloud setup or help hosting the Simbox co
 
 ## Engineering handoffs
 For work that spans multiple agents or sessions, start with [the engineering record](docs/engineering/current-state.md). Confirm the active branch and owner. Use the [candidate handoff](docs/engineering/handoffs/README.md) before transferring verification or publishing responsibilities.
+
+## v2 Rust workspace and release gates
+
+Read the [v2 architecture](docs/v2/ARCHITECTURE.md), [milestone gates](docs/v2/ROADMAP.md) and [release process](docs/v2/RELEASE_PROCESS.md) in addition to the Python pre-read above. Keep the MIT and Apple provenance rules across all distributions.
+
+- Keep dependencies downward from CLI through verification and world effects to a pure kernel. Use Rust 2024 and inherit workspace lints. Deny production `unwrap`, `expect` and `panic`. Document and isolate any necessary unsafe host boundary. Use typed errors, bounded I/O, explicit deadlines and atomic, path-safe publication.
+- Commit `Cargo.lock`. Run `cargo fmt --all --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` on Linux and macOS. Keep Turmoil deterministic, record failing seeds and retain passing controls. All Python, guest and cloud checks still apply.
+- Change Quint specs alongside protocols. Run model typechecks, tests and seeded invariant checks as in [v2 CI](.github/workflows/v2-ci.yml). For kernel changes run `cargo kani -p simbox-kernel --lib` and document bounds. Nightly repeats proof checks. Do not describe simulation or bounded evidence as a general proof.
+- Keep Tier 0 unprivileged and free of device, VM and container requirements. Test optional accelerators and fallbacks separately. Never silently route a native operation to a weaker backend.
+- Send small PRs to `main`. Require an independent reviewer from another lane on the CI-green SHA before merge. Review resource limits, panic paths, symlinks, timeouts and end-to-end failures. Keep one milestone in flight. Ship the complete 0.2.0 workflow before starting 0.3.0 drivers.

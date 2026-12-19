@@ -57,6 +57,8 @@ curl -fs --retry 12 --retry-delay 1 --retry-all-errors --max-time 3 \
 "$engine" exec -i "$container" sh -eu <<'EOF'
   test "$(id -u)" = "$RAILWAY_RUN_UID"
   command -v ip >/dev/null
+  simbox-v2 --version
+  simbox-v2 --help >/dev/null
   for path in "$SIMBOX_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$X86SIM_DATA" "$X86SIM_DEVICEMODELS"; do
     test -w "$path"
   done
