@@ -1,0 +1,153 @@
+use crate::{Result, invalid, world::read};
+use roxmltree::Node;
+use serde_json::{Map, Value, json};
+use std::{io::Cursor, path::Path};
+
+pub(crate) fn supported(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next(),
+        Some("json" | "toml" | "xml" | "plist")
+    )
+}
+
+pub(crate) fn load(path: &Path) -> Result<Value> {
+    let bytes = read(path)?;
+    let text = || std::str::from_utf8(&bytes).map_err(|_| invalid("invalid UTF-8"));
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("json") => Ok(serde_json::from_slice(&bytes)?),
+        Some("toml") => {
+            let v: toml::Value = toml::from_str(text()?).map_err(|e| invalid(e.to_string()))?;
+            toml_value(v)
+        }
+        Some("plist") => plist_value(
+            plist::Value::from_reader(Cursor::new(&bytes)).map_err(|e| invalid(e.to_string()))?,
+            0,
+        ),
+        Some("xml") => {
+            let options = roxmltree::ParsingOptions {
+                nodes_limit: 100_000,
+                ..Default::default()
+            };
+            let doc = roxmltree::Document::parse_with_options(text()?, options)
+                .map_err(|e| invalid(e.to_string()))?;
+            xml(doc.root_element(), 0)
+        }
+        _ => Err(invalid("expected JSON, TOML, XML or plist")),
+    }
+}
+
+fn real(v: f64) -> Result<Value> {
+    serde_json::Number::from_f64(v)
+        .map(Value::Number)
+        .ok_or_else(|| invalid("non-finite number"))
+}
+
+fn toml_value(value: toml::Value) -> Result<Value> {
+    use toml::Value as T;
+    Ok(match value {
+        T::Array(a) => Value::Array(a.into_iter().map(toml_value).collect::<Result<_>>()?),
+        T::Table(t) => Value::Object(
+            t.into_iter()
+                .map(|(k, v)| Ok((k, toml_value(v)?)))
+                .collect::<Result<_>>()?,
+        ),
+        T::Float(f) => real(f)?,
+        T::Datetime(v) => json!({"$datetime":v.to_string()}),
+        v => serde_json::to_value(v)?,
+    })
+}
+
+fn plist_value(v: plist::Value, depth: u32) -> Result<Value> {
+    use plist::Value as P;
+    if depth > 96 {
+        return Err(invalid("plist nesting too deep"));
+    }
+    Ok(match v {
+        P::Dictionary(d) => Value::Object(
+            d.into_iter()
+                .map(|(k, v)| Ok((k, plist_value(v, depth + 1)?)))
+                .collect::<Result<_>>()?,
+        ),
+        P::Array(a) => Value::Array(
+            a.into_iter()
+                .map(|v| plist_value(v, depth + 1))
+                .collect::<Result<_>>()?,
+        ),
+        P::Boolean(v) => json!(v),
+        P::Integer(i) => {
+            if let Some(n) = i.as_signed() {
+                json!(n)
+            } else {
+                json!(i.as_unsigned())
+            }
+        }
+        P::Real(n) => real(n)?,
+        P::String(s) => json!(s),
+        P::Uid(n) => json!({"$uid":n.get()}),
+        P::Data(b) => json!({"$data":hex::encode(b)}),
+        P::Date(d) => json!({"$date":d.to_xml_format()}),
+        _ => return Err(invalid("invalid plist type")),
+    })
+}
+
+fn xml_name(ns: Option<&str>, local: &str) -> String {
+    ns.map(|s| format!("{{{s}}}{local}"))
+        .unwrap_or_else(|| local.to_owned())
+}
+
+fn xml(node: Node<'_, '_>, depth: u32) -> Result<Value> {
+    if depth > 96 {
+        return Err(invalid("XML nesting too deep"));
+    }
+    let tag = node.tag_name();
+    let name = xml_name(tag.namespace(), tag.name());
+    let attrs: Map<_, _> = node
+        .attributes()
+        .filter(|a| depth == 0 || a.name() != "name" || a.namespace().is_some())
+        .map(|a| (xml_name(a.namespace(), a.name()), json!(a.value())))
+        .collect();
+    let mut named = Map::new();
+    let mut elements = Map::new();
+    let mut children = Vec::new();
+    let mixed = node
+        .children()
+        .any(|child| child.is_text() && !child.text().unwrap_or_default().trim().is_empty());
+    for child in node.children() {
+        if child.is_text() {
+            let text = child.text().unwrap_or_default();
+            if !text.trim().is_empty() || name == "string" {
+                children.push(json!(text));
+            }
+        } else if child.is_element() {
+            let v = xml(child, depth + 1)?;
+            if let Some(key) = child.attribute("name") {
+                if named.insert(key.into(), v).is_some() {
+                    return Err(invalid("duplicate XML preference key"));
+                }
+            } else if !mixed && name != "set" {
+                // Unnamed XML properties are keyed by element name. Repeated
+                // occurrences of a property keep their original sequence.
+                let tag = child.tag_name();
+                let key = xml_name(tag.namespace(), tag.name());
+                if let Value::Array(group) = elements
+                    .entry(key)
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                {
+                    group.push(v);
+                }
+            } else {
+                children.push(v);
+            }
+        }
+    }
+    if name == "set" {
+        children.sort_by_cached_key(Value::to_string);
+    }
+    Ok(Value::Object(Map::from_iter([
+        ("tag".into(), Value::String(name)),
+        ("attributes".into(), Value::Object(attrs)),
+        ("keys".into(), Value::Object(named)),
+        ("elements".into(), Value::Object(elements)),
+        ("children".into(), Value::Array(children)),
+    ])))
+}
