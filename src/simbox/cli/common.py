@@ -113,6 +113,8 @@ LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "capture_device_state": ("simbox.fabric.simstate", "capture_device_state"),
     "create_simstate": ("simbox.fabric.simstate", "create_simstate"),
     "diff_simstates": ("simbox.fabric.simstate", "diff_simstates"),
+    "checkpoint_simstate": ("simbox.fabric.state_fork", "checkpoint_simstate"),
+    "fork_simstate": ("simbox.fabric.state_fork", "fork_simstate"),
     "extract_simstate": ("simbox.fabric.simstate", "extract_simstate"),
     "load_simstate": ("simbox.fabric.simstate", "load_simstate"),
     "restore_device_state": ("simbox.fabric.simstate", "restore_device_state"),

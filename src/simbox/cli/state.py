@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import (
@@ -27,6 +28,10 @@ from simbox.paths import SimboxPaths
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
 
+_CHECKPOINT_WARNING = (
+    "Simbox v0.1.5 and v0.1.6 reject checkpoints containing parent_sha256 and parent_state_id. "
+    "Keep the original archive for rollback."
+)
 _BACKEND_CHOICES: tuple[str, ...] = ("linux-x86sim", "mac-native")
 _MAX_DEFAULTS_JSON_BYTES = 4 * 1024 * 1024
 
@@ -60,7 +65,8 @@ def register_state_parsers(
         "state",
         parents=[json_parent],
         allow_abbrev=False,
-        help="Pack, verify, extract, diff, capture, and restore portable .simstate fixtures.",
+        help="Pack, verify, extract, fork, checkpoint, diff, capture, and restore "
+        "portable .simstate fixtures.",
     )
     state_sub = state_p.add_subparsers(dest="state_cmd", required=True)
 
@@ -134,6 +140,34 @@ def register_state_parsers(
     ext_p.add_argument("state_file", help="Path to .simstate archive.")
     ext_p.add_argument("dest_dir", help="Destination directory.")
     ext_p.add_argument("--overwrite", action="store_true", help="Replace existing destination.")
+
+    fork_p = state_sub.add_parser(
+        "fork",
+        parents=[child_json],
+        allow_abbrev=False,
+        help="Create a private writable workspace from a verified local .simstate fixture.",
+    )
+    fork_p.add_argument("state_file", help="Path to .simstate archive.")
+    fork_p.add_argument(
+        "--name", required=True, help="New workspace name under SIMBOX_HOME/state-forks."
+    )
+    fork_p.add_argument(
+        "--parent-sha256", required=True, help="Expected lowercase SHA-256 of the archive bytes."
+    )
+
+    checkpoint = state_sub.add_parser(
+        "checkpoint",
+        description=_CHECKPOINT_WARNING,
+        parents=[child_json],
+        allow_abbrev=False,
+        help="Save a writable fork without replacing existing files. " + _CHECKPOINT_WARNING,
+    )
+    checkpoint.add_argument("name", help="Workspace name under SIMBOX_HOME/state-forks.")
+    checkpoint.add_argument("dest", help="New .simstate archive path outside state-forks.")
+    checkpoint.add_argument("--parent", required=True, help="Original parent .simstate archive.")
+    checkpoint.add_argument(
+        "--parent-sha256", required=True, help="Trusted SHA-256 of the parent archive."
+    )
 
     diff_p = state_sub.add_parser(
         "diff",
@@ -290,6 +324,44 @@ def handle_state_command(
                 f"Extracted .simstate {fixture.state_id} ({len(fixture.member_hashes)} file(s)) "
                 f"-> {dest_dir}"
             )
+        return 0
+
+    if cmd == "fork":
+        fork = resolve_attr("fork_simstate")(
+            paths,
+            require_cli_path(args.state_file, "state_file", err_cls=FabricError),
+            name=args.name,
+            parent_sha256=args.parent_sha256,
+        )
+        if want_json:
+            emit_fabric_json({"ok": True, **fork.to_dict()}, domain="state")
+        else:
+            print_output(f"Forked .simstate {fork.parent_state_id} -> {fork.workspace}")
+        return 0
+
+    if cmd == "checkpoint":
+        print(f"Warning: {_CHECKPOINT_WARNING}", file=sys.stderr, flush=True)
+        fixture = resolve_attr("checkpoint_simstate")(
+            paths,
+            require_cli_path(args.dest, "dest", err_cls=FabricError),
+            name=args.name,
+            parent=require_cli_path(args.parent, "parent", err_cls=FabricError),
+            parent_sha256=args.parent_sha256,
+        )
+        if want_json:
+            emit_fabric_json(
+                {
+                    "ok": True,
+                    "state_id": fixture.state_id,
+                    "warnings": [_CHECKPOINT_WARNING],
+                    "parent_state_id": fixture.parent_state_id,
+                    "parent_sha256": fixture.parent_sha256,
+                    "dest": str(args.dest),
+                },
+                domain="state",
+            )
+        else:
+            print_output(f"Checkpointed {args.name} as {fixture.state_id} -> {args.dest}")
         return 0
 
     if cmd == "diff":

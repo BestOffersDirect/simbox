@@ -5,6 +5,12 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-19
+
+### Added
+
+- [Fork and checkpoint app files](docs/state-fork.md) with `simbox state fork` and `simbox state checkpoint`. Each child records the verified parent ID and SHA-256. Keep the original for rollback because 0.1.5 and 0.1.6 cannot read children.
+
 ## [0.1.6] - 2026-12-19
 
 ### Added

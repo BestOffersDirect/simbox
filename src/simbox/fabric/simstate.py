@@ -102,6 +102,8 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SIMSTATE_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
+        "parent_state_id",
+        "parent_sha256",
         "state_id",
         "name",
         "bundle_id",
@@ -634,7 +636,13 @@ class SimstateFixture:
     synthetic_keychain: tuple[SyntheticKeychainItem, ...] = ()
     environment: SimstateEnvironment | None = None
 
+    parent_state_id: str | None = None
+    parent_sha256: str | None = None
+
     def __post_init__(self) -> None:
+        if self.parent_state_id is not None or self.parent_sha256 is not None:
+            validate_fabric_slug(self.parent_state_id, "parent_state_id")
+            _validate_sha256(self.parent_sha256, "parent_sha256")
         object.__setattr__(self, "synthetic_keychain", _validated_items(self.synthetic_keychain))
         if self.environment is not None and not isinstance(self.environment, SimstateEnvironment):
             raise FabricError("Invalid SimstateEnvironment")
@@ -719,6 +727,11 @@ class SimstateFixture:
     def _manifest(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
+            **(
+                {"parent_state_id": self.parent_state_id, "parent_sha256": self.parent_sha256}
+                if self.parent_state_id is not None
+                else {}
+            ),
             "state_id": self.state_id,
             "name": self.name,
             "bundle_id": self.bundle_id,
@@ -757,6 +770,9 @@ class SimstateFixture:
             items, environment = _decode_overrides(
                 data.pop("fixture_hashes", None), fixture_members or {}
             )
+        for key in ("parent_state_id", "parent_sha256"):
+            if key in data and data[key] is None:
+                raise FabricError(f"Invalid null {key} in state.json")
         unknown = sorted(set(data.keys()) - _SIMSTATE_ALLOWED_KEYS)
         if unknown:
             raise FabricError(f"Unknown keys in state.json: {', '.join(unknown)}")
@@ -776,6 +792,8 @@ class SimstateFixture:
         return cls(
             schema_version=data["schema_version"],
             state_id=data["state_id"],
+            parent_state_id=data.get("parent_state_id"),
+            parent_sha256=data.get("parent_sha256"),
             name=data["name"],
             bundle_id=data["bundle_id"],
             platform=data["platform"],
@@ -898,8 +916,9 @@ def _raise_collect_walk_error(err: OSError) -> None:
     raise FabricError(f"Failed to traverse state directory {target}: {err}") from err
 
 
-def _collect_files_from_dir(files_dir: Path) -> dict[str, bytes]:
-    """Read regular files from ``files_dir`` under allowed subdirs with symlink/cap guards."""
+def collect_simstate_files(files_dir: Path | str) -> dict[str, bytes]:
+    """Collect a bounded snapshot of allowed app files before preference redaction."""
+    files_dir = validate_driver_path(files_dir, "files_dir")
     if os.path.lexists(files_dir) and files_dir.is_symlink():
         raise FabricError(f"Refusing to pack symlink directory: {files_dir}")
     if not files_dir.is_dir():
@@ -1003,6 +1022,8 @@ def create_simstate(
     keychain_stubs: Mapping[str, str] | None = None,
     notes: str = "",
     redact: bool = True,
+    parent_state_id: str | None = None,
+    parent_sha256: str | None = None,
     state_id: str | None = None,
     created_at: str | None = None,
     source_backend: str | None = None,
@@ -1028,8 +1049,7 @@ def create_simstate(
 
     embedded: dict[str, bytes] = {}
     if files_dir is not None:
-        clean_dir = validate_driver_path(files_dir, "files_dir")
-        embedded.update(_collect_files_from_dir(clean_dir))
+        embedded.update(collect_simstate_files(files_dir))
 
     if files_map is not None:
         if not isinstance(files_map, Mapping):
@@ -1130,6 +1150,8 @@ def create_simstate(
     fixture = SimstateFixture(
         schema_version=SIMSTATE_SCHEMA_VERSION,
         state_id=effective_state_id,
+        parent_state_id=parent_state_id,
+        parent_sha256=parent_sha256,
         name=name,
         bundle_id=clean_bundle,
         platform=platform,
@@ -2193,6 +2215,7 @@ __all__ = [
     "SyntheticKeychainDriver",
     "SyntheticKeychainItem",
     "capture_device_state",
+    "collect_simstate_files",
     "create_simstate",
     "diff_simstates",
     "extract_simstate",
