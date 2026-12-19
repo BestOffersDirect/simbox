@@ -1,0 +1,72 @@
+# Simbox kernel protocols
+
+Each Quint module exports `init`, `step` and the safety predicate `inv`.
+Directed tests exercise both admission and refusal. Random simulation searches
+longer histories. Apalache checks every modeled behavior up to a chosen depth.
+Kani checks selected Rust functions directly. None of these checks establishes
+end-to-end equivalence between Quint, Rust and an external driver.
+
+## Reproduce the checks
+
+Run from the repository root with Node 24 and Quint 0.35.0. One way to supply
+the pinned CLI without changing the repository is this shell function.
+
+```bash
+quint() { npx --yes @informalsystems/quint@0.35.0 "$@"; }
+```
+
+The TypeScript backend needs no separate simulator binary. Always set the
+sample count with a seed, since supplying just a seed runs a single trace.
+
+```bash
+set -e
+for f in specs/*.qnt; do
+  quint typecheck "$f"
+  quint test "$f" --backend=typescript
+  quint run "$f" --backend=typescript --invariant=inv --seed=20261220 \
+    --max-samples=1000 --max-steps=30 --verbosity=1
+done
+```
+
+For bounded symbolic checking, use Java 21 and Apalache 0.62.4. Quint can
+obtain the distribution on first use. These bounds include the competing
+publication and lost-reply histories. A routing decision is memoryless.
+
+```bash
+quint verify specs/policy_provenance.qnt --invariant=inv --max-steps=1
+quint verify specs/lease_fencing.qnt --invariant=inv --max-steps=5
+quint verify specs/world_fork.qnt --invariant=inv --max-steps=6
+quint verify specs/fault_proxy.qnt --invariant=inv --max-steps=7
+```
+
+## What each model assumes
+
+| Model | State and checks | Runtime responsibility |
+| --- | --- | --- |
+| [Policy](policy_provenance.qnt) | All 13 step kinds, six provenance classes and every combination of additional restriction, denial and eligibility. The mandatory set always applies. | Verify hardware independently, match the advertised backend, and supply current readiness and actual step support. |
+| [Lease](lease_fencing.qnt) | One stable device, two owners and a separate ledger of outstanding grants. Revisions fence observations. Generations fence stale grants, including same-owner retries. Crash preserves the owner and generation of unresolved effects. | Serialize one writer per identity. A fresh observation must rule out replacement, conflicting inventory, pending freeze records and partial scans. Keep all unresolved records until affirmative cleanup. |
+| [World](world_fork.qnt) | Two writable overlays, immutable root and a three-level binary checkpoint tree. An injective key represents a digest of parent and payload. Both writers can stage the same address. GC removes only unreferenced leaves, preserving the full ancestor chain. | Hash the actual bytes, pin the parent, stage privately, publish atomically without replacement and verify existing content on collision. Sync the file and containing directory. |
+| [Fault proxy](fault_proxy.qnt) | Two operation IDs, two payloads and six seed phases. A dropped reply follows the durable commit. Reconnect restores transport. A matching journal lookup resolves uncertainty without another mutation. | Persist operation identity, payload binding and outcome across restart. Keep an unknown result uncertain when no authoritative lookup succeeds. |
+
+The lease model uses mathematical integers. The Rust implementation checks
+both counters for exhaustion. A crash before an append retains the old prefix.
+A crash after a durable append replays the new prefix, even if the reply was
+lost. The model treats publication and journal commit as atomic boundaries.
+Torn journal bytes are tested in Rust. The models make no liveness or
+filesystem durability claims.
+
+## Apple software boundary
+
+The policy floor covers `sign`, `archive`, `release`, `kmp-link` and
+`xcode-asset`. Only `apple-hardware` and `physical-device` can qualify.
+Admission checks placement. It cannot grant software rights. Follow
+[NOTICE.md](../NOTICE.md) for the applicable agreements, including the
+Apple-branded macOS host requirement for Xcode and SDKs, the macOS license's
+conditional two-additional-VM limit, hosting and service-provider restrictions,
+account authorization, prerelease confidentiality and redistribution rules.
+A physical device label does not authorize running Xcode on its controller.
+The operator must check the exact license, permissions and inventory before
+advertising a capability. These checks use no Apple software or credentials.
+
+See the [kernel verification guide](../crates/simbox-kernel/README.md) for
+the implementation boundary and proof domains.
