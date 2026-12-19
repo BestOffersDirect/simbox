@@ -77,6 +77,9 @@ fn embedded_secret(raw: &str) -> bool {
         || lower.contains("eyj") && lower.matches('.').count() >= 2
         || (lower.contains("://") && lower.contains('@'))
         || (lower.contains(['=', '/', '?', ':']) && sensitive(&lower))
+        || lower
+            .split(['?', '&', ';', '#', ' ', '/'])
+            .any(|part| part.split_once('=').is_some_and(|(key, _)| sensitive(key)))
 }
 
 /// Hide credentials in path parameters, signed URLs and common reset links.
@@ -168,6 +171,21 @@ fn body(bytes: &[u8], headers: &HeaderMap) -> String {
     text.into()
 }
 
+fn valid_headers(headers: &Headers) -> bool {
+    headers.len() <= 100
+        && headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 4)
+            .sum::<usize>()
+            <= HEADER_LIMIT
+        && headers.iter().all(|(name, value)| {
+            header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                && header::HeaderValue::from_bytes(value.as_bytes()).is_ok()
+                && !sensitive(name)
+                && !embedded_secret(value)
+        })
+}
+
 fn headers(input: &HeaderMap) -> Headers {
     input
         .iter()
@@ -246,19 +264,10 @@ impl Cassette {
         }
         for x in &self.exchanges {
             if !(200..=599).contains(&x.response.status)
-                || x.response
-                    .headers
-                    .iter()
-                    .any(|(k, v)| sensitive(k) || embedded_secret(v))
-                || x.response.body.len() > BODY_LIMIT
+                || !valid_headers(&x.request.headers)
+                || !valid_headers(&x.response.headers)
                 || x.request.body.len() > BODY_LIMIT
-                || x.response.headers.len() > 100
-                || x.response
-                    .headers
-                    .iter()
-                    .map(|(k, v)| k.len() + v.len() + 4)
-                    .sum::<usize>()
-                    > HEADER_LIMIT
+                || x.response.body.len() > BODY_LIMIT
             {
                 return Err(invalid("invalid or oversized cassette message"));
             }
@@ -338,5 +347,52 @@ impl Recorder {
         Ok(Cassette {
             exchanges: self.entries.values().cloned().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_redirects_and_short_secret_names_are_redacted() {
+        let req = Request::post("/reset/hidden?next=https%3A%2F%2Ftest%2F%3Fsig%3Dhidden")
+            .header("Link", "<https://example.test/a?code=hidden>")
+            .header("X-Client-Token", "hidden")
+            .body(Bytes::from_static(
+                br#"{"urls":["https://example.test/?key=hidden"],"id":7}"#,
+            ))
+            .unwrap();
+        let encoded = serde_json::to_string(&Message::capture(&req)).unwrap();
+        assert!(!encoded.contains("hidden"), "{encoded}");
+        assert!(encoded.contains("id"));
+    }
+
+    #[test]
+    fn reject_invalid_imported_headers_on_both_sides_before_binding() {
+        let req = Request::get("/").body(Bytes::new()).unwrap();
+        let mut recorder = Recorder::default();
+        assert!(recorder.record(1, &req, &Response::new(Bytes::new())));
+        let clean = recorder.finish().unwrap();
+        clean.validate().unwrap();
+        for (key, value) in [
+            ("Authorization", "secret"),
+            ("X-Foo", "ok\r\nInjected: value"),
+            ("space in name", "ok"),
+            ("X-Foo", "https://example.test/a?sig=hidden"),
+        ] {
+            let mut tape = clean.clone();
+            tape.exchanges[0]
+                .request
+                .headers
+                .push((key.into(), value.into()));
+            assert!(tape.validate().is_err(), "request {key}");
+            let mut tape = clean.clone();
+            tape.exchanges[0]
+                .response
+                .headers
+                .push((key.into(), value.into()));
+            assert!(tape.validate().is_err(), "response {key}");
+        }
     }
 }
