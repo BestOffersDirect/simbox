@@ -72,6 +72,66 @@ fn primary_keys_rowid_storage_and_schema() -> Test {
 }
 
 #[test]
+fn extensionless_files_and_dotfiles_use_content_hashes() -> Test {
+    let (a, b) = (tempdir()?, tempdir()?);
+    for dir in [a.path(), b.path()] {
+        fs::create_dir(dir.join("nested"))?;
+        for name in [
+            "json",
+            ".toml",
+            "nested/.xml",
+            ".plist",
+            "db",
+            "nested/.sqlite",
+        ] {
+            fs::write(dir.join(name), [0xff])?;
+        }
+    }
+    assert!(diff(a.path(), b.path())?.equivalent);
+    fs::write(b.path().join("nested/.xml"), [0xfe])?;
+    let d = diff(a.path(), b.path())?
+        .first_difference
+        .ok_or("missing file change")?;
+    assert_eq!((d.kind, d.path.as_str()), ("file_changed", "nested/.xml"));
+    Ok(())
+}
+
+#[test]
+fn mixed_xml_keeps_named_children_in_order_and_addressable() -> Test {
+    let (a, b, meta) = (tempdir()?, tempdir()?, tempdir()?);
+    let left = r#"<p><b name="em">X</b>Y</p>"#;
+    let right = r#"<p>Y<b name="em">X</b></p>"#;
+    fs::write(a.path().join("view.xml"), left)?;
+    fs::write(b.path().join("view.xml"), right)?;
+    let d = diff(a.path(), b.path())?
+        .first_difference
+        .ok_or("lost XML child order")?;
+    assert_eq!(d.pointer.as_deref(), Some("/children/0"));
+    fs::write(b.path().join("backend.xml"), left)?;
+    let spec = pin(
+        &meta.path().join("view.simspec"),
+        r#"
+        [[invariants]]
+        kind="json_field_equals"
+        path="view.xml"
+        pointer="/keys/em/children/0"
+        expected="X"
+        [[invariants]]
+        kind="world_converged"
+        backend="backend.xml"
+        participants=["view.xml"]
+    "#,
+    )?;
+    let mismatch = verify(&spec, b.path(), None)?
+        .first_difference
+        .ok_or("expected divergence")?;
+    assert_eq!(mismatch.kind, "world_diverged");
+    fs::write(b.path().join("view.xml"), left)?;
+    assert!(verify(&spec, b.path(), None)?.passed);
+    Ok(())
+}
+
+#[test]
 fn ignores_only_ordering_noise() -> Test {
     let a = tempdir()?;
     let b = tempdir()?;

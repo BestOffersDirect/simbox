@@ -24,7 +24,10 @@ use std::{
 use tempfile::TempDir;
 
 pub(crate) fn is_db(name: &str) -> bool {
-    matches!(name.rsplit('.').next(), Some("db" | "sqlite" | "sqlite3"))
+    matches!(
+        Path::new(name).extension().and_then(|s| s.to_str()),
+        Some("db" | "sqlite" | "sqlite3")
+    )
 }
 
 fn ident(s: &str) -> String {

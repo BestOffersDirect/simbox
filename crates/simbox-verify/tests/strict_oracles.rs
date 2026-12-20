@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 use serde_json::json;
-use simbox_verify::{diff::diff, equiv::equiv, file_sha256, oracle::verify, spec::PinnedSpec};
+use simbox_verify::{diff::diff, file_sha256, oracle::verify, spec::PinnedSpec};
 use std::{fs, path::Path};
 use tempfile::tempdir;
 
@@ -165,13 +165,6 @@ fn failure_id_binds_the_failing_rule_and_pin() -> Test {
         .failure_id
         .ok_or("second predicate passes")?;
     assert_ne!(id, second);
-    let cmd = ["/usr/bin/true".to_owned()];
-    assert_eq!(
-        equiv(w.path(), &cmd, &cmd, Some(&spec), 1)?
-            .failure_id
-            .as_ref(),
-        Some(&second)
-    );
     let changed = pin(&file, &format!("{body}\n# revision"))?;
     assert_ne!(
         verify(&changed, w.path(), None)?.failure_id.as_ref(),

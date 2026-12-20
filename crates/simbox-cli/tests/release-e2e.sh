@@ -103,6 +103,11 @@ for mode in ("fixed", "broken"):
     assert result["passed"] == (mode=="fixed") and result["spec_sha256"] == pin
     if mode=="broken":
         assert result["first_difference"]["key"] == {"id":42}
+        # Equal outputs can still violate the pin. Preserve verify's failure ID.
+        both = cli("equiv", "--from", start, "--spec", spec, "--seed", "91",
+                   "--old", *cmd, mode, "--new", *cmd, mode, status=1)
+        assert not both["equivalent"] and both["failure_id"] == result["failure_id"]
+        assert both["first_difference"] == result["first_difference"]
     history.append(dict(revision=mode, world=mode, artifact_sha256=result["world_sha256"]))
 Path("history.json").write_text(json.dumps(dict(checkpoint="before", checkpoint_sha256=receipt["checkpoint_sha256"],
                                              spec_sha256=pin, revisions=history)))

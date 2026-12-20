@@ -2,7 +2,7 @@
 use super::{Action, Rule};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use simbox_verify::session::Session;
+use simbox_verify::{Error, session::Session};
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_LINE: u64 = 1024 * 1024;
@@ -137,10 +137,20 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
 }
 
 impl Client {
-    fn active(&mut self) -> Result<&mut Session, String> {
+    fn active(&mut self) -> simbox_verify::Result<&mut Session> {
         self.session
             .as_mut()
-            .ok_or_else(|| "arm a proxy first".to_owned())
+            .ok_or_else(|| Error::Invalid("arm a proxy first".into()))
+    }
+
+    fn arm(&mut self, rule: simbox_verify::session::Rule) -> simbox_verify::Result<Value> {
+        if self.session.is_some() {
+            return Err(Error::Invalid("stop the active proxy first".into()));
+        }
+        let session = Session::arm(rule)?;
+        let endpoint = session.endpoint()?;
+        self.session = Some(session);
+        Ok(json!(endpoint))
     }
 
     fn call(&mut self, params: &Value) -> Result<Value, String> {
@@ -168,55 +178,56 @@ impl Client {
                 false,
             ));
         }
-        let verb = match name {
+        // Malformed arguments return a JSON-RPC error. Once a tool runs, its
+        // execution outcome belongs in the MCP result, including session errors.
+        let outcome = match name {
             "fault_arm" => {
-                if self.session.is_some() {
-                    return Err("stop the active proxy first".into());
-                }
                 let rule: Rule = parse(args)?;
-                let session = rule
-                    .checked()
-                    .and_then(Session::arm)
-                    .map_err(|e| e.to_string())?;
-                let endpoint = session.endpoint().map_err(|e| e.to_string())?;
-                self.session = Some(session);
-                return Ok(content(json!(endpoint), false));
+                if rule.count == 0 || rule.method.is_empty() || rule.path_prefix.is_empty() {
+                    return Err(
+                        "expected a positive count and non-empty method and path_prefix".into(),
+                    );
+                }
+                match self.arm(rule.checked().map_err(|e| e.to_string())?) {
+                    // World validates upstream addresses and rule fields.
+                    Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput => {
+                        return Err(e.to_string());
+                    }
+                    result => result,
+                }
             }
             "clock_advance" => {
                 let a: Advance = parse(args)?;
                 if a.millis == 0 {
                     return Err("millis must be positive".into());
                 }
-                let epoch_ms = self
-                    .active()?
-                    .advance(a.millis, a.expected_ms)
-                    .map_err(|e| e.to_string())?;
-                return Ok(content(json!({"epoch_ms":epoch_ms}), false));
+                self.active()
+                    .and_then(|s| s.advance(a.millis, a.expected_ms))
+                    .map(|epoch_ms| json!({"epoch_ms":epoch_ms}))
             }
             "fault_events" => {
                 let e: Events = parse(args)?;
-                let events = self.active()?.events(e.cursor).map_err(|e| e.to_string())?;
-                return Ok(content(json!({"events":events}), false));
+                self.active()
+                    .and_then(|s| s.events(e.cursor))
+                    .map(|events| json!({"events":events}))
             }
-            "fault_replay" if args == json!({}) => {
-                let endpoint = self.active()?.replay().map_err(|e| e.to_string())?;
-                return Ok(content(json!(endpoint), false));
-            }
+            "fault_replay" if args == json!({}) => self
+                .active()
+                .and_then(Session::replay)
+                .map(|endpoint| json!(endpoint)),
             "fault_stop" if args == json!({}) => {
-                return Ok(content(
-                    json!({"stopped":self.session.take().is_some()}),
-                    false,
-                ));
+                Ok(json!({"stopped":self.session.take().is_some()}))
             }
-            "world_snap" | "world_fork" => name,
-            "simbox_verify" | "simbox_diff" | "simbox_equiv" | "simbox_shrink"
-            | "simbox_bisect" => name.strip_prefix("simbox_").ok_or("unknown tool")?,
+            "world_snap" | "world_fork" | "simbox_verify" | "simbox_diff" | "simbox_equiv"
+            | "simbox_shrink" | "simbox_bisect" => {
+                let verb = name.strip_prefix("simbox_").unwrap_or(name);
+                let action: Action = parse(json!({(verb):args}))?;
+                action.execute().map(|report| report.data)
+            }
             _ => return Err("unknown tool or invalid arguments".into()),
         };
-        let action: Action =
-            serde_json::from_value(json!({(verb):args})).map_err(|e| e.to_string())?;
-        Ok(match action.execute() {
-            Ok(report) => content(report.data, false),
+        Ok(match outcome {
+            Ok(data) => content(data, false),
             Err(e) => content(
                 json!({"ok":false,"type":"verification","error":e.to_string()}),
                 true,

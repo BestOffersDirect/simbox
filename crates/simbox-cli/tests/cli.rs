@@ -155,6 +155,11 @@ fn mcp_checks_session_ids_stale_clocks_and_locality_before_effects()
         advance(7, 0),
         advance(8, 10),
         arm(json!(9), "127.0.0.1:1234"),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fault_replay"}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fault_arm","arguments":{"upstream":"127.0.0.1:1234","count":0}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fault_stop"}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fault_events"}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"fault_events","arguments":{"cursor":-1}}}),
     ] {
         writeln!(input, "{message}")?;
     }
@@ -165,13 +170,28 @@ fn mcp_checks_session_ids_stale_clocks_and_locality_before_effects()
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(responses.len(), 10);
+    assert_eq!(responses.len(), 15);
     for i in [0, 2, 3] {
         assert_eq!(responses[i]["error"]["code"], -32600);
     }
-    for i in [4, 7, 9] {
+    for i in [4, 11, 14] {
         assert_eq!(responses[i]["error"]["code"], -32602);
     }
+    for (i, reason) in [
+        (7, "stale clock value"),
+        (9, "stop the active proxy first"),
+        (10, "no recorded exchanges"),
+        (13, "arm a proxy first"),
+    ] {
+        assert!(responses[i].get("error").is_none(), "{}", responses[i]);
+        let result = &responses[i]["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error"], reason);
+    }
+    assert_eq!(
+        responses[12]["result"]["structuredContent"]["stopped"],
+        true
+    );
     assert_eq!(responses[5]["result"]["structuredContent"]["epoch_ms"], 0);
     assert_eq!(responses[6]["result"]["structuredContent"]["epoch_ms"], 10);
     assert_eq!(responses[8]["result"]["structuredContent"]["epoch_ms"], 20);

@@ -5,7 +5,7 @@ use std::{io::Cursor, path::Path};
 
 pub(crate) fn supported(name: &str) -> bool {
     matches!(
-        name.rsplit('.').next(),
+        Path::new(name).extension().and_then(|s| s.to_str()),
         Some("json" | "toml" | "xml" | "plist")
     )
 }
@@ -134,6 +134,11 @@ fn xml(node: Node<'_, '_>, depth: u32) -> Result<Value> {
                 if named.insert(key.into(), v).is_some() {
                     return Err(invalid("duplicate XML preference key"));
                 }
+                if mixed {
+                    // Preserve the position among text nodes without copying
+                    // the subtree already available through /keys/<name>.
+                    children.push(json!({"key": key}));
+                }
             } else if !mixed && name != "set" {
                 // Unnamed XML properties are keyed by element name. Repeated
                 // occurrences of a property keep their original sequence.
@@ -150,7 +155,7 @@ fn xml(node: Node<'_, '_>, depth: u32) -> Result<Value> {
             }
         }
     }
-    if name == "set" {
+    if name == "set" && !mixed {
         children.sort_by_cached_key(Value::to_string);
     }
     Ok(Value::Object(Map::from_iter([
