@@ -196,7 +196,7 @@ jobs:
           skip-existing: true
 
       - name: Verify published PyPI file digests
-        timeout-minutes: 5
+        timeout-minutes: 7
         run: |
           set -euo pipefail
           url="https://pypi.org/pypi/simbox/${GITHUB_REF_NAME#v}/json"
