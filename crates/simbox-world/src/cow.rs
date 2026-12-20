@@ -516,6 +516,15 @@ pub(crate) fn clone_into(
     Ok((out, CloneMethod::Copy))
 }
 
+fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 // A File-to-File io::copy can use copy_file_range, which can itself
 // reflink. Explicit reads and writes exercise the full allocation path.
 pub(crate) fn copy_bytes(src: &File, dest: &File, mut out: impl Write) -> io::Result<()> {
@@ -527,16 +536,15 @@ pub(crate) fn copy_bytes(src: &File, dest: &File, mut out: impl Write) -> io::Re
     let mut reader = src.take(size);
     let mut buf = [0; 64 * 1024];
     while reader.limit() > 0 {
-        let n = match reader.read(&mut buf) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
+        let n = read_retry(&mut reader, &mut buf)?;
         if n == 0 {
             return Err(invalid("source changed while copying"));
         }
         out.write_all(&buf[..n])?;
     }
-    if src.metadata()?.len() != size {
+    // Take stops at its budget even when the file still has readable
+    // bytes (including zero-sized procfs files). Probe the original fd.
+    if read_retry(&mut reader.into_inner(), &mut buf[..1])? != 0 || src.metadata()?.len() != size {
         return Err(invalid("source changed while copying"));
     }
     Ok(())
@@ -780,6 +788,11 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("copy")).unwrap(), b"prior");
         out.set_len(1).unwrap();
         assert_eq!(src.metadata().unwrap().len(), 5);
+
+        let empty = create_file(&parent, "empty".as_ref()).unwrap();
+        let (out, method) = clone_into(&empty, &parent, "empty-copy".as_ref(), false).unwrap();
+        assert_eq!(method, CloneMethod::Copy);
+        assert_eq!(out.metadata().unwrap().len(), 0);
     }
 
     #[test]
