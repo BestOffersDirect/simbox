@@ -68,6 +68,7 @@ struct Mock {
     verified: bool,
     offline: bool,
     root: PathBuf,
+    restore_identity: Option<DeviceIdentity>,
     calls: AtomicUsize,
     failure: Mutex<Option<DriverError>>,
     observation: Mutex<Observation>,
@@ -84,6 +85,7 @@ impl Mock {
             verified: true,
             offline: false,
             root: PathBuf::new(),
+            restore_identity: None,
             calls: AtomicUsize::new(0),
             failure: Mutex::new(None),
             observation: Mutex::new(Observation::RunningAndUnfrozen),
@@ -142,6 +144,14 @@ impl WorldDriver for Mock {
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {
         let mut manifest = DriverCaptureManifest::new(self.backend, &req.bundle_id);
         manifest.defaults = Some(BTreeMap::new());
+        if let Some(tag) = &req.device_snapshot_tag {
+            manifest.quick_boot = Some(QuickBootPin {
+                qb_tag: id(tag),
+                qb_image_sha256: Sha256Digest::of(b"image"),
+                qb_payload_sha256: Sha256Digest::of(b"payload"),
+                payloads: BTreeMap::new(),
+            });
+        }
         let stage = self.root.join("capture");
         let stats = stage_container(
             &self.root.join("app"),
@@ -186,7 +196,10 @@ impl WorldDriver for Mock {
             &req.bundle_id,
         )?;
         Ok(RestoreOutcome {
-            identity: req.selector.expected_identity.clone().unwrap(),
+            identity: self
+                .restore_identity
+                .clone()
+                .unwrap_or_else(|| req.selector.expected_identity.clone().unwrap()),
             files_restored: stats.files,
             total_bytes: stats.bytes,
             copy_stats: stats.copy_stats,
@@ -403,7 +416,7 @@ fn acquire(c: &LeaseCoordinator<Log>, driver: &dyn WorldDriver, name: &str) -> L
 #[test]
 fn unlocked_scan_fences_regrant_and_stale_mutation() {
     let driver = Mock::new("linux", LinuxX86Sim);
-    let c = coordinator(&driver, "a");
+    let mut c = coordinator(&driver, "a");
     let mut slow = Mock::new("linux", LinuxX86Sim);
     let scan = Arc::new(Barrier::new(2));
     slow.scan = Some(scan.clone());
@@ -452,6 +465,143 @@ fn unlocked_scan_fences_regrant_and_stale_mutation() {
         DriverErrorCode::IdentityMismatch
     );
     c.release_leased(grant).unwrap();
+}
+
+#[test]
+fn android_active_grants_and_selectors_cannot_cross_slots() {
+    let driver = Mock::new("android", Android);
+    let device = |serial: &str, transport: &str| DeviceIdentity::Android {
+        avd_name: id("pixel"),
+        serial: serial.into(),
+        transport_id: Some(transport.into()),
+    };
+    let a = device("emulator-5554", "5");
+    let b = device("emulator-5556", "6");
+    let slot = |device: &DeviceIdentity, name: &str| {
+        let c = LeaseCoordinator::new(
+            SlotBinding {
+                node_id: driver.id.clone(),
+                backend: Android,
+                device: device.clone(),
+            },
+            LeaseFencingTable::open(id(name), Log::default()).unwrap(),
+        );
+        let grant = c
+            .acquire_leased(
+                &driver,
+                &device.selector(),
+                RunId::new("owner").unwrap(),
+                deadline(),
+            )
+            .unwrap();
+        (c, grant)
+    };
+    let (mut ca, ga) = slot(&a, "a");
+    let (cb, gb) = slot(&b, "b");
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WorldStore::open(tmp.path()).unwrap();
+    for (target, grant) in [(&a, &gb), (&b, &ga), (&device("emulator-5554", "6"), &ga)] {
+        let req = RestoreRequest {
+            selector: target.selector(),
+            bundle_id: BUNDLE.into(),
+            snapshot_digest: Sha256Digest::of(b"missing"),
+            strict_permissions: false,
+            quiesce_timeout: TIMEOUT,
+            timeout: TIMEOUT,
+        };
+        assert_eq!(
+            ca.restore_leased(&driver, grant, &store, &req)
+                .unwrap_err()
+                .code,
+            DriverErrorCode::IdentityMismatch
+        );
+        assert_eq!(ca.binding().device, a);
+    }
+    let stop = |device: &DeviceIdentity| TeardownRequest {
+        selector: device.selector(),
+        ..teardown("a")
+    };
+    let Err(TeardownLeaseError::RetainedActive { grant: gb, error }) =
+        ca.cool_and_teardown(&driver, gb, &stop(&a))
+    else {
+        panic!("lost foreign grant")
+    };
+    assert_eq!(error.code, DriverErrorCode::IdentityMismatch);
+    assert_eq!(driver.calls(), 0);
+    cb.cool_and_teardown(&driver, gb, &stop(&b)).unwrap();
+    ca.cool_and_teardown(&driver, ga, &stop(&a)).unwrap();
+    assert_eq!(driver.calls(), 2);
+}
+
+#[test]
+fn an_app_restore_cannot_refresh_the_android_transport() {
+    assert_unverified_rotation_rejected(None);
+}
+
+#[test]
+fn quick_boot_metadata_without_console_verification_cannot_refresh_the_android_transport() {
+    assert_unverified_rotation_rejected(Some("checkpoint"));
+}
+
+fn assert_unverified_rotation_rejected(tag: Option<&str>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let mut driver = Mock::new("android", Android);
+    driver.root = tmp.path().into();
+    fs::create_dir(driver.root.join("app")).unwrap();
+    let device = |transport: &str| DeviceIdentity::Android {
+        avd_name: id("pixel"),
+        serial: "emulator-5554".into(),
+        transport_id: Some(transport.into()),
+    };
+    driver.restore_identity = Some(device("6"));
+    let original = device("5");
+    let mut coord =
+        LeaseCoordinator::open_local(&tmp.path().join("leases"), &driver, &original).unwrap();
+    let grant = coord
+        .acquire_leased(
+            &driver,
+            &original.selector(),
+            RunId::new("owner").unwrap(),
+            deadline(),
+        )
+        .unwrap();
+    let capture = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: original.selector(),
+                bundle_id: BUNDLE.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: tag.map(str::to_owned),
+                timeout: TIMEOUT,
+                quiesce_timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .inspect(&capture.snapshot_digest.to_string())
+            .unwrap()
+            .metadata
+            .get("simbox.driver.android.qb_tag")
+            .map(String::as_str),
+        tag
+    );
+    let req = RestoreRequest {
+        selector: original.selector(),
+        bundle_id: BUNDLE.into(),
+        snapshot_digest: capture.snapshot_digest,
+        strict_permissions: false,
+        quiesce_timeout: TIMEOUT,
+        timeout: TIMEOUT,
+    };
+    let error = coord
+        .restore_leased(&driver, &grant, &store, &req)
+        .unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::IdentityMismatch);
+    assert!(error.ownership_unconfirmed);
+    assert_eq!(coord.binding().device, original);
 }
 
 #[test]
@@ -1048,7 +1198,7 @@ fn leased_capture_fork_restore_preserves_wal_and_escaped_names() {
     let (driver, _) = registry
         .route(Verify, &PolicyConfig::default(), deadline())
         .unwrap();
-    let c = coordinator(driver, "a");
+    let mut c = coordinator(driver, "a");
     let grant = acquire(&c, driver, "a");
     let store = WorldStore::open_with_copy_mode(root.join("store"), CopyMode::ForceCopy).unwrap();
     let sel = selector("a");
