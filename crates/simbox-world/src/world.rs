@@ -7,37 +7,21 @@
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata},
-    io::{self, Read, Write},
+    io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use rustix::fs::FileType;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use simbox_kernel::{SafeSegment, Sha256Digest};
 
-use crate::{cow, invalid, open_files::OpenFiles};
-
-const WORLD_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
-const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub path: PathBuf,
-    pub mode: u32,
-    pub size: u64,
-    /// None denotes a directory, including empty directories.
-    pub sha256: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Manifest {
-    pub format: u32,
-    pub epoch_ms: i64,
-    pub metadata: BTreeMap<String, String>,
-    pub entries: Vec<Entry>,
-}
+pub use crate::manifest::{Entry, Manifest};
+use crate::{
+    cow, invalid,
+    manifest::{MANIFEST_LIMIT, WORLD_LIMIT},
+    open_files::OpenFiles,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldSnapshot {
@@ -48,7 +32,10 @@ pub struct WorldSnapshot {
 pub struct WorldFork {
     path: PathBuf,
     stage: cow::Stage,
+    // Preserve the public display string. Only the validated private digest
+    // can establish lineage when this handle is captured again.
     pub parent_digest: String,
+    parent: Sha256Digest,
     pub epoch_ms: i64,
 }
 
@@ -86,7 +73,7 @@ impl From<&Metadata> for Stamp {
 
 // Only reuse a previously verified hash on an unchanged inode in the private
 // store. Bound memory by caching the most recently opened tree.
-type Cache = BTreeMap<PathBuf, (Stamp, String)>;
+type Cache = BTreeMap<PathBuf, (Stamp, Sha256Digest)>;
 
 fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(Vec<Entry>, Cache)> {
     let mut path_budget = MANIFEST_LIMIT as usize;
@@ -128,13 +115,13 @@ fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(V
                         .ok_or_else(|| invalid("world exceeds 64 GiB"))?;
                     let stamp = Stamp::from(&meta);
                     let hash = match cache.get(&path) {
-                        Some((old, hash)) if old == &stamp => hash.clone(),
+                        Some((old, hash)) if old == &stamp => *hash,
                         _ => cow::hash(&file)?,
                     };
                     if stamp != Stamp::from(&file.metadata()?) {
                         return Err(invalid("file changed during capture"));
                     }
-                    stamps.insert(path.clone(), (stamp, hash.clone()));
+                    stamps.insert(path.clone(), (stamp, hash));
                     Entry {
                         path,
                         mode: meta.mode() & 0o777,
@@ -152,6 +139,7 @@ fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(V
 }
 
 pub(crate) struct Image {
+    id: Sha256Digest,
     data: File,
     stamps: Arc<Cache>,
     pub manifest: Manifest,
@@ -215,10 +203,6 @@ pub struct WorldStore {
     cache: Mutex<Arc<Cache>>,
 }
 
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 fn sealed_mode(entry: &Entry) -> u32 {
     if entry.sha256.is_some() { 0o400 } else { 0o500 }
 }
@@ -277,6 +261,28 @@ impl WorldStore {
         epoch_ms: i64,
         metadata: BTreeMap<String, String>,
     ) -> io::Result<WorldSnapshot> {
+        self.capture(path.as_ref(), epoch_ms, metadata, None, File::sync_all)
+    }
+
+    /// Capture an owned, quiescent fork and record its immutable parent.
+    pub fn snap_fork(&self, fork: &WorldFork, epoch_ms: i64) -> io::Result<WorldSnapshot> {
+        self.capture(
+            fork.path(),
+            epoch_ms,
+            BTreeMap::new(),
+            Some(fork),
+            File::sync_all,
+        )
+    }
+
+    fn capture(
+        &self,
+        path: &Path,
+        epoch_ms: i64,
+        metadata: BTreeMap<String, String>,
+        fork: Option<&WorldFork>,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<WorldSnapshot> {
         self.check_storage()?;
         if metadata.len() > 1024
             || metadata
@@ -287,32 +293,37 @@ impl WorldStore {
         {
             return Err(invalid("excessive snapshot metadata"));
         }
-        let data = cow::directory(path.as_ref(), false)?;
-        // A fork can itself be snapped. Never include the store in its own input.
-        if !path
-            .as_ref()
-            .canonicalize()?
-            .starts_with(self.root.join("forks"))
-        {
-            cow::reject_overlap(path.as_ref(), &self.root)?;
-        }
+        let data = cow::directory(path, false)?;
+        let parent_world_sha256 = if let Some(fork) = fork {
+            let label = path
+                .file_name()
+                .ok_or_else(|| invalid("missing fork label"))?;
+            cow::ensure_owned(&self.forks, label, &fork.stage.dir)?;
+            cow::ensure_owned(&self.forks, label, &data)?;
+            Some(fork.parent)
+        } else {
+            // A path-only capture has no trusted lineage.
+            if !path.canonicalize()?.starts_with(self.root.join("forks")) {
+                cow::reject_overlap(path, &self.root)?;
+            }
+            None
+        };
         let (entries, stamps) = inventory(&data, &Cache::new(), &OpenFiles::current()?)?;
+        let manifest = Manifest {
+            format: 1,
+            epoch_ms,
+            metadata,
+            parent_world_sha256,
+            entries,
+        };
+        let mut stage = cow::Stage::new(&self.snapshots)?;
         let image = Image {
+            id: manifest.write(&stage.dir)?,
             data,
             stamps: Arc::new(stamps),
-            manifest: Manifest {
-                format: 1,
-                epoch_ms,
-                metadata,
-                entries,
-            },
+            manifest,
         };
-        let bytes = serde_json::to_vec(&image.manifest)?;
-        if bytes.len() as u64 > MANIFEST_LIMIT {
-            return Err(invalid("manifest too large"));
-        }
-        let digest = digest(&bytes);
-        let mut stage = cow::Stage::new(&self.snapshots)?;
+        let digest = image.id.to_string();
         let tree = cow::mkdir(&stage.dir, "data".as_ref())?;
         assemble(&tree, image.layout(), true)?;
         let stamps = verify(&tree, &image.manifest, &Cache::new())?;
@@ -321,12 +332,9 @@ impl WorldStore {
         {
             return Err(invalid("source changed during capture"));
         }
-        let mut manifest = cow::create_file(&stage.dir, "manifest.json".as_ref())?;
-        manifest.write_all(&bytes)?;
-        cow::set_mode(&manifest, 0o400)?;
         cow::set_mode(&stage.dir, 0o500)?;
         self.check_storage()?;
-        match stage.publish(format!("{digest}.simworld").as_ref()) {
+        match stage.publish_snapshot(format!("{digest}.simworld").as_ref(), sync_parent) {
             Ok(()) => {
                 *self
                     .cache
@@ -350,34 +358,28 @@ impl WorldStore {
 
     pub(crate) fn image(&self, id: &str) -> io::Result<Image> {
         self.check_storage()?;
-        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid("expected a SHA-256 digest"));
-        }
+        let id = id
+            .parse::<Sha256Digest>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let dir = cow::subdir(&self.snapshots, format!("{id}.simworld").as_ref())?;
-        let file = cow::regular(&dir, "manifest.json".as_ref())?;
+        // A racing publisher may still be syncing this immutable entry, or its
+        // sync may have failed. Establish durability before reporting success.
+        self.snapshots.sync_all()?;
         let data = cow::subdir(&dir, "data".as_ref())?;
         if dir.metadata()?.mode() & 0o7777 != 0o500
             || data.metadata()?.mode() & 0o7777 != 0o500
-            || file.metadata()?.mode() & 0o7777 != 0o400
-            || cow::names(&dir)?.len() != 2
+            || cow::names(&dir)?.len() != 3
         {
             return Err(invalid("unsealed snapshot"));
         }
-        let mut bytes = Vec::new();
-        file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MANIFEST_LIMIT || digest(&bytes) != id {
-            return Err(invalid("invalid snapshot digest"));
-        }
-        let manifest: Manifest = serde_json::from_slice(&bytes)?;
-        if manifest.format != 1 {
-            return Err(invalid("unknown world format"));
-        }
+        let manifest = Manifest::read(&dir, id)?;
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *cache = Arc::new(verify(&data, &manifest, &cache)?);
         Ok(Image {
+            id,
             data,
             manifest,
             stamps: Arc::clone(&cache),
@@ -386,29 +388,18 @@ impl WorldStore {
 
     pub fn fork_world(&self, parent_digest: &str, label: &str) -> io::Result<WorldFork> {
         let image = self.image(parent_digest)?;
-        self.branch(
-            parent_digest,
-            label,
-            image.manifest.epoch_ms,
-            image.layout(),
-        )
+        self.branch(&image, label, image.layout())
     }
 
     pub(crate) fn branch(
         &self,
-        id: &str,
+        source: &Image,
         label: &str,
-        epoch_ms: i64,
         layout: Layout<'_>,
     ) -> io::Result<WorldFork> {
-        if label.len() > 128
-            || !label.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !label
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
-            return Err(invalid("expected a single safe fork label"));
-        }
+        let label =
+            SafeSegment::new(label).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let label = label.as_str();
         self.check_storage()?;
         let mut stage = cow::Stage::new(&self.forks)?;
         assemble(&stage.dir, layout, false)?;
@@ -417,8 +408,9 @@ impl WorldStore {
         Ok(WorldFork {
             path: self.root.join("forks").join(label),
             stage,
-            parent_digest: id.into(),
-            epoch_ms,
+            parent_digest: source.id.to_string(),
+            parent: source.id,
+            epoch_ms: source.manifest.epoch_ms,
         })
     }
 }
@@ -450,4 +442,36 @@ fn assemble(root: &File, layout: Layout<'_>, seal: bool) -> io::Result<()> {
         cow::set_mode(&cow::descend(root, &path)?, mode)?;
     }
     cow::set_mode(root, if seal { 0o500 } else { 0o700 })
+}
+
+#[test]
+fn failed_publisher_cannot_retract_a_snapshot_accepted_by_a_peer() {
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let app = tmp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("payload"), b"original").unwrap();
+    let publisher = WorldStore::open(&root).unwrap();
+    let peer = WorldStore::open(&root).unwrap();
+    let mut accepted = None;
+    // Interleave deterministically after the no-replace rename and before
+    // the first publisher learns its directory sync failed.
+    let error = publisher
+        .capture(&app, 12, BTreeMap::new(), None, |_| {
+            accepted = Some(peer.snap_dir(&app, 12)?);
+            Err(io::ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+    assert!(error.get_ref().unwrap().is::<cow::DurabilityUnconfirmed>());
+    let snapshot = accepted.unwrap();
+    assert_eq!(peer.inspect(&snapshot.digest).unwrap(), snapshot.manifest);
+    let fork = publisher.fork_world(&snapshot.digest, "retry").unwrap();
+    assert_eq!(fs::read(fork.path().join("payload")).unwrap(), b"original");
+    fork.cleanup().unwrap();
+    let dir = root.join(format!("snapshots/{}.simworld", snapshot.digest));
+    for path in [dir.join("data"), dir] {
+        cow::set_mode(&File::open(path).unwrap(), 0o700).unwrap();
+    }
 }

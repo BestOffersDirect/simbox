@@ -3,20 +3,26 @@
 //! The caller must still exclude concurrent opens and mutations during capture.
 use std::{collections::HashSet, fs, io};
 
-use nix::sys::{
-    resource::{Resource, getrlimit},
-    stat::fstat,
-};
-
-use crate::invalid;
+use nix::sys::stat::fstat;
 
 #[derive(Default)]
 pub(crate) struct OpenFiles(HashSet<(nix::libc::dev_t, nix::libc::ino_t)>);
 
 impl OpenFiles {
     pub fn current() -> io::Result<Self> {
+        // A lowered RLIMIT_NOFILE does not close higher descriptors. Without
+        // a complete OS listing we cannot safely open and close any source.
+        Self::from_listing(fs::read_dir("/proc/self/fd").or_else(|_| fs::read_dir("/dev/fd")))
+    }
+
+    fn from_listing(listing: io::Result<fs::ReadDir>) -> io::Result<Self> {
         let mut files = Self::default();
-        let mut inspect = |fd| -> io::Result<()> {
+        for entry in listing? {
+            let fd = entry?
+                .file_name()
+                .to_string_lossy()
+                .parse()
+                .map_err(|_| io::Error::other("invalid file descriptor listing"))?;
             // fstat takes a descriptor number without taking ownership. Another
             // thread may close its own descriptor between enumeration and fstat.
             match fstat(fd) {
@@ -25,24 +31,6 @@ impl OpenFiles {
                 }
                 Err(nix::errno::Errno::EBADF) => (),
                 Err(e) => return Err(e.into()),
-            }
-            Ok(())
-        };
-        if let Ok(entries) = fs::read_dir("/dev/fd").or_else(|_| fs::read_dir("/proc/self/fd")) {
-            for entry in entries {
-                let name = entry?.file_name();
-                if let Ok(fd) = name.to_string_lossy().parse() {
-                    inspect(fd)?;
-                }
-            }
-        } else {
-            // Minimal containers may have neither procfs nor fdescfs.
-            let (limit, _) = getrlimit(Resource::RLIMIT_NOFILE)?;
-            if limit > 1_048_576 {
-                return Err(invalid("descriptor limit too high to check safely"));
-            }
-            for fd in 0..limit as i32 {
-                inspect(fd)?;
             }
         }
         Ok(files)
@@ -57,4 +45,12 @@ impl OpenFiles {
         }
         Ok(())
     }
+}
+
+#[test]
+fn incomplete_listing_cannot_authorize_capture() {
+    assert!(OpenFiles::from_listing(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("unknown"), b"").unwrap();
+    assert!(OpenFiles::from_listing(fs::read_dir(tmp.path())).is_err());
 }

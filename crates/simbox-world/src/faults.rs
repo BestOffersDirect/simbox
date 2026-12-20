@@ -10,7 +10,7 @@ use hyper::{Request, Response, body::Bytes};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use simbox_kernel::Sha256Digest;
 use tokio::sync::watch;
 
 use crate::{
@@ -237,7 +237,7 @@ impl FaultControl {
 
     pub fn timeline_digest(&self) -> io::Result<String> {
         let bytes = serde_json::to_vec(&self.events_after(0))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(Sha256Digest::of(&bytes).to_string())
     }
 
     pub fn start_recording(&self) -> io::Result<()> {

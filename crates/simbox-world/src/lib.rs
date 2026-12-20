@@ -11,6 +11,7 @@ pub mod cow;
 pub mod crash;
 pub mod fault_proxy;
 mod faults;
+mod manifest;
 mod open_files;
 pub mod world;
 

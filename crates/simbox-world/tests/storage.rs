@@ -227,3 +227,91 @@ fn reject_replaced_store_and_oversized_sparse_file_without_staging() {
     assert!(names(&root.join("hidden")).is_empty());
     assert_eq!(names(&app), ["sparse"]);
 }
+
+#[test]
+fn kernel_manifest_pins_content_clock_and_fork_lineage() {
+    use simbox_kernel::{
+        Sha256Digest,
+        manifest::{ArchiveLimits, Manifest},
+    };
+
+    let tmp = common::Fixture::new();
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("empty")).unwrap();
+    fs::write(app.join("data.db"), b"original").unwrap();
+    let root_snapshot = store
+        .snap_with_metadata(&app, 7, [("user".into(), "demo".into())].into())
+        .unwrap();
+    let fork = store.fork_world(&root_snapshot.digest, "retry-1").unwrap();
+    let child = store.snap_fork(&fork, 8).unwrap();
+    let parent = root_snapshot.digest.parse::<Sha256Digest>().unwrap();
+    let limits = ArchiveLimits {
+        max_members: 2,
+        max_bytes: 4096,
+    };
+    for (snapshot, lineage) in [(&root_snapshot, None), (&child, Some(parent))] {
+        let dir = root.join(format!("snapshots/{}.simworld", snapshot.digest));
+        let bytes = fs::read(dir.join("manifest.json")).unwrap();
+        let manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest.canonical_bytes(limits).unwrap(), bytes);
+        assert_eq!(
+            manifest.digest(limits).unwrap().to_string(),
+            snapshot.digest
+        );
+        let Manifest::World {
+            parent_world_sha256,
+            files,
+            ..
+        } = manifest
+        else {
+            panic!("expected simworld.v1");
+        };
+        assert_eq!(parent_world_sha256, lineage);
+        assert_eq!(files.len(), 2);
+        for file in files {
+            let data = fs::read(dir.join(file.path.as_str())).unwrap();
+            assert_eq!(data.len() as u64, file.bytes);
+            assert_eq!(Sha256Digest::of(&data), file.sha256);
+        }
+        assert_eq!(store.inspect(&snapshot.digest).unwrap(), snapshot.manifest);
+    }
+    let next = store.fork_world(&child.digest, "retry-2").unwrap();
+    assert!(next.path().join("empty").is_dir());
+    assert_eq!(next.epoch_ms, 8);
+    next.cleanup().unwrap();
+    let meta = root.join(format!("snapshots/{}.simworld/metadata.json", child.digest));
+    let mut changed = child.manifest.clone();
+    changed.epoch_ms += 1;
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&meta, serde_json::to_vec(&changed).unwrap()).unwrap();
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(store.inspect(&child.digest).is_err());
+    assert!(store.inspect(&root_snapshot.digest).is_ok());
+    fork.cleanup().unwrap();
+}
+
+#[test]
+fn kernel_rejects_noncanonical_paths_labels_and_digests_before_publication() {
+    let tmp = common::Fixture::new();
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("bad..name")).unwrap();
+    assert!(store.snap_dir(&app, 0).is_err());
+    assert!(names(&root.join("snapshots")).is_empty());
+    fs::rename(app.join("bad..name"), app.join("good.name")).unwrap();
+    let snapshot = store.snap_dir(&app, 0).unwrap();
+    let err = store
+        .inspect(&snapshot.digest.to_ascii_uppercase())
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(store.fork_world(&snapshot.digest, "bad..label").is_err());
+    assert!(names(&root.join("forks")).is_empty());
+    let fork = store.fork_world(&snapshot.digest, "good.label").unwrap();
+    fs::rename(fork.path(), tmp.path().join("moved")).unwrap();
+    fs::create_dir(fork.path()).unwrap();
+    assert!(store.snap_fork(&fork, 1).is_err());
+    assert_eq!(names(&root.join("snapshots")).len(), 1);
+}

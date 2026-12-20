@@ -14,6 +14,7 @@ use std::{
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
+use simbox_kernel::Sha256Digest;
 
 use crate::{invalid, open_files::OpenFiles};
 
@@ -28,6 +29,27 @@ const DIR: OFlags = READ.union(OFlags::DIRECTORY);
 pub enum CloneMethod {
     Reflink,
     Copy,
+}
+
+/// The destination was installed, but the containing directory failed to sync.
+/// Callers can inspect `io::Error::get_ref` for this type before retrying.
+#[derive(Debug)]
+pub struct DurabilityUnconfirmed(pub io::Error);
+
+impl std::fmt::Display for DurabilityUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "destination installed, parent sync failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for DurabilityUnconfirmed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn unconfirmed(error: io::Error) -> io::Error {
+    io::Error::other(DurabilityUnconfirmed(error))
 }
 
 pub(crate) fn directory(path: &Path, create: bool) -> io::Result<File> {
@@ -46,19 +68,31 @@ pub(crate) fn directory(path: &Path, create: bool) -> io::Result<File> {
         match part {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(name) => {
-                if create {
-                    match fs::mkdirat(&dir, name, Mode::RWXU) {
-                        Ok(()) => dir.sync_all()?,
-                        Err(rustix::io::Errno::EXIST) => (),
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                dir = subdir(&dir, name)?;
+                dir = if create {
+                    create_or_open(&dir, name, File::sync_all)?
+                } else {
+                    subdir(&dir, name)?
+                };
             }
             _ => return Err(invalid("use a path without parent components")),
         }
     }
     Ok(dir)
+}
+
+fn create_or_open(
+    parent: &File,
+    name: &OsStr,
+    sync_parent: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<File> {
+    match fs::mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+        Err(e) => return Err(e.into()),
+    }
+    let child = subdir(parent, name)?;
+    // An earlier mkdir may have succeeded before its sync failed.
+    sync_parent(parent)?;
+    Ok(child)
 }
 
 pub(crate) fn subdir(dir: &File, name: &OsStr) -> io::Result<File> {
@@ -142,27 +176,63 @@ pub(crate) fn ensure_owned(parent: &File, name: &OsStr, file: &File) -> io::Resu
     Ok(())
 }
 
-// Keep a handle to the original inode. Cleanup never follows a path supplied by
-// the caller or a symlink created by an app running inside a fork.
-fn remove_contents(dir: &File, depth: usize) -> io::Result<()> {
-    if depth > 260 {
-        return Err(invalid("cleanup tree too deep"));
-    }
-    dir.set_permissions(Permissions::from_mode(0o700))?;
-    for name in names(dir)? {
-        if kind(dir, &name)? == FileType::Directory {
-            let child = subdir(dir, &name)?;
-            if child.metadata()?.dev() != dir.metadata()?.dev() {
-                return Err(invalid("refusing to clean another filesystem"));
+// A writable fork can outgrow the capture limits. Stream files in small batches,
+// rescanning after mutations since directory offsets can change on deletion.
+fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
+    loop {
+        let mut removed = 0;
+        for entry in fs::Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
             }
-            remove_contents(&child, depth + 1)?;
-            ensure_owned(dir, &name, &child)?;
-            fs::unlinkat(dir, &name, AtFlags::REMOVEDIR)?;
-        } else {
-            fs::unlinkat(dir, &name, AtFlags::empty())?;
+            let name = OsStr::from_bytes(name);
+            if kind(dir, name)? == FileType::Directory {
+                return Ok(Some(name.to_owned()));
+            }
+            fs::unlinkat(dir, name, AtFlags::empty())?;
+            removed += 1;
+            if removed == 256 {
+                break;
+            }
+        }
+        if removed == 0 {
+            return Ok(None);
         }
     }
-    Ok(())
+}
+
+fn remove_contents(root: &File) -> io::Result<()> {
+    let device = root.metadata()?.dev();
+    let mut dir = root.try_clone()?;
+    let mut ancestors = Vec::new();
+    dir.set_permissions(Permissions::from_mode(0o700))?;
+    loop {
+        if let Some(name) = drain_files(&dir)? {
+            let child = subdir(&dir, &name)?;
+            if child.metadata()?.dev() != device {
+                return Err(invalid("refusing to clean another filesystem"));
+            }
+            ancestors.push((dir.metadata()?.ino(), name));
+            child.set_permissions(Permissions::from_mode(0o700))?;
+            dir = child;
+            continue;
+        }
+        let Some((inode, name)) = ancestors.pop() else {
+            return Ok(());
+        };
+        // Avoid holding a descriptor per level. Check both sides of the link
+        // before using a reopened parent, in case the child was moved.
+        let parent = subdir(&dir, OsStr::new(".."))?;
+        let meta = parent.metadata()?;
+        if meta.dev() != device || meta.ino() != inode {
+            return Err(invalid("cleanup parent replaced"));
+        }
+        ensure_owned(&parent, &name, &dir)?;
+        fs::unlinkat(&parent, &name, AtFlags::REMOVEDIR)?;
+        dir = parent;
+    }
 }
 
 pub(crate) struct Stage {
@@ -185,6 +255,26 @@ impl Stage {
         })
     }
 
+    fn install(&mut self, name: &OsStr) -> io::Result<()> {
+        self.dir.sync_all()?;
+        ensure_owned(&self.parent, &self.name, &self.dir)?;
+        publish(&self.parent, &self.name, &self.parent, name, true)?;
+        self.name = name.into();
+        Ok(())
+    }
+
+    pub fn publish_snapshot(
+        &mut self,
+        name: &OsStr,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.install(name)?;
+        // A concurrent reader can already hold this immutable snapshot. Never
+        // roll it back. Every lookup independently syncs the parent directory.
+        self.remove = false;
+        sync_parent(&self.parent).map_err(unconfirmed)
+    }
+
     pub fn publish(&mut self, name: &OsStr) -> io::Result<()> {
         self.publish_with(name, File::sync_all)
     }
@@ -194,10 +284,7 @@ impl Stage {
         name: &OsStr,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.dir.sync_all()?;
-        ensure_owned(&self.parent, &self.name, &self.dir)?;
-        publish(&self.parent, &self.name, &self.parent, name, true)?;
-        self.name = name.into();
+        self.install(name)?;
         // Keep cleanup armed across parent fsync. A failed publish must not
         // leave an inaccessible fork behind under the requested label.
         sync_parent(&self.parent)?;
@@ -207,7 +294,7 @@ impl Stage {
 
     pub fn cleanup(&mut self) -> io::Result<()> {
         ensure_owned(&self.parent, &self.name, &self.dir)?;
-        remove_contents(&self.dir, 0)?;
+        remove_contents(&self.dir)?;
         ensure_owned(&self.parent, &self.name, &self.dir)?;
         fs::unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR)?;
         self.remove = false;
@@ -284,11 +371,20 @@ fn split(path: &Path) -> io::Result<(File, &OsStr)> {
 }
 
 /// Atomically publish a new, independent inode. Existing destinations are errors.
+/// A [DurabilityUnconfirmed] error leaves the installed file in place.
 pub fn clone_file_cow(source: impl AsRef<Path>, dest: impl AsRef<Path>) -> io::Result<CloneMethod> {
-    let (src_dir, src_name) = split(source.as_ref())?;
+    clone_file_with(source.as_ref(), dest.as_ref(), File::sync_all)
+}
+
+fn clone_file_with(
+    source: &Path,
+    dest: &Path,
+    sync_parent: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<CloneMethod> {
+    let (src_dir, src_name) = split(source)?;
     let src = open_source(&src_dir, src_name, &OpenFiles::current()?)?;
     let prior = src.metadata()?;
-    let (parent, name) = split(dest.as_ref())?;
+    let (parent, name) = split(dest)?;
     let stage = Stage::new(&parent)?;
     let tmp = OsStr::new("data");
     let (out, method) = clone_into(&src, &stage.dir, tmp, true)?;
@@ -303,7 +399,7 @@ pub fn clone_file_cow(source: impl AsRef<Path>, dest: impl AsRef<Path>) -> io::R
     stage.dir.sync_all()?;
     ensure_owned(&stage.dir, tmp, &out)?;
     publish(&stage.dir, tmp, &parent, name, false)?;
-    parent.sync_all()?;
+    sync_parent(&parent).map_err(unconfirmed)?;
     Ok(method)
 }
 
@@ -316,7 +412,7 @@ pub(crate) fn reject_overlap(a: &Path, b: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn hash(file: &File) -> io::Result<String> {
+pub(crate) fn hash(file: &File) -> io::Result<Sha256Digest> {
     let mut hasher = Sha256::new();
     let mut bytes = [0; 64 * 1024];
     let mut reader = file.take(file.metadata()?.len().saturating_add(1));
@@ -327,7 +423,7 @@ pub(crate) fn hash(file: &File) -> io::Result<String> {
         }
         hasher.update(&bytes[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
 pub(crate) fn descend(root: &File, relative: &Path) -> io::Result<File> {
@@ -405,6 +501,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn creation_retries_sync_even_when_the_directory_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = directory(tmp.path(), false).unwrap();
+        let name = OsStr::new("store");
+        for _ in 0..2 {
+            let error = create_or_open(&parent, name, |_| Err(io::ErrorKind::StorageFull.into()))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            assert!(tmp.path().join(name).is_dir());
+        }
+        let child = create_or_open(&parent, name, File::sync_all).unwrap();
+        ensure_owned(&parent, name, &child).unwrap();
+    }
+
+    #[test]
     fn failed_parent_sync_removes_only_the_just_published_stage() {
         let tmp = tempfile::tempdir().unwrap();
         let parent = directory(tmp.path(), false).unwrap();
@@ -435,5 +546,27 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("copy")).unwrap(), b"prior");
         out.set_len(1).unwrap();
         assert_eq!(src.metadata().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn failed_file_sync_reports_an_installed_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("copy");
+        std::fs::write(&src, b"original").unwrap();
+        let error =
+            clone_file_with(&src, &dst, |_| Err(io::ErrorKind::StorageFull.into())).unwrap_err();
+        let failure = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<DurabilityUnconfirmed>()
+            .unwrap();
+        assert_eq!(failure.0.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        assert_eq!(
+            clone_file_cow(&src, &dst).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }

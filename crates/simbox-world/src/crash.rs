@@ -134,7 +134,7 @@ impl<'a> CrashPlan<'a> {
                         || lookup(&plan.before, parent).is_some_and(|e| e.sha256.is_none())
                 })
             {
-                let temp = path.with_file_name(format!(".simbox-{:016x}.tmp", rng.random::<u64>()));
+                let temp = path.with_file_name(format!("simbox-{:016x}.tmp", rng.random::<u64>()));
                 if lookup(&plan.before, &temp).is_none() && lookup(&plan.after, &temp).is_none() {
                     plan.prefixes.push(CrashPrefix::PendingRename {
                         path: path.clone(),
@@ -172,15 +172,15 @@ impl<'a> CrashPlan<'a> {
             .ok_or_else(|| invalid("unknown prefix"))?;
         let mut before = self.before.layout();
         let mut after = self.after.layout();
-        let (layout, source, id) = match prefix {
-            CrashPrefix::Before => (before, &self.before, &self.before_id),
-            CrashPrefix::After => (after, &self.after, &self.after_id),
+        let (layout, source) = match prefix {
+            CrashPrefix::Before => (before, &self.before),
+            CrashPrefix::After => (after, &self.after),
             CrashPrefix::PendingRename { path, temp } => {
                 let file = after
                     .remove(path)
                     .ok_or_else(|| invalid("missing replacement"))?;
                 before.insert(temp.clone(), file);
-                (before, &self.before, &self.before_id)
+                (before, &self.before)
             }
             CrashPrefix::Wal { path, bytes } => {
                 let wal = after.get_mut(path).ok_or_else(|| invalid("missing WAL"))?;
@@ -191,7 +191,7 @@ impl<'a> CrashPlan<'a> {
                     .ok_or_else(|| invalid("missing WAL suffix"))?;
                 let shm = format!("{db}-shm");
                 after.remove(Path::new(&shm));
-                (after, &self.after, &self.after_id)
+                (after, &self.after)
             }
             CrashPrefix::Upgrade { completed } => {
                 let applied: BTreeSet<_> = self.groups.iter().take(*completed).collect();
@@ -201,11 +201,10 @@ impl<'a> CrashPlan<'a> {
                         .into_iter()
                         .filter(|(p, _)| applied.contains(&group(p))),
                 );
-                (before, &self.before, &self.before_id)
+                (before, &self.before)
             }
         };
-        self.store
-            .branch(id, label, source.manifest.epoch_ms, layout)
+        self.store.branch(source, label, layout)
     }
 }
 
