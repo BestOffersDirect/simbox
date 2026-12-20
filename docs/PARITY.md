@@ -10,6 +10,19 @@ Not every backend has the same technical capabilities—or the same legal and li
 
 ---
 
+## Native verification in 0.2.0
+
+| Distribution | Hosts | Commands |
+| --- | --- | --- |
+| Platform wheel in an isolated Python 3.12+ environment | Linux x86-64 with a compatible manylinux tag, macOS x86-64 and arm64 | Native verification and the existing Python commands through `simbox` |
+| Standalone binary | Linux x86-64, macOS x86-64 and arm64 | Native verification without Python |
+| Universal wheel or setuptools source install | Python 3.12+ | Python commands only |
+| CPU and GPU container images | Linux amd64 and arm64 | Python console and CLI via `simbox`, native verification via `simbox-v2` |
+
+The [native workflow](../crates/simbox-cli/README.md) captures quiescent directories, including SQLite sidecars. Pause writers before capture. Forks use independent files, with a verified copy when cloning is unavailable. Fault injection covers HTTP traffic sent through the loopback proxy. The caller must check the actual database commit separately. Trusted commands run with the caller's host privileges.
+
+The [release scenario](../crates/simbox-cli/tests/release-e2e.sh) exercises a lost reply, a duplicate refund, a minimized replay and an idempotent retry. These tests cover local files and HTTP. Device capture, live process memory and coordinated multi-device recovery remain outside this workflow.
+
 ## Backend Status Overview
 
 | Backend ID | Engine or host toolchain | Verification evidence | Provenance class |

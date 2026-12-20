@@ -25,7 +25,13 @@ Simbox handles scheduling, device lifecycle and evidence. [x86sim](https://githu
 
 ## Install
 
-Run the following from the root of your Simbox checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12 or newer.
+Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.12 or newer. On supported Linux x86-64 and macOS Intel or Apple Silicon hosts, the platform wheel includes both the Python commands and [native snapshot and verification tools](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md).
+
+```bash
+uv tool install simbox==0.2.0
+```
+
+The [standalone binaries](https://github.com/anshpay/simbox/releases/tag/v0.2.0) provide native verification without Python. The universal wheel and this install from a checkout provide only the Python commands.
 
 ```bash
 uv tool install .

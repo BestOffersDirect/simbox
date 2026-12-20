@@ -204,3 +204,32 @@ jobs:
             jq -e --arg name "${file##*/}" --arg hash "$digest" \
               'any(.urls[]; .filename == $name and .digests.sha256 == $hash)' published.json
           done
+
+  verify-install:
+    needs: publish-pypi
+    if: ${{ !startsWith(github.ref_name, 'v0.1.') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+          digest-mismatch: error
+      - name: Verify public wheel selection and replay the expense scenario
+        run: bash .github/scripts/v2-install.sh dist pypi

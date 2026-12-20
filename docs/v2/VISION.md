@@ -4,7 +4,7 @@ An expense app sends a receipt. The server commits it. The connection drops befo
 
 Simbox aims to let a person or an agent save that moment, fork it, change one condition and compare outcomes. The same workflow should work for a mobile client, a backend service or both. Think Git for application state with deterministic fault injection inspired by Antithesis.
 
-**Status.** Slice 0 provides the Rust workspace, a help/version preview, a seeded network simulation and the release machinery. The operations below describe the target experience. [Milestone gates](ROADMAP.md) define when we can claim each capability. The [Python CLI](../commands.md) remains the supported entry point during bootstrap.
+**Status.** The [0.2.0 CLI](../../crates/simbox-cli/README.md) works with quiescent directories, cooperating clients and a loopback HTTP proxy. Use the [Python CLI](../commands.md) for existing device workflows. The [capability matrix](../PARITY.md) lists platform coverage and the [roadmap](ROADMAP.md) tracks the remaining driver and coordination work.
 
 ## Seven verbs, one experiment
 

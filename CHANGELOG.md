@@ -5,6 +5,18 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- Capture a paused application directory with `snap` and create independent writable copies with `fork`. Use `chaos` to drop a loopback HTTP reply after the server responds, then check the database to see what committed.
+- Compare SQLite, structured files and HTTP mutations with `diff` and `equiv`. Check pinned assertions with `verify --world`, minimize a failing trace with `shrink` and locate a regression in a snapshot history with `bisect`.
+- Run the [native commands and 13 local MCP tools](crates/simbox-cli/README.md) on x86-64 Linux and Intel or Apple Silicon macOS. Only give trusted clients access to command execution. Child processes retain the caller's privileges.
+
+### Installation
+
+The platform wheels combine the native CLI with the existing Python commands, including `verify --spec simbox.toml`. The standalone downloads run native commands without Python. The universal wheel and source install provide the Python commands only. See [platform coverage](docs/PARITY.md#native-verification-in-020).
+
 ## [0.1.7] - 2026-12-19
 
 ### Added
@@ -136,6 +148,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.7...v0.2.0
 [0.1.7]: https://github.com/anshpay/simbox/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/anshpay/simbox/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/anshpay/simbox/compare/v0.1.2...v0.1.5

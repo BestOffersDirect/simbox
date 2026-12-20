@@ -42,8 +42,8 @@ The models should agree on stable identity, generation fencing, parent immutabil
 
 ## Python migration
 
-The [Python DAG](../../ARCHITECTURE.md) stays intact. The repository root still builds the stdlib-only setuptools distribution. Keep its lazy CLI, package data, exit codes and JSON contracts. During bootstrap install the native preview separately. The containers expose it as `simbox-v2` and continue to start the Python console.
+The [Python DAG](../../ARCHITECTURE.md) stays intact. The repository root still builds the stdlib-only setuptools distribution. Keep its lazy CLI, package data, exit codes and JSON contracts. The containers expose native commands as `simbox-v2` and continue to start the Python console.
 
-The [mixed wheel configuration](../../.github/packaging/pyproject.toml) runs in a temporary build tree. Maturin packages the Rust executable, Python modules, type marker, guest scripts and legal files. Once the CLI declares `python-compat`, enable it only for that wheel. Route legacy invocations to the same environment's Python module without recursive PATH lookup. Preserve the old `verify` syntax while routing native specs explicitly. The standalone binary never needs an adjacent interpreter.
+The [mixed wheel configuration](../../.github/packaging/pyproject.toml) runs in a temporary build tree. Maturin packages the Rust executable, Python modules, type marker, guest scripts and legal files. Only that wheel enables `python-compat`. It routes legacy invocations to the same environment's Python module without recursive PATH lookup. The existing `verify --spec simbox.toml` syntax selects Python. Use `verify --world` with a pinned spec for native verification. The standalone binary never needs an adjacent interpreter.
 
 Run the [release checks](RELEASE_PROCESS.md) before promoting a mixed wheel. Remove a Python path only after the replacement passes the existing contract and live tests and the rollback path is known.
