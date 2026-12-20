@@ -23,6 +23,27 @@ The [native workflow](../crates/simbox-cli/README.md) captures quiescent directo
 
 The [release scenario](../crates/simbox-cli/tests/release-e2e.sh) exercises a lost reply, a duplicate refund, a minimized replay and an idempotent retry. These tests cover local files and HTTP. Device capture, live process memory and coordinated multi-device recovery remain outside this workflow.
 
+### World recovery and storage evidence in 0.2.1
+
+In 0.2.1, `simbox-world` adds explicit full-copy fallback (`WorldStore::with_full_copy()`), nonblocking staging recovery (`WorldStore::recover_staging()`) for interrupted captures and forks, EOF checks before publishing buffered clones, and bounded proxy saturation/overflow controls. Interrupted writers leave no partial world or parent mutation after recovery, and identical concurrent SQLite captures converge on one immutable digest.
+
+The [storage measurement test](../crates/simbox-world/README.md#reproduce-the-storage-checks) runs three rounds per policy on fresh stores with a seeded 4 MiB input (ChaCha8 seed 91), verifying distinct inodes, mutating the fork, and comparing exact parent and source bytes after verification and sync. All rows below used the debug profile (`cargo test --workspace --locked` in CI run [50593184225](https://github.com/anshpay/simbox/actions/runs/50593184225) on `2643d2d5920e8552c129897d978aa67dd6012aa0`, unchanged in `crates/simbox-world` at `af3c70e`; and `cargo test --locked -p simbox-world --lib measure_snapshot_and_fork -- --nocapture` locally on Linux `7.3.6-17-omarchy` `x86_64`, `rustc 1.99.1`). Compare only like profiles and hosts.
+
+| Host and filesystem | Policy | Observed snap / fork | Snap µs (rounds 0, 1, 2) | Fork µs (rounds 0, 1, 2) | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| macOS `aarch64` APFS (`macos-latest`) | automatic | Reflink / Reflink | 119952, 104301, 100990 | 3967, 3446, 4115 | [CI job 156111382620](https://github.com/anshpay/simbox/actions/runs/50593184225/job/156111382620) |
+| macOS `aarch64` APFS (`macos-latest`) | forced | Copy / Copy | 113212, 111572, 134834 | 9427, 13270, 6982 | [CI job 156111382620](https://github.com/anshpay/simbox/actions/runs/50593184225/job/156111382620) |
+| macOS `x86_64` APFS (`macos-15-intel`) | automatic | Reflink / Reflink | 431344, 448978, 435825 | 6605, 7795, 6796 | [CI job 156111382708](https://github.com/anshpay/simbox/actions/runs/50593184225/job/156111382708) |
+| macOS `x86_64` APFS (`macos-15-intel`) | forced | Copy / Copy | 459663, 465171, 449646 | 17668, 16411, 15940 | [CI job 156111382708](https://github.com/anshpay/simbox/actions/runs/50593184225/job/156111382708) |
+| Linux `x86_64` Btrfs (local host) | automatic | Reflink / Reflink | 218110, 224167, 219697 | 2493, 2465, 2627 | Local Linux `7.3.6-17-omarchy`, `rustc 1.99.1` |
+| Linux `x86_64` Btrfs (local host) | forced | Copy / Copy | 221028, 216816, 219915 | 8539, 6453, 6662 | Local Linux `7.3.6-17-omarchy`, `rustc 1.99.1` |
+| Linux `x86_64` ext (`ubuntu-latest`) | automatic | Copy / Copy | 126359, 132204, 136247 | 13030, 9321, 6974 | [CI job 156111382659](https://github.com/anshpay/simbox/actions/runs/50593184225/job/156111382659) |
+| Linux `x86_64` ext (`ubuntu-latest`) | forced | Copy / Copy | 127226, 119352, 134739 | 12282, 10835, 8301 | [CI job 156111382659](https://github.com/anshpay/simbox/actions/runs/50593184225/job/156111382659) |
+| Linux `x86_64` tmpfs (local host) | automatic | Copy / Copy | 221302, 211006, 211068 | 2970, 2518, 2471 | Local Linux `7.3.6-17-omarchy`, `rustc 1.99.1` |
+| Linux `x86_64` tmpfs (local host) | forced | Copy / Copy | 211522, 211330, 214990 | 2497, 2437, 2617 | Local Linux `7.3.6-17-omarchy`, `rustc 1.99.1` |
+
+Recovery assumes a dedicated local store and covers process interruption (`SIGKILL` after 17 synced bytes) and disk-full write failures (`/dev/full` on Linux, injected `ENOSPC` on macOS), not hardware power loss. The offline-expense app example (`0.2.2`), native Android/`x86sim`/`mac-native` world drivers (`0.3.0`), and multi-participant worlds, Verus/Anneal proof work, and QEMU `icount`/`rr` time travel (`0.4.0`) remain unshipped on the [v2 roadmap](v2/ROADMAP.md).
+
 ## Backend Status Overview
 
 | Backend ID | Engine or host toolchain | Verification evidence | Provenance class |
