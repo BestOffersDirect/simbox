@@ -1,1 +1,40 @@
-//! Semantic comparison, replay and counterexample reduction.
+#![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Verification of quiescent local directory snapshots. No VM or daemon required.
+pub mod bisect;
+mod config;
+pub mod diff;
+pub mod equiv;
+mod http;
+mod json;
+pub mod oracle;
+mod runner;
+pub mod shrink;
+pub mod spec;
+mod sqlite;
+mod world;
+
+pub use json::parse_json;
+pub use world::{file_sha256, read_json, world_sha256};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("cannot {0}: {1}")]
+    World(&'static str, #[source] std::io::Error),
+    #[error("SQLite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("command failed: {0}")]
+    Command(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}
+
+pub mod session;

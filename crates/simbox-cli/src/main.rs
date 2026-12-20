@@ -1,19 +1,4 @@
-use std::{env, process::ExitCode};
-
-fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    let first = args.next().unwrap_or_else(|| "--help".into());
-    match (first.to_str(), args.next()) {
-        (Some("--version" | "-V"), None) => println!("{}", simbox_cli::VERSION),
-        (Some("--help" | "-h"), None) => {
-            println!(
-                "Simbox native preview\n\nUsage: simbox [--help | --version]\n\nUse the Python distribution for existing commands."
-            );
-        }
-        _ => {
-            eprintln!("Unknown arguments. Try simbox --help.");
-            return ExitCode::from(2);
-        }
-    }
-    ExitCode::SUCCESS
+#![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn main() -> std::process::ExitCode {
+    simbox_cli::run("simbox-v2")
 }
