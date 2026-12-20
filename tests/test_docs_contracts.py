@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shlex
 from pathlib import Path
 
 import pytest
+from _native_cli_helpers import (
+    NATIVE_VERBS,
+    NATIVE_VERIFY_FLAGS,
+    build_native_parser,
+    extract_mcp_tool_names_from_rust,
+    extract_native_dispatch_from_rust,
+    is_native_simbox_argv,
+    parse_simbox_argv,
+)
 
 from simbox.cli import build_parser, main
 from simbox.fabric.models import (
@@ -23,8 +33,9 @@ ARCHITECTURE_PATH = REPO_ROOT / "ARCHITECTURE.md"
 README_PATH = REPO_ROOT / "README.md"
 ROADMAP_PATH = REPO_ROOT / "ROADMAP.md"
 PARITY_PATH = REPO_ROOT / "docs" / "PARITY.md"
+BUILDING_APPS_PATH = REPO_ROOT / "docs" / "building-apps.md"
 
-_DOC_PATHS: tuple[Path, ...] = (README_PATH, PARITY_PATH, ROADMAP_PATH)
+_DOC_PATHS: tuple[Path, ...] = (README_PATH, PARITY_PATH, ROADMAP_PATH, BUILDING_APPS_PATH)
 
 _FENCED_BLOCK_RE = re.compile(
     r"^```(?P<lang>[A-Za-z0-9_-]*)[ \t]*\n(?P<body>.*?)^```[ \t]*$",
@@ -153,6 +164,7 @@ class TestDocsContracts:
 
     def test_shell_commands_parse_with_build_parser(self) -> None:
         parser = build_parser()
+        native_parser = build_native_parser()
         top_choices = _subparser_choices(parser)
         assert {"fabric", "up", "down"} <= set(top_choices)
         fabric_choices = _subparser_choices(top_choices["fabric"])
@@ -176,11 +188,14 @@ class TestDocsContracts:
                             f"Registered choices: {sorted(artifact_choices)}"
                         )
                 try:
-                    parsed = parser.parse_args(argv[1:])
+                    parsed = parse_simbox_argv(
+                        argv[1:],
+                        python_parser=parser,
+                        native_parser=native_parser,
+                    )
                 except SystemExit as exc:
                     pytest.fail(
-                        f"CLI command in {doc_path.name} failed build_parser(): {cmd!r} "
-                        f"(exit={exc.code})"
+                        f"CLI command in {doc_path.name} failed parser: {cmd!r} (exit={exc.code})"
                     )
                 assert parsed.command == argv[1]
                 if parsed.command in {"fabric", "up", "down"}:
@@ -201,23 +216,29 @@ class TestDocsContracts:
 
     def test_readme_inline_commands_parse(self) -> None:
         parser = build_parser()
+        native_parser = build_native_parser()
         text = _FENCED_BLOCK_RE.sub("", README_PATH.read_text(encoding="utf-8"))
         for snippet in _INLINE_CODE_RE.findall(text):
             if not snippet.startswith("simbox "):
                 continue
             args = shlex.split(snippet)[1:]
-            # Headings and credits also name command groups, e.g. "simbox native".
-            group = parser
-            for arg in args:
-                child = _subparser_choices(group).get(arg)
-                if child is None:
-                    break
-                group = child
-            else:
-                if _subparser_choices(group):
-                    continue
+            if not is_native_simbox_argv(args):
+                # Headings and credits also name command groups, e.g. "simbox native".
+                group = parser
+                for arg in args:
+                    child = _subparser_choices(group).get(arg)
+                    if child is None:
+                        break
+                    group = child
+                else:
+                    if _subparser_choices(group):
+                        continue
             try:
-                parser.parse_args(args)
+                parse_simbox_argv(
+                    args,
+                    python_parser=parser,
+                    native_parser=native_parser,
+                )
             except SystemExit as exc:
                 pytest.fail(f"Invalid README command {snippet!r} (exit={exc.code})")
 
@@ -314,6 +335,215 @@ class TestDocsContracts:
         for step in DEFAULT_APPLE_HARDWARE_STEPS:
             assert f"`{step.value}`" in parity_text
             assert f"`{step.value}`" in roadmap_text
+
+    def test_native_cli_dispatch_and_mcp_tools_match_rust_source(self) -> None:
+        rust_verbs, rust_verify_flags = extract_native_dispatch_from_rust()
+        assert rust_verbs == set(NATIVE_VERBS)
+        assert rust_verify_flags == set(NATIVE_VERIFY_FLAGS)
+
+        mcp_tools = extract_mcp_tool_names_from_rust()
+        assert len(mcp_tools) == len(set(mcp_tools)) == 13
+
+        commands_md = (REPO_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        mcp_section = re.search(
+            r"^### simbox mcp\s*\n(?P<body>.*?)^### ",
+            commands_md,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert mcp_section is not None, "Missing '### simbox mcp' section in docs/commands.md"
+        documented_in_commands = re.findall(
+            r"^- `([a-z0-9_]+)`:", mcp_section.group("body"), re.MULTILINE
+        )
+        assert documented_in_commands == mcp_tools, (
+            f"MCP tool list in docs/commands.md drifted from mcp.rs: "
+            f"documented={documented_in_commands}, rust={mcp_tools}"
+        )
+
+        for doc_path in (
+            README_PATH,
+            REPO_ROOT / "docs" / "getting-started.md",
+        ):
+            text = doc_path.read_text(encoding="utf-8")
+            for tool_name in mcp_tools:
+                assert f"`{tool_name}`" in text, (
+                    f"MCP tool `{tool_name}` missing from {doc_path.name}"
+                )
+
+    def test_agent_setup_prompts_and_mcp_configs_are_valid_and_consistent(self) -> None:
+        parser = build_parser()
+        native_parser = build_native_parser()
+        getting_started = REPO_ROOT / "docs" / "getting-started.md"
+
+        prompts: dict[str, str] = {}
+        for doc_path in (README_PATH, getting_started):
+            text = doc_path.read_text(encoding="utf-8")
+            text_blocks = _extract_fenced_blocks(text, frozenset({"text"}))
+            assert text_blocks, f"Missing agent setup prompt block in {doc_path.name}"
+            prompt = text_blocks[0]
+            prompts[doc_path.name] = prompt
+
+            # Validate every inline `simbox ...` command inside the copy-paste agent prompt.
+            prompt_cmds = [
+                snippet
+                for snippet in _INLINE_CODE_RE.findall(prompt)
+                if snippet.startswith("simbox ")
+            ]
+            assert len(prompt_cmds) >= 6, (
+                f"Expected concrete simbox commands in {doc_path.name} agent prompt"
+            )
+            for snippet in prompt_cmds:
+                argv = shlex.split(snippet)[1:]
+                if argv == ["--version"]:
+                    with pytest.raises(SystemExit) as exc_info:
+                        parse_simbox_argv(
+                            argv,
+                            python_parser=parser,
+                            native_parser=native_parser,
+                        )
+                    assert exc_info.value.code == 0
+                    continue
+                try:
+                    parse_simbox_argv(
+                        argv,
+                        python_parser=parser,
+                        native_parser=native_parser,
+                    )
+                except SystemExit as exc:
+                    pytest.fail(
+                        f"Invalid command in {doc_path.name} agent prompt: "
+                        f"{snippet!r} (exit={exc.code})"
+                    )
+
+            # Check the manual examples independently of the agent prompt.
+            json_blocks = _extract_fenced_blocks(text, frozenset({"json"}))
+            shell_blocks = _extract_fenced_blocks(text, frozenset({"bash"}))
+            for index, binary in enumerate(("simbox", "simbox-v2")):
+                assert json.loads(json_blocks[index]) == {
+                    "mcpServers": {"simbox": {"command": binary, "args": ["mcp"]}}
+                }
+                registration = f"codex mcp add simbox -- {binary} mcp"
+                assert registration in prompt
+                assert any(registration in block.splitlines() for block in shell_blocks)
+
+        assert prompts[README_PATH.name] == prompts[getting_started.name], (
+            "Agent setup prompt in README.md and docs/getting-started.md must stay in sync"
+        )
+
+    def test_native_cli_parser_enforces_required_flags_and_boundaries(self) -> None:
+        parsed_chaos = parse_simbox_argv(
+            [
+                "chaos",
+                "--upstream",
+                "127.0.0.1:9000",
+                "--cmd",
+                "python3",
+                "retry.py",
+                "--count",
+                "2",
+                "--json",
+            ]
+        )
+        assert parsed_chaos.command == "chaos"
+        assert parsed_chaos.cmd == ["python3", "retry.py"]
+        assert parsed_chaos.count == 2
+        assert parsed_chaos.json is True
+
+        parsed_equiv = parse_simbox_argv(
+            [
+                "equiv",
+                "--from",
+                "before",
+                "--old",
+                "python3",
+                "old.py",
+                "--new",
+                "python3",
+                "new.py",
+                "--seed",
+                "91",
+            ]
+        )
+        assert parsed_equiv.old == ["python3", "old.py"]
+        assert parsed_equiv.new == ["python3", "new.py"]
+
+        parsed_ipv6 = parse_simbox_argv(["chaos", "--upstream", "[::1]:9000", "--cmd", "true"])
+        assert parsed_ipv6.upstream == "[::1]:9000"
+
+        parsed_global_json = parse_simbox_argv(["--json", "mcp"])
+        assert parsed_global_json.command == "mcp"
+        assert parsed_global_json.json is True
+
+        parsed_both_json = parse_simbox_argv(["--json", "mcp", "--json"])
+        assert parsed_both_json.command == "mcp"
+        assert parsed_both_json.json is True
+
+        parsed_json_help = parse_simbox_argv(["--json", "help"])
+        assert parsed_json_help.command == "help"
+        assert parsed_json_help.json is True
+
+        parsed_scoped_ipv6 = parse_simbox_argv(
+            ["chaos", "--upstream", "[::1%1]:9000", "--cmd", "true"]
+        )
+        assert parsed_scoped_ipv6.upstream == "[::1%1]:9000"
+
+        parsed_neg_epoch = parse_simbox_argv(["snap", "dir", "--epoch-ms=-1"])
+        assert parsed_neg_epoch.epoch_ms == -1
+
+        for bad_argv in (
+            ["fork", "0" * 64],  # missing --label
+            ["mcp", "--bogus-flag"],
+            ["mcp", "--js"],  # abbreviated --json rejected (allow_abbrev=False)
+            ["mcp", "--json", "--json"],  # duplicate --json in subcommand scope
+            ["--json", "--json", "mcp"],  # duplicate --json in root scope
+            ["help", "--json"],  # help does not accept --json
+            ["verify", "--world", "dir"],  # missing --spec
+            ["snap", "dir", "--epoch", "1"],  # abbreviated long option
+            ["snap", "dir", "--epoch-ms", "2", "--epoch-ms", "3"],  # duplicate scalar flag
+            ["snap", "/does-not-exist", "--epoch-ms", "-1"],  # separate negative token
+            ["snap", "dir", "--epoch-ms", str(1 << 63)],  # i64 overflow
+            ["chaos", "--upstream", "invalid", "--cmd", "true"],  # invalid SocketAddr
+            ["chaos", "--upstream", "127.0.0.1:0", "--cmd", "true"],  # zero port
+            ["chaos", "--upstream", "192.0.2.1:8000", "--cmd", "true"],  # non-loopback
+            ["chaos", "--upstream", "[::ffff:127.0.0.1]:9000", "--cmd", "true"],  # IPv4-mapped IPv6
+            ["chaos", "--upstream", "[::1%eth0]:9000", "--cmd", "true"],  # non-numeric IPv6 scope
+            ["chaos", "--upstream", "127.0.0.1:9000", "--count", "0", "--cmd", "true"],
+            [
+                "chaos",
+                "--upstream",
+                "127.0.0.1:9000",
+                "--seed",
+                "-1",
+                "--cmd",
+                "true",
+            ],  # negative u64
+            ["equiv", "--seed=-1", "--old", "a", "--new", "b", "--from", "."],  # negative u64
+            [
+                "equiv",
+                "--seed",
+                str(1 << 64),
+                "--old",
+                "a",
+                "--new",
+                "b",
+                "--from",
+                ".",
+            ],  # u64 overflow
+            ["shrink", "--trace", "t.json", "--cmd", "true", "--retries", "11"],
+            ["help", "bogus"],  # invalid help topic
+            [
+                "equiv",
+                "--from",
+                "before",
+                "--old",
+                "a",
+                "--new",
+                "b",
+                "--spec-sha256",
+                "0" * 64,
+            ],  # --spec-sha256 without --spec
+        ):
+            with pytest.raises(SystemExit):
+                parse_simbox_argv(bad_argv)
 
     def test_readme_legal_and_deploy_invariants_preserved(self) -> None:
         readme_text = README_PATH.read_text(encoding="utf-8")
