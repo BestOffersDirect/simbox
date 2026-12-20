@@ -205,7 +205,7 @@ async fn collect(mut body: Incoming) -> io::Result<Bytes> {
     Ok(bytes.into())
 }
 
-fn valid_head_length(headers: &HeaderMap) -> bool {
+pub(crate) fn valid_head_length(headers: &HeaderMap) -> bool {
     // Hyper skips framing validation for bodyless HEAD responses. Only a
     // single decimal length can describe the corresponding GET safely.
     let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
@@ -217,7 +217,10 @@ fn valid_head_length(headers: &HeaderMap) -> bool {
         && lengths.next().is_none()
 }
 
-pub(crate) fn strip_transport_headers(headers: &mut HeaderMap, head_response: bool) {
+pub(crate) fn strip_transport_headers(
+    headers: &mut HeaderMap,
+    head_response: bool,
+) -> io::Result<()> {
     if !head_response || !valid_head_length(headers) {
         headers.remove(header::CONTENT_LENGTH);
     }
@@ -228,6 +231,13 @@ pub(crate) fn strip_transport_headers(headers: &mut HeaderMap, head_response: bo
         .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
         .collect();
     for name in listed {
+        // Stripping a representation header would allow an opaque payload
+        // to be misclassified as plaintext during recording or replay.
+        if matches!(name, header::CONTENT_TYPE | header::CONTENT_ENCODING)
+            && headers.contains_key(&name)
+        {
+            return Err(invalid("connection nominates a representation header"));
+        }
         headers.remove(name);
     }
     for name in [
@@ -244,6 +254,7 @@ pub(crate) fn strip_transport_headers(headers: &mut HeaderMap, head_response: bo
     ] {
         headers.remove(name);
     }
+    Ok(())
 }
 
 async fn exchange(
@@ -252,13 +263,6 @@ async fn exchange(
     control: &FaultControl,
     clock: &VirtualClock,
 ) -> io::Result<Response<Full<Bytes>>> {
-    // In replay mode reserve the next exchange in admission order, before
-    // either body timing or a seeded delay can reorder two callers.
-    let order = if addr.is_none() {
-        Some(control.replay_order.lock().await)
-    } else {
-        None
-    };
     let decision = control.begin(request.method().as_str(), request.uri().path());
     let id = decision.id;
     if matches!(decision.action, Action::Close) {
@@ -268,22 +272,25 @@ async fn exchange(
         if request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE) {
             return Err(invalid("unsupported tunnel or upgrade"));
         }
-        let (mut parts, body) = request.into_parts();
-        let bytes = timeout(IO_TIMEOUT, collect(body)).await??;
-        strip_transport_headers(&mut parts.headers, false);
-        let mut request = Request::from_parts(parts, bytes);
-        let recorded = if matches!(decision.action, Action::Replay) {
-            Some(control.replay(&request)?)
-        } else {
-            None
-        };
-        drop(order);
-        if decision.delay > 0 {
-            sleep(Duration::from_millis(decision.delay)).await;
+        // Polling a body with Expect can make Hyper write 100 Continue before
+        // we decide whether to drop the response. Refuse before any upstream
+        // effect, including when a rule could be armed during an upload.
+        if request.headers().contains_key(header::EXPECT) {
+            return Err(invalid("unsupported Expect handshake"));
         }
-        clock.inject(request.headers_mut());
+        let (mut parts, body) = request.into_parts();
+        // Read independently of earlier uploads. Only matching needs to wait.
+        let bytes = timeout(IO_TIMEOUT, collect(body)).await??;
+        strip_transport_headers(&mut parts.headers, false)?;
+        let mut request = Request::from_parts(parts, bytes);
+        let delay = async {
+            if decision.delay > 0 {
+                sleep(Duration::from_millis(decision.delay)).await;
+            }
+        };
         match decision.action {
             Action::Override(status, body) => {
+                delay.await;
                 let response = Response::builder()
                     .status(status)
                     .body(Bytes::from(body))
@@ -291,8 +298,11 @@ async fn exchange(
                 control.received(id, &request, &response, false);
                 Ok(Some(response.map(Full::new)))
             }
-            Action::Replay => {
-                let res = recorded.ok_or_else(|| invalid("missing replay response"))?;
+            Action::Replay(turn) => {
+                turn.wait().await?;
+                let res = control.replay(&request)?;
+                drop(turn);
+                delay.await;
                 use hyper::body::Body;
                 control.log(
                     id,
@@ -305,6 +315,8 @@ async fn exchange(
                 Ok(Some(res))
             }
             Action::Forward => {
+                delay.await;
+                clock.inject(request.headers_mut());
                 let addr = addr.ok_or_else(|| invalid("missing upstream"))?;
                 let response = timeout(IO_TIMEOUT, forward(addr, &request)).await??;
                 // No response headers or body are handed to Hyper before this decision.
@@ -362,7 +374,7 @@ async fn forward(addr: SocketAddr, request: &Request<Bytes>) -> io::Result<Respo
         strip_transport_headers(
             &mut parts.headers,
             request.method() == Method::HEAD && parts.status != hyper::StatusCode::NO_CONTENT,
-        );
+        )?;
         Ok(Response::from_parts(parts, bytes))
     };
     // Drive HTTP and body collection together. Cancellation drops both futures,

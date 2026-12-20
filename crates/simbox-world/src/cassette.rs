@@ -2,11 +2,11 @@
 use std::{collections::BTreeMap, io};
 
 use http_body_util::Full;
-use hyper::{HeaderMap, Request, Response, body::Bytes, header};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Bytes, header};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    fault_proxy::{BODY_LIMIT, HEADER_LIMIT},
+    fault_proxy::{BODY_LIMIT, HEADER_LIMIT, valid_head_length},
     invalid,
 };
 
@@ -32,7 +32,9 @@ struct Message {
     method: String,
     target: String,
     headers: Headers,
-    body: String,
+    // None means no safe comparison exists. Never use a printable
+    // redaction marker as a wildcard or as a replay key.
+    body: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,6 +71,13 @@ fn sensitive(key: &str) -> bool {
         || normalized.ends_with("key")
 }
 
+fn credential_route(segment: &str) -> bool {
+    matches!(
+        segment,
+        "reset" | "verify" | "invite" | "activate" | "magic-link"
+    )
+}
+
 fn embedded_secret(raw: &str) -> bool {
     let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
     let lower = decoded.to_ascii_lowercase();
@@ -76,6 +85,14 @@ fn embedded_secret(raw: &str) -> bool {
         || lower.contains("basic ")
         || lower.contains("eyj") && lower.matches('.').count() >= 2
         || (lower.contains("://") && lower.contains('@'))
+        || lower.split_inclusive('/').any(|prefix| {
+            prefix.strip_suffix('/').is_some_and(|segment| {
+                segment
+                    .rsplit(['?', '&', ';', '#', ' ', '='])
+                    .next()
+                    .is_some_and(credential_route)
+            })
+        })
         || (lower.contains(['=', '/', '?', ':']) && sensitive(&lower))
         || lower
             .split(['?', '&', ';', '#', ' ', '/'])
@@ -92,11 +109,7 @@ pub(crate) fn safe_path(path: &str) -> String {
             out.push('/');
         }
         let decoded = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
-        let key = sensitive(&decoded)
-            || matches!(
-                decoded.to_ascii_lowercase().as_str(),
-                "reset" | "verify" | "invite" | "activate" | "magic-link"
-            );
+        let key = sensitive(&decoded) || credential_route(&decoded.to_ascii_lowercase());
         if mask_next
             || embedded_secret(part)
             || decoded.contains([';', '?', '=', '/'])
@@ -148,30 +161,50 @@ fn clean_json(value: &mut serde_json::Value) {
     }
 }
 
-fn body(bytes: &[u8], headers: &HeaderMap) -> String {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return MASK.into();
+fn body(bytes: &[u8], headers: &HeaderMap) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    // An opaque payload may happen to be UTF-8 or even syntactically valid
+    // JSON. Establish its media type before inspecting any data.
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let media = match types.next() {
+        Some(value) => value
+            .to_str()
+            .ok()?
+            .split(';')
+            .next()?
+            .trim()
+            .to_ascii_lowercase(),
+        None => String::new(),
     };
-    if headers.contains_key(header::CONTENT_ENCODING) || text.contains('\0') {
-        return MASK.into();
+    let json =
+        matches!(media.as_str(), "application/json" | "text/json") || media.ends_with("+json");
+    let form = media == "application/x-www-form-urlencoded";
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || types.next().is_some()
+        || !(json || form || media == "text/plain" || media.is_empty())
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return None;
+    }
+    if form {
+        return Some(pairs(text));
     }
     if let Ok(mut json) = serde_json::from_str(text) {
         clean_json(&mut json);
-        return json.to_string();
+        return Some(json.to_string());
     }
-    let ty = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if ty.starts_with("application/x-www-form-urlencoded") {
-        return pairs(text);
+    if json || sensitive(text) || embedded_secret(text) {
+        return None;
     }
-    // Opaque or malformed structured data cannot be safely scrubbed as text.
-    if ty.contains("json") || ty.contains("multipart") || sensitive(text) || embedded_secret(text) {
-        return MASK.into();
-    }
-    text.into()
+    Some(text.into())
 }
 
 fn safe_header(name: &str, value: &str, response: bool) -> bool {
@@ -212,21 +245,22 @@ fn valid_headers(headers: &Headers, response: bool) -> bool {
         })
 }
 
-fn headers(input: &HeaderMap, response: bool) -> Headers {
+fn headers(input: &HeaderMap, response: bool, head_length: bool) -> Headers {
     input
         .iter()
         .filter_map(|(name, value)| {
-            if matches!(
-                name.as_str(),
-                "host"
-                    | "content-length"
-                    | "content-encoding"
-                    | "referer"
-                    | "date"
-                    | "x-simbox-virtual-time-ms"
-                    | "forwarded"
-                    | "x-forwarded-for"
-            ) {
+            if (name == header::CONTENT_LENGTH && !head_length)
+                || matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-encoding"
+                        | "referer"
+                        | "date"
+                        | "x-simbox-virtual-time-ms"
+                        | "forwarded"
+                        | "x-forwarded-for"
+                )
+            {
                 return None;
             }
             let value = value.to_str().ok()?;
@@ -249,7 +283,7 @@ impl Message {
         Self {
             method: request.method().to_string(),
             target,
-            headers: headers(request.headers(), false),
+            headers: headers(request.headers(), false, false),
             body: body(request.body(), request.headers()),
         }
     }
@@ -268,7 +302,7 @@ impl Exchange {
             + self.request.target.len()
             + headers
             + self.response.body.len()
-            + self.request.body.len()
+            + self.request.body.as_ref().map_or(0, String::len)
     }
 }
 
@@ -289,7 +323,10 @@ impl Cassette {
             if !(200..=599).contains(&x.response.status)
                 || !valid_headers(&x.request.headers, false)
                 || !valid_headers(&x.response.headers, true)
-                || x.request.body.len() > BODY_LIMIT
+                || x.request
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.len() > BODY_LIMIT)
                 || x.response.body.len() > BODY_LIMIT
             {
                 return Err(invalid("invalid or oversized cassette message"));
@@ -308,6 +345,9 @@ impl Cassette {
             .get(index)
             .ok_or_else(|| invalid("cassette exhausted"))?;
         let key = Message::capture(request);
+        if x.request.body.is_none() || key.body.is_none() {
+            return Err(invalid("cannot replay an opaque request body"));
+        }
         if x.request.method != key.method
             || x.request.target != key.target
             || x.request.body != key.body
@@ -323,7 +363,8 @@ impl Cassette {
                 x.response.body.as_bytes(),
             )))
             .map_err(io::Error::other)?;
-        crate::fault_proxy::strip_transport_headers(res.headers_mut(), false);
+        let head = request.method() == Method::HEAD && res.status() != StatusCode::NO_CONTENT;
+        crate::fault_proxy::strip_transport_headers(res.headers_mut(), head)?;
         Ok(res)
     }
 }
@@ -342,19 +383,26 @@ impl Recorder {
         request: &Request<Bytes>,
         response: &Response<Bytes>,
     ) -> bool {
+        let head_length = request.method() == Method::HEAD
+            && response.status() != StatusCode::NO_CONTENT
+            && valid_head_length(response.headers());
         let exchange = Exchange {
             request: Message::capture(request),
             response: Reply {
                 status: response.status().as_u16(),
-                headers: headers(response.headers(), true),
-                body: body(response.body(), response.headers()),
+                headers: headers(response.headers(), true, head_length),
+                body: body(response.body(), response.headers()).unwrap_or_else(|| MASK.into()),
             },
         };
         self.used = self.used.saturating_add(exchange.size());
         if self.used > LIMIT
             || self.entries.len() >= RECORDS
             || exchange.response.body.len() > BODY_LIMIT
-            || exchange.request.body.len() > BODY_LIMIT
+            || exchange
+                .request
+                .body
+                .as_ref()
+                .is_some_and(|body| body.len() > BODY_LIMIT)
         {
             self.overflow = true;
             return false;
@@ -392,9 +440,91 @@ mod tests {
     }
 
     #[test]
+    fn embedded_reset_links_are_masked_in_form_values_and_json_keys_and_values() {
+        let request = Request::post("/login?next=%2Freset%2Fhidden")
+            .body(Bytes::from_static(
+                br#"{"https://example.test/magic-link/hidden":1,"next":"%2Finvite%2Fhidden","safe":7}"#,
+            )).unwrap();
+        let captured = Message::capture(&request);
+        assert_eq!(captured.target, "/login?next=%5Bredacted%5D");
+        assert_eq!(captured.body.unwrap(), r#"{"next":"[redacted]","safe":7}"#);
+        let form = Request::post("/")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Bytes::from_static(b"next=/activate/hidden&step=2"))
+            .unwrap();
+        assert_eq!(
+            Message::capture(&form).body.unwrap(),
+            "next=%5Bredacted%5D&step=2"
+        );
+    }
+
+    #[test]
+    fn opaque_and_malformed_messages_are_never_exported_as_text() {
+        for (media, bytes) in [
+            ("application/octet-stream", &b"\x01\x02PRIVATE"[..]),
+            ("Application/Octet-Stream; version=1", br#"{"a":"PRIVATE"}"#),
+            ("image/png", b"PRIVATE"),
+            ("application/problem+json", b"{PRIVATE"),
+            ("text/plain", b"\x01PRIVATE"),
+            ("text/plain", b"\xffPRIVATE"),
+        ] {
+            let request = Request::post("/upload")
+                .header(header::CONTENT_TYPE, media)
+                .body(Bytes::from_static(bytes))
+                .unwrap();
+            let response = Response::builder()
+                .header(header::CONTENT_TYPE, media)
+                .body(Bytes::from_static(bytes))
+                .unwrap();
+            let mut recorder = Recorder::default();
+            assert!(recorder.record(1, &request, &response));
+            let tape = recorder.finish().unwrap();
+            assert!(!serde_json::to_string(&tape).unwrap().contains("PRIVATE"));
+            assert!(tape.exchanges[0].request.body.is_none());
+            assert_eq!(tape.exchanges[0].response.body, MASK);
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "text/plain; charset=utf-8".parse().unwrap(),
+        );
+        assert_eq!(
+            body(b"line one\nline two", &headers).unwrap(),
+            "line one\nline two"
+        );
+    }
+
+    #[test]
+    fn opaque_posts_cannot_match_each_other_or_the_literal_marker() {
+        let compressed = |bytes| {
+            Request::post("/upload")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Bytes::from_static(bytes))
+                .unwrap()
+        };
+        let first = compressed(b"hidden-first");
+        let second = compressed(b"hidden-second");
+        let literal = Request::post("/upload")
+            .body(Bytes::from_static(b"[redacted]"))
+            .unwrap();
+        let mut recorder = Recorder::default();
+        for (id, request) in [(1, &first), (2, &literal)] {
+            assert!(recorder.record(id, request, &Response::new(Bytes::new())));
+        }
+        let bytes = serde_json::to_string(&recorder.finish().unwrap()).unwrap();
+        assert!(!bytes.contains("hidden"));
+        let tape: Cassette = serde_json::from_str(&bytes).unwrap();
+        for request in [&first, &second, &literal] {
+            assert!(tape.replay(0, request).is_err());
+        }
+        assert!(tape.replay(1, &second).is_err());
+        assert!(tape.replay(1, &literal).is_ok());
+    }
+
+    #[test]
     fn signed_json_keys_are_omitted_without_overwriting_ordinary_fields() {
         let bytes = br#"{"links":[{"https://example.test/?sig=hidden":1,"/a?token=hidden":2,"id":7,"[redacted]":3}]}"#;
-        let cleaned = body(bytes, &HeaderMap::new());
+        let cleaned = body(bytes, &HeaderMap::new()).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&cleaned).unwrap(),
             serde_json::json!({"links":[{"id":7,"[redacted]":3}]})
@@ -415,6 +545,8 @@ mod tests {
             "/login?sig=hidden",
             "/login#access_token=hidden",
             "/login?next=%2Freset%3Fcode%3Dhidden",
+            "/login?next=%2FresET%2Fhidden",
+            "/login?next=https%3A%2F%2Ftest%2Fverify%2Fhidden",
         ] {
             let res = Response::builder()
                 .status(302)

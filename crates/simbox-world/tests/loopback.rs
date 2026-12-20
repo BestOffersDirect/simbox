@@ -43,6 +43,28 @@ async fn read_post(stream: &mut TcpStream) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+async fn wait_for_event(proxy: &FaultProxy, id: u64, event: impl Fn(&Event) -> bool) {
+    let control = proxy.control();
+    timeout(Duration::from_secs(2), async {
+        while !control
+            .events_after(0)
+            .iter()
+            .any(|entry| entry.request_id == id && event(&entry.event))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn start_upload(proxy: &FaultProxy, id: u64, headers: &str) -> TcpStream {
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    client.write_all(headers.as_bytes()).await.unwrap();
+    wait_for_event(proxy, id, |e| matches!(e, Event::Request { .. })).await;
+    client
+}
+
 fn commit_drop() -> Fault {
     Fault::DropAfterCommit {
         path_prefix: "/sync".into(),
@@ -83,7 +105,7 @@ async fn relative_redirects_survive_offline_replay_and_head_preserves_representa
     proxy.control().start_recording().unwrap();
     let live = request(proxy.local_addr(), get).await;
     assert!(live.starts_with(b"HTTP/1.1 302"));
-    let tape = proxy.control().cassette().unwrap();
+    let mut live_heads = Vec::new();
     for should_keep in [true, false, false, false, false] {
         let reply = String::from_utf8(request(proxy.local_addr(), head).await).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
@@ -92,13 +114,21 @@ async fn relative_redirects_survive_offline_replay_and_head_preserves_representa
         if should_keep {
             assert!(reply.contains("content-length: 123\r\n"), "{reply}");
         }
+        live_heads.push(reply);
     }
     task.await.unwrap();
+    let tape = proxy.control().cassette().unwrap();
     proxy.shutdown().await;
     let offline = FaultProxy::replay(tape, 7, clock).await.unwrap();
     let replay = String::from_utf8(request(offline.local_addr(), get).await).unwrap();
     assert!(replay.starts_with("HTTP/1.1 302"));
     assert!(replay.contains("location: /login?step=2\r\n"), "{replay}");
+    for expected in live_heads {
+        assert_eq!(
+            request(offline.local_addr(), head).await,
+            expected.as_bytes()
+        );
+    }
     offline.shutdown().await;
 }
 
@@ -253,7 +283,93 @@ async fn truncated_response_does_not_consume_drop_and_override_bypasses_server()
 }
 
 #[tokio::test]
+async fn binary_messages_are_forwarded_but_cannot_disclose_data_or_consume_a_replay() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = FaultProxy::http(upstream.local_addr().unwrap(), 1, VirtualClock::new(0))
+        .await
+        .unwrap();
+    let control = proxy.control();
+    control.start_recording().unwrap();
+    let input = "POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: 9\r\n\r\n\x01\x02PRIVATE";
+    let hidden_type = input.replace("Connection: close", "Connection: close, Content-Type");
+    assert!(request(proxy.local_addr(), &hidden_type).await.is_empty());
+    let server = async {
+        let (mut peer, _) = upstream.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\x01\x02PRIVATE") {
+            assert!(bytes.len() < 4096);
+            assert_ne!(peer.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 7\r\n\r\nPRIVATE").await.unwrap();
+    };
+    let ((), live) = timeout(Duration::from_secs(5), async {
+        tokio::join!(server, request(proxy.local_addr(), input))
+    })
+    .await
+    .unwrap();
+    assert!(live.ends_with(b"PRIVATE"));
+    proxy.shutdown().await;
+    let tape = control.cassette().unwrap();
+    assert_eq!(tape.len(), 1);
+    assert!(!serde_json::to_string(&tape).unwrap().contains("PRIVATE"));
+    let offline = FaultProxy::replay(tape, 1, VirtualClock::new(0))
+        .await
+        .unwrap();
+    let changed = input.replace("PRIVATE", "CHANGED");
+    for upload in [changed.as_str(), input] {
+        assert!(request(offline.local_addr(), upload).await.is_empty());
+    }
+    offline.shutdown().await;
+}
+
+#[tokio::test]
+async fn expect_is_refused_before_continue_or_upstream_effects() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = FaultProxy::http(server.local_addr().unwrap(), 2, VirtualClock::new(0))
+        .await
+        .unwrap();
+    let control = proxy.control();
+    control.arm(commit_drop()).unwrap();
+    let input = post("/sync");
+    let headers = input
+        .strip_suffix(BODY)
+        .unwrap()
+        .replace("Host: localhost", "Host: localhost\r\nExpect: 100-continue");
+    // An actual Expect client waits for the interim reply before sending a body.
+    assert!(request(proxy.local_addr(), &headers).await.is_empty());
+    assert!(matches!(
+        control.events_after(0).last().unwrap().event,
+        Event::Failed
+    ));
+    let upstream = async {
+        let (mut stream, _) = server.accept().await.unwrap();
+        assert!(read_post(&mut stream).await.starts_with("POST /sync "));
+        stream
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let ((), reply) = timeout(Duration::from_secs(5), async {
+        tokio::join!(upstream, request(proxy.local_addr(), &input))
+    })
+    .await
+    .unwrap();
+    assert!(reply.is_empty());
+    assert_eq!(
+        control.events_after(0).last().unwrap().event,
+        Event::Fault(Fired::DropAfterCommit)
+    );
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
 async fn partition_cancels_existing_tcp_sessions_and_reconnect_is_live() {
+    timeout(Duration::from_secs(8), partition_and_reconnect())
+        .await
+        .unwrap();
+}
+
+async fn partition_and_reconnect() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = FaultProxy::tcp(upstream.local_addr().unwrap(), 4, VirtualClock::new(1))
         .await
@@ -285,6 +401,12 @@ async fn partition_cancels_existing_tcp_sessions_and_reconnect_is_live() {
 
 #[tokio::test]
 async fn overrides_record_in_request_order_and_remove_embedded_credentials() {
+    timeout(Duration::from_secs(10), record_and_replay_overrides())
+        .await
+        .unwrap();
+}
+
+async fn record_and_replay_overrides() {
     let clock = VirtualClock::new(0);
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = FaultProxy::http(upstream.local_addr().unwrap(), 5, clock.clone())
@@ -309,16 +431,18 @@ async fn overrides_record_in_request_order_and_remove_embedded_credentials() {
                 "Host: localhost\r\nLink: <https://x/?key=hidden-value&token=hidden-value>",
             );
     let second = post("http://localhost/second");
-    assert!(
-        request(proxy.local_addr(), &first)
-            .await
-            .starts_with(b"HTTP/1.1 409")
-    );
+    let headers = first.strip_suffix(BODY).unwrap();
+    let mut slow = start_upload(&proxy, 1, headers).await;
     assert!(
         request(proxy.local_addr(), &second)
             .await
             .starts_with(b"HTTP/1.1 202")
     );
+    // The second response has completed while the first body is still pending.
+    slow.write_all(BODY.as_bytes()).await.unwrap();
+    let mut first_reply = String::new();
+    slow.read_to_string(&mut first_reply).await.unwrap();
+    assert!(first_reply.starts_with("HTTP/1.1 409"));
     assert!(
         !handle
             .events_after(0)
@@ -332,19 +456,16 @@ async fn overrides_record_in_request_order_and_remove_embedded_credentials() {
     proxy.shutdown().await;
     let offline = FaultProxy::replay(tape, 5, clock).await.unwrap();
     let addr = offline.local_addr();
-    let mut slow = TcpStream::connect(addr).await.unwrap();
-    let (headers, body) = first.split_at(first.len() - BODY.len());
-    slow.write_all(headers.as_bytes()).await.unwrap();
-    timeout(Duration::from_secs(2), async {
-        while offline.control().events_after(0).is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let mut slow = start_upload(&offline, 1, headers).await;
+    let mut interrupted = start_upload(&offline, 2, headers).await;
     let fast = tokio::spawn(async move { request(addr, &second).await });
-    tokio::task::yield_now().await;
-    slow.write_all(body.as_bytes()).await.unwrap();
+    wait_for_event(&offline, 3, |e| matches!(e, Event::Request { .. })).await;
+    // An incomplete body must fail before the earlier upload is released.
+    // Its cancellation must neither consume a record nor let the third pass.
+    interrupted.shutdown().await.unwrap();
+    wait_for_event(&offline, 2, |e| matches!(e, Event::Failed)).await;
+    assert!(!fast.is_finished());
+    slow.write_all(BODY.as_bytes()).await.unwrap();
     let mut reply = String::new();
     slow.read_to_string(&mut reply).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 409"));

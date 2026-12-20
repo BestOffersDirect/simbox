@@ -89,7 +89,32 @@ pub struct TimelineEvent {
 pub struct FaultControl {
     inner: Arc<Mutex<State>>,
     pub(crate) partition: watch::Sender<u64>,
-    pub(crate) replay_order: Arc<tokio::sync::Mutex<()>>,
+    replay_order: watch::Sender<VecDeque<u64>>,
+}
+
+/// At most one place per active HTTP connection. Dropping a cancelled or
+/// failed upload withdraws its own place without advancing the cassette.
+pub(crate) struct ReplayTurn {
+    id: u64,
+    queue: watch::Sender<VecDeque<u64>>,
+}
+
+impl ReplayTurn {
+    pub async fn wait(&self) -> io::Result<()> {
+        self.queue
+            .subscribe()
+            .wait_for(|waiting| waiting.front() == Some(&self.id))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+impl Drop for ReplayTurn {
+    fn drop(&mut self) {
+        self.queue
+            .send_modify(|waiting| waiting.retain(|&id| id != self.id));
+    }
 }
 
 struct State {
@@ -116,7 +141,7 @@ pub(crate) enum Action {
     Close,
     Override(u16, String),
     Forward,
-    Replay,
+    Replay(ReplayTurn),
 }
 
 pub(crate) struct Decision {
@@ -163,7 +188,7 @@ impl FaultControl {
                 mode,
             })),
             partition: watch::channel(0).0,
-            replay_order: Arc::default(),
+            replay_order: watch::channel(VecDeque::new()).0,
         }
     }
 
@@ -301,7 +326,14 @@ impl FaultControl {
             s.log(id, Event::Fault(Fired::StatusOverride(status)));
             Action::Override(status, body)
         } else if matches!(s.mode, Mode::Replay(..)) {
-            Action::Replay
+            // Register under the same lock as request ID allocation, even
+            // when connections are served on different runtime threads.
+            self.replay_order
+                .send_modify(|waiting| waiting.push_back(id));
+            Action::Replay(ReplayTurn {
+                id,
+                queue: self.replay_order.clone(),
+            })
         } else {
             Action::Forward
         };
@@ -425,7 +457,7 @@ mod tests {
                     },
                 ),
                 Action::Close => (),
-                Action::Replay => unreachable!(),
+                Action::Replay(_) => unreachable!(),
             }
             clock.tick();
         }
