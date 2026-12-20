@@ -72,6 +72,74 @@ fn primary_keys_rowid_storage_and_schema() -> Test {
 }
 
 #[test]
+fn composite_foreign_keys_preserve_membership_and_ignore_declaration_order() -> Test {
+    let make = |first: &str, second: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let db = Connection::open(dir.path().join("books.db"))?;
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE ledger(account, currency, PRIMARY KEY(account, currency));
+             INSERT INTO ledger VALUES (1,'USD'), (2,'EUR');
+             CREATE TABLE transfer(x,y,u,v,
+               FOREIGN KEY({first}) REFERENCES ledger(account,currency),
+               FOREIGN KEY({second}) REFERENCES ledger(account,currency));"
+        ))?;
+        Ok((dir, db))
+    };
+    let (old, original) = make("x,y", "u,v")?;
+    let (same, reordered) = make("u,v", "x,y")?;
+    let (new, crossed) = make("x,v", "u,y")?;
+    assert!(diff(old.path(), same.path())?.equivalent);
+    let changed = diff(old.path(), new.path())?;
+    assert!(!changed.equivalent);
+    assert_eq!(
+        changed.failure_id,
+        diff(same.path(), new.path())?.failure_id
+    );
+    let d = changed
+        .first_difference
+        .ok_or("lost foreign key grouping")?;
+    assert_eq!(d.kind, "table_constraints_changed");
+    assert_eq!(d.table.as_deref(), Some("transfer"));
+
+    let insert = "INSERT INTO transfer VALUES (1,'USD',2,'EUR')";
+    original.execute(insert, [])?;
+    reordered.execute(insert, [])?;
+    assert_eq!(
+        crossed.execute(insert, []).unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    Ok(())
+}
+
+#[test]
+fn implicit_parent_keys_keep_column_order_and_duplicate_constraints() -> Test {
+    let (old, new) = (tempdir()?, tempdir()?);
+    let schema = "CREATE TABLE parent(a,b, PRIMARY KEY(a,b));
+                  CREATE TABLE child(x,y, FOREIGN KEY(x,y) REFERENCES parent)";
+    Connection::open(old.path().join("books.db"))?.execute_batch(schema)?;
+    let candidate = Connection::open(new.path().join("books.db"))?;
+    candidate.execute_batch(schema)?;
+    assert!(diff(old.path(), new.path())?.equivalent);
+    for replacement in [
+        "FOREIGN KEY(y,x) REFERENCES parent",
+        "FOREIGN KEY(x,y) REFERENCES parent, FOREIGN KEY(x,y) REFERENCES parent",
+    ] {
+        candidate.execute_batch(&format!(
+            "DROP TABLE child; CREATE TABLE child(x,y,{replacement})"
+        ))?;
+        assert_eq!(
+            diff(old.path(), new.path())?
+                .first_difference
+                .ok_or("lost implicit foreign key change")?
+                .kind,
+            "table_constraints_changed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn extensionless_files_and_dotfiles_use_content_hashes() -> Test {
     let (a, b) = (tempdir()?, tempdir()?);
     for dir in [a.path(), b.path()] {

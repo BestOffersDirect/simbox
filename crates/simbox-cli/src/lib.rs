@@ -192,15 +192,16 @@ impl Report {
             summary: summary.into(),
         })
     }
-    fn print(&self) {
-        let color = io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none();
+    fn print(&self) -> io::Result<()> {
+        let mut stderr = io::stderr().lock();
+        let color = stderr.is_terminal() && env::var_os("NO_COLOR").is_none();
         let tag = match (self.ok, color) {
             (true, true) => "\x1b[32mPASS\x1b[0m",
             (false, true) => "\x1b[31mFAIL\x1b[0m",
             (true, false) => "PASS",
             (false, false) => "FAIL",
         };
-        eprintln!("{tag}  {}", self.summary.escape_debug());
+        writeln!(stderr, "{tag}  {}", self.summary.escape_debug())?;
         if let Some(d) = self.data.get("first_difference").filter(|v| v.is_object()) {
             let mut parts = Vec::new();
             for k in ["path", "table", "key", "column", "pointer"] {
@@ -212,17 +213,19 @@ impl Report {
                     );
                 }
             }
-            eprintln!(
+            writeln!(
+                stderr,
                 "  {}  {}",
                 d["kind"].as_str().unwrap_or_default(),
                 parts.join("  ")
-            );
+            )?;
             for (sign, key) in [("-", "expected"), ("+", "actual")] {
                 if let Some(value) = d.get(key) {
-                    eprintln!("  {sign} {value}");
+                    writeln!(stderr, "  {sign} {value}")?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -430,7 +433,7 @@ fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
             json!({"ok":false,"type":kind,"error":msg})
         );
     } else {
-        eprintln!("error: {msg}");
+        let _ = writeln!(io::stderr().lock(), "error: {msg}");
     }
     ExitCode::from(2)
 }
@@ -450,7 +453,15 @@ pub fn run(name: &'static str) -> ExitCode {
         Ok(c) => c,
         Err(e) if e.use_stderr() && json => return error(true, "usage", &e.to_string()),
         Err(e) => {
-            let _ = e.print();
+            if let Err(err) = e.print()
+                && !e.use_stderr()
+            {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return ExitCode::from(141);
+                }
+                let _ = writeln!(io::stderr().lock(), "error: cannot write to stdout: {err}");
+                return ExitCode::FAILURE;
+            }
             return ExitCode::from(e.exit_code() as u8);
         }
     };
@@ -463,7 +474,8 @@ pub fn run(name: &'static str) -> ExitCode {
                     return ExitCode::from(2);
                 }
             } else {
-                report.print();
+                // A failed diagnostic must not change the verification outcome.
+                let _ = report.print();
             }
             ExitCode::from(u8::from(!report.ok))
         }

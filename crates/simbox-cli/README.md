@@ -12,6 +12,8 @@ The starter writes a spec, a digest sidecar and a sample world. It refuses to re
 
 Use `--json` for compact stdout. Human summaries go to stderr. Exit 0 means success, 1 means a semantic failure or uncertain bisect boundary, and 2 means invalid input or an execution error. The MCP server reserves stdout for JSON-RPC.
 
+In the mixed wheel, `simbox --help` and `simbox --version` use the installed Python CLI and accept its global flags. Use `simbox help` to list the native commands or `simbox diff --help` for an individual command. A closed pipe on help or version output exits 141 silently. Other failures writing that output exit 1 with a diagnostic. A failed stderr write leaves the verification exit code intact.
+
 ## Snapshot and inject a fault
 
 Pause writers and close same-process SQLite handles before capture. Keep the store under a private `SIMBOX_HOME` outside the input tree. The input must stay quiescent through capture. A snapshot includes the database and its sidecars, file modes, hashes and logical epoch. A fork persists as a writable directory. Its label must be new.

@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     io::Read,
     path::Path,
     time::{Duration, Instant},
@@ -368,19 +368,61 @@ fn tables(c: &Connection) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
+const MAX_CONSTRAINT_ENTRIES: usize = 16_384;
+
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct ForeignKey {
+    table: String,
+    columns: Vec<(String, Option<String>)>,
+    on_update: String,
+    on_delete: String,
+    r#match: String,
+}
+
+fn foreign_keys(c: &Connection, table: &str, budget: usize) -> Result<Vec<ForeignKey>> {
+    // SQLite assigns ids by declaration order. Use them only to group the
+    // ordered column pairs, then sort whole constraints, preserving duplicates.
+    let mut stmt = c.prepare(
+        r#"SELECT id,"table","from","to",on_update,on_delete,match
+           FROM pragma_foreign_key_list(?) ORDER BY id,seq"#,
+    )?;
+    let mut rows = stmt.query([table])?;
+    let mut groups = BTreeMap::new();
+    let mut remaining = budget;
+    while let Some(row) = rows.next()? {
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| invalid("too many index or constraint entries"))?;
+        let key = match groups.entry(row.get::<_, i64>(0)?) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(ForeignKey {
+                table: row.get(1)?,
+                columns: Vec::new(),
+                on_update: row.get(4)?,
+                on_delete: row.get(5)?,
+                r#match: row.get(6)?,
+            }),
+        };
+        // An omitted parent column list refers to its primary key.
+        key.columns.push((row.get(2)?, row.get(3)?));
+    }
+    let mut keys: Vec<_> = groups.into_values().collect();
+    keys.sort_unstable();
+    Ok(keys)
+}
+
 // Check constraints that are invisible in table_xinfo. Use SQLite metadata
 // instead of comparing the formatting of CREATE TABLE statements.
 fn constraints(c: &Connection, table: &str) -> Result<Value> {
     let mut result = Vec::new();
     for sql in [
         "SELECT wr,strict FROM pragma_table_list WHERE schema='main' AND name=?",
-        "SELECT \"table\",\"from\",\"to\",on_update,on_delete,match,seq FROM pragma_foreign_key_list(?) ORDER BY 1,2,3,4,5,6,7",
         "SELECT i.name,i.\"unique\",i.origin,i.partial,x.seqno,x.name,x.desc,x.coll FROM pragma_index_list(?) i JOIN pragma_index_xinfo(i.name) x WHERE x.key=1 ORDER BY i.name,x.seqno",
     ] {
         let mut s = c.prepare(sql)?;
         let mut rows = s.query([table])?;
         while let Some(row) = rows.next()? {
-            if result.len() >= 16_384 {
+            if result.len() >= MAX_CONSTRAINT_ENTRIES {
                 return Err(invalid("too many index or constraint entries"));
             }
             let fields = (0..row.as_ref().column_count())
@@ -388,6 +430,9 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             result.push(Value::Array(fields));
         }
+    }
+    for key in foreign_keys(c, table, MAX_CONSTRAINT_ENTRIES - result.len())? {
+        result.push(serde_json::to_value(key)?);
     }
     Ok(Value::Array(result))
 }

@@ -55,6 +55,56 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def closed_pipe():
+    reader, writer = os.pipe()
+    os.close(reader)
+    return os.fdopen(writer, "wb")
+
+
+def check_output_contracts():
+    # The mixed wheel must accept the same root options as its Python module.
+    bindir = Path(binary).resolve().parent
+    wheel = bindir.name == "bin" and (bindir.parent / "pyvenv.cfg").is_file()
+    cases = [[], ["--help"], ["--version"]]
+    if wheel:
+        cases.extend([["-v", "--version"], ["--debug", "--help"]])
+    full = Path("/dev/full")
+    for args in cases:
+        normal = subprocess.run([binary, *args], capture_output=True, timeout=10, check=True)
+        assert normal.stdout and not normal.stderr, (args, normal)
+        if wheel:
+            module = subprocess.run(
+                [bindir / "python", "-I", "-m", "simbox", *args],
+                capture_output=True, timeout=10, check=True,
+            )
+            assert normal.stdout == module.stdout, args
+        with closed_pipe() as pipe:
+            run = subprocess.run([binary, *args], stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+        assert run.returncode == 141 and not run.stderr, (args, run)
+        if full.is_char_device():
+            with full.open("wb") as sink:
+                run = subprocess.run([binary, *args], stdout=sink, stderr=subprocess.PIPE, timeout=10)
+            assert run.returncode == 1 and len(run.stderr.splitlines()) == 1, (args, run)
+            assert run.stderr.startswith(b"error: ") and b"No space left on device" in run.stderr, run
+
+    # Diagnostic failures must preserve the outcome, including semantic failures.
+    Path("empty").mkdir()
+    Path("changed").mkdir()
+    Path("changed/extra").touch()
+    for args, code in [(["diff", "empty", "empty"], 0), (["diff", "empty", "changed"], 1),
+                       (["snap", "missing"], 2)]:
+        normal = subprocess.run([binary, *args], capture_output=True, timeout=10)
+        assert normal.returncode == code and normal.stderr and not normal.stdout, normal
+        with closed_pipe() as pipe:
+            run = subprocess.run([binary, *args], stdout=subprocess.PIPE, stderr=pipe, timeout=10)
+        assert run.returncode == code and not run.stdout, (args, run)
+        if full.is_char_device():
+            with full.open("wb") as sink:
+                run = subprocess.run([binary, *args], stdout=subprocess.PIPE, stderr=sink, timeout=10)
+            assert run.returncode == code and not run.stdout, (args, run)
+
+
+check_output_contracts()
 start = root / "before"
 start.mkdir()
 db = start / "expenses.sqlite"
