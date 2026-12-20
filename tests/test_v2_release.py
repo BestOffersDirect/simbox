@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,23 @@ TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-dar
 
 def jobs(workflow: str) -> dict[str, Any]:
     return yaml.safe_load((WORKFLOWS / workflow).read_text())["jobs"]
+
+
+def test_native_python_and_uninstalled_source_versions_match(tmp_path: Path) -> None:
+    root = WORKFLOWS.parents[1]
+    cargo = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    # Keep both editable installs and src/simbox.egg-info out of the import path.
+    package = tmp_path / "simbox"
+    package.mkdir()
+    shutil.copyfile(root / "src/simbox/__init__.py", package / "__init__.py")
+    source = subprocess.check_output(
+        [sys.executable, "-E", "-S", "-c", "import simbox; print(simbox.get_version())"],
+        cwd=tmp_path,
+        timeout=10,
+        text=True,
+    )
+    assert source.strip() == project["version"] == cargo["version"]
 
 
 def promote(root: Path, version: str) -> int:
