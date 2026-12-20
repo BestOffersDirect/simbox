@@ -42,7 +42,13 @@ The [storage measurement test](../crates/simbox-world/README.md#reproduce-the-st
 | Linux `x86_64` tmpfs (local host) | automatic | Copy / Copy | 221302, 211006, 211068 | 2970, 2518, 2471 | Local Linux `7.3.6-17-omarchy`, `rustc 1.99.1` |
 | Linux `x86_64` tmpfs (local host) | forced | Copy / Copy | 211522, 211330, 214990 | 2497, 2437, 2617 | Local Linux `7.3.6-17-omarchy`, `rustc 1.99.1` |
 
-Recovery assumes a dedicated local store and covers process interruption (`SIGKILL` after 17 synced bytes) and disk-full write failures (`/dev/full` on Linux, injected `ENOSPC` on macOS), not hardware power loss. The offline-expense app example (`0.2.2`), native Android/`x86sim`/`mac-native` world drivers (`0.3.0`), and multi-participant worlds, Verus/Anneal proof work, and QEMU `icount`/`rr` time travel (`0.4.0`) remain unshipped on the [v2 roadmap](v2/ROADMAP.md).
+Recovery assumes a dedicated local store and covers process interruption (`SIGKILL` after 17 synced bytes) and disk-full write failures (`/dev/full` on Linux, injected `ENOSPC` on macOS), not hardware power loss.
+
+### Offline-expense verification in 0.2.2
+
+In 0.2.2, Simbox ships the runnable [offline-expense example](../examples/offline-expense/README.md) with its [pinned spec](../specs/offline-expense/expense.simspec) (`specs/offline-expense/expense.simspec.sha256`), [minimized failing trace](../specs/offline-expense/minimal.json), passing idempotent fix, and documented [comparison policy](v2/COMPARISON_POLICY.md). The suite exercises `diff`, `equiv`, `verify`, `shrink`, `bisect`, and MCP against a real SQLite v1-to-v2 schema migration and offline queue retry after a lost HTTP response, comparing typed SQLite, JSON, plist, and HTTP observations. Contract checks (`examples/offline-expense/check.py`) verify event minimality, malformed trace and evidence rejection with structured exit-2 errors, and stale MCP clock rejection (`stale clock value`) with session recovery, and `crates/simbox-cli/tests/release-e2e.sh` reproduces the example on fresh wheel installs outside the checkout.
+
+This suite covers trusted local commands, quiescent private directories, and a shared local SQLite database over a single lost-reply schedule; it does not cover concurrent writers, process crashes, arbitrary network traffic, or remote devices. Native Android/`x86sim`/`mac-native` world drivers (`0.3.0`), and multi-participant worlds, Verus/Anneal proof work, and QEMU `icount`/`rr` time travel (`0.4.0`) remain unshipped on the [v2 roadmap](v2/ROADMAP.md).
 
 ## Backend Status Overview
 
