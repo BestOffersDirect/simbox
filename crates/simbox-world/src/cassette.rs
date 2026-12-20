@@ -129,6 +129,9 @@ fn pairs(raw: &str) -> String {
 fn clean_json(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
+            // A map can use signed URLs as keys. Renaming them all to MASK
+            // would silently collide with each other or a real field.
+            fields.retain(|key, _| !embedded_secret(key));
             for (key, value) in fields {
                 if sensitive(key) {
                     *value = MASK.into();
@@ -171,7 +174,31 @@ fn body(bytes: &[u8], headers: &HeaderMap) -> String {
     text.into()
 }
 
-fn valid_headers(headers: &Headers) -> bool {
+fn safe_header(name: &str, value: &str, response: bool) -> bool {
+    if sensitive(name) || embedded_secret(value) {
+        return false;
+    }
+    if !name.eq_ignore_ascii_case("location") {
+        return true;
+    }
+    // A replay client may follow redirects. Accept only relative references
+    // with no scheme, authority, browser-style backslashes or masked path.
+    let path = value.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_encoding::percent_decode_str(value).decode_utf8_lossy();
+    response
+        && !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_graphic())
+        && !decoded.contains(['\\', '@', '%'])
+        && !decoded.chars().any(char::is_control)
+        && !decoded.starts_with("//")
+        && !decoded
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|s| s.contains(':'))
+        && safe_path(path) == path
+}
+
+fn valid_headers(headers: &Headers, response: bool) -> bool {
     headers.len() <= 100
         && headers
             .iter()
@@ -181,33 +208,29 @@ fn valid_headers(headers: &Headers) -> bool {
         && headers.iter().all(|(name, value)| {
             header::HeaderName::from_bytes(name.as_bytes()).is_ok()
                 && header::HeaderValue::from_bytes(value.as_bytes()).is_ok()
-                && !sensitive(name)
-                && !embedded_secret(value)
+                && safe_header(name, value, response)
         })
 }
 
-fn headers(input: &HeaderMap) -> Headers {
+fn headers(input: &HeaderMap, response: bool) -> Headers {
     input
         .iter()
         .filter_map(|(name, value)| {
-            if sensitive(name.as_str())
-                || matches!(
-                    name.as_str(),
-                    "host"
-                        | "content-length"
-                        | "content-encoding"
-                        | "referer"
-                        | "location"
-                        | "date"
-                        | "x-simbox-virtual-time-ms"
-                        | "forwarded"
-                        | "x-forwarded-for"
-                )
-            {
+            if matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "content-encoding"
+                    | "referer"
+                    | "date"
+                    | "x-simbox-virtual-time-ms"
+                    | "forwarded"
+                    | "x-forwarded-for"
+            ) {
                 return None;
             }
             let value = value.to_str().ok()?;
-            if embedded_secret(value) {
+            if !safe_header(name.as_str(), value, response) {
                 return None;
             }
             Some((name.to_string(), value.to_owned()))
@@ -226,7 +249,7 @@ impl Message {
         Self {
             method: request.method().to_string(),
             target,
-            headers: headers(request.headers()),
+            headers: headers(request.headers(), false),
             body: body(request.body(), request.headers()),
         }
     }
@@ -264,8 +287,8 @@ impl Cassette {
         }
         for x in &self.exchanges {
             if !(200..=599).contains(&x.response.status)
-                || !valid_headers(&x.request.headers)
-                || !valid_headers(&x.response.headers)
+                || !valid_headers(&x.request.headers, false)
+                || !valid_headers(&x.response.headers, true)
                 || x.request.body.len() > BODY_LIMIT
                 || x.response.body.len() > BODY_LIMIT
             {
@@ -300,7 +323,7 @@ impl Cassette {
                 x.response.body.as_bytes(),
             )))
             .map_err(io::Error::other)?;
-        crate::fault_proxy::strip_transport_headers(res.headers_mut());
+        crate::fault_proxy::strip_transport_headers(res.headers_mut(), false);
         Ok(res)
     }
 }
@@ -323,7 +346,7 @@ impl Recorder {
             request: Message::capture(request),
             response: Reply {
                 status: response.status().as_u16(),
-                headers: headers(response.headers()),
+                headers: headers(response.headers(), true),
                 body: body(response.body(), response.headers()),
             },
         };
@@ -366,6 +389,48 @@ mod tests {
         let encoded = serde_json::to_string(&Message::capture(&req)).unwrap();
         assert!(!encoded.contains("hidden"), "{encoded}");
         assert!(encoded.contains("id"));
+    }
+
+    #[test]
+    fn signed_json_keys_are_omitted_without_overwriting_ordinary_fields() {
+        let bytes = br#"{"links":[{"https://example.test/?sig=hidden":1,"/a?token=hidden":2,"id":7,"[redacted]":3}]}"#;
+        let cleaned = body(bytes, &HeaderMap::new());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&cleaned).unwrap(),
+            serde_json::json!({"links":[{"id":7,"[redacted]":3}]})
+        );
+    }
+
+    #[test]
+    fn unsafe_locations_are_omitted_from_recording_and_rejected_on_import() {
+        let req = Request::get("/").body(Bytes::new()).unwrap();
+        for value in [
+            "https://example.test/login",
+            "//example.test/login",
+            "/\\example.test/login",
+            "/%5Cexample.test/login",
+            "%2F%2Fexample.test/login",
+            "javascript:alert(1)",
+            "/reset/hidden",
+            "/login?sig=hidden",
+            "/login#access_token=hidden",
+            "/login?next=%2Freset%3Fcode%3Dhidden",
+        ] {
+            let res = Response::builder()
+                .status(302)
+                .header(header::LOCATION, value)
+                .body(Bytes::new())
+                .unwrap();
+            let mut recorder = Recorder::default();
+            assert!(recorder.record(1, &req, &res));
+            let mut tape = recorder.finish().unwrap();
+            assert!(tape.exchanges[0].response.headers.is_empty(), "{value}");
+            tape.exchanges[0]
+                .response
+                .headers
+                .push(("Location".into(), value.into()));
+            assert!(tape.validate().is_err(), "{value}");
+        }
     }
 
     #[test]

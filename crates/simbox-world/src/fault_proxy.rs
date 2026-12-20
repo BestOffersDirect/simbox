@@ -205,13 +205,27 @@ async fn collect(mut body: Incoming) -> io::Result<Bytes> {
     Ok(bytes.into())
 }
 
-pub(crate) fn strip_transport_headers(headers: &mut HeaderMap) {
+fn valid_head_length(headers: &HeaderMap) -> bool {
+    // Hyper skips framing validation for bodyless HEAD responses. Only a
+    // single decimal length can describe the corresponding GET safely.
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    !headers.contains_key(header::TRANSFER_ENCODING)
+        && lengths.next().is_some_and(|v| {
+            v.as_bytes().iter().all(u8::is_ascii_digit)
+                && v.to_str().is_ok_and(|s| s.parse::<u64>().is_ok())
+        })
+        && lengths.next().is_none()
+}
+
+pub(crate) fn strip_transport_headers(headers: &mut HeaderMap, head_response: bool) {
+    if !head_response || !valid_head_length(headers) {
+        headers.remove(header::CONTENT_LENGTH);
+    }
     let listed: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
         .collect();
     for name in listed {
         headers.remove(name);
@@ -226,7 +240,6 @@ pub(crate) fn strip_transport_headers(headers: &mut HeaderMap) {
         "trailer",
         "transfer-encoding",
         "upgrade",
-        "content-length",
         "expect",
     ] {
         headers.remove(name);
@@ -257,7 +270,7 @@ async fn exchange(
         }
         let (mut parts, body) = request.into_parts();
         let bytes = timeout(IO_TIMEOUT, collect(body)).await??;
-        strip_transport_headers(&mut parts.headers);
+        strip_transport_headers(&mut parts.headers, false);
         let mut request = Request::from_parts(parts, bytes);
         let recorded = if matches!(decision.action, Action::Replay) {
             Some(control.replay(&request)?)
@@ -346,7 +359,10 @@ async fn forward(addr: SocketAddr, request: &Request<Bytes>) -> io::Result<Respo
         }
         let (mut parts, body) = res.into_parts();
         let bytes = collect(body).await?;
-        strip_transport_headers(&mut parts.headers);
+        strip_transport_headers(
+            &mut parts.headers,
+            request.method() == Method::HEAD && parts.status != hyper::StatusCode::NO_CONTENT,
+        );
         Ok(Response::from_parts(parts, bytes))
     };
     // Drive HTTP and body collection together. Cancellation drops both futures,

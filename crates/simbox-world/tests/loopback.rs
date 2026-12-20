@@ -51,6 +51,57 @@ fn commit_drop() -> Fault {
     }
 }
 
+#[tokio::test]
+async fn relative_redirects_survive_offline_replay_and_head_preserves_representation_length() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let clock = VirtualClock::new(0);
+    let proxy = FaultProxy::http(upstream.local_addr().unwrap(), 7, clock.clone())
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        for headers in [
+            "302 Found\r\nLocation: /login?step=2\r\nContent-Length: 0",
+            "200 OK\r\nContent-Length: 123",
+            "200 OK\r\nConnection: Content-Length\r\nContent-Length: 123",
+            "200 OK\r\nContent-Length: +123",
+            "200 OK\r\nContent-Length: 123\r\nContent-Length: 456",
+            "200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 123",
+        ] {
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                assert!(buf.len() < 4096);
+                assert_ne!(peer.read_buf(&mut buf).await.unwrap(), 0);
+            }
+            peer.write_all(format!("HTTP/1.1 {headers}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let get = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let head = "HEAD /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    proxy.control().start_recording().unwrap();
+    let live = request(proxy.local_addr(), get).await;
+    assert!(live.starts_with(b"HTTP/1.1 302"));
+    let tape = proxy.control().cassette().unwrap();
+    for should_keep in [true, false, false, false, false] {
+        let reply = String::from_utf8(request(proxy.local_addr(), head).await).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.ends_with("\r\n\r\n"));
+        assert_eq!(reply.contains("content-length:"), should_keep, "{reply}");
+        if should_keep {
+            assert!(reply.contains("content-length: 123\r\n"), "{reply}");
+        }
+    }
+    task.await.unwrap();
+    proxy.shutdown().await;
+    let offline = FaultProxy::replay(tape, 7, clock).await.unwrap();
+    let replay = String::from_utf8(request(offline.local_addr(), get).await).unwrap();
+    assert!(replay.starts_with("HTTP/1.1 302"));
+    assert!(replay.contains("location: /login?step=2\r\n"), "{replay}");
+    offline.shutdown().await;
+}
+
 fn tree_bytes(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
