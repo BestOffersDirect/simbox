@@ -381,9 +381,6 @@ impl WorldStore {
             .parse::<Sha256Digest>()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let dir = cow::subdir(&self.snapshots, format!("{id}.simworld").as_ref())?;
-        // A racing publisher may still be syncing this immutable entry, or its
-        // sync may have failed. Establish durability before reporting success.
-        self.snapshots.sync_all()?;
         let data = cow::subdir(&dir, "data".as_ref())?;
         if dir.metadata()?.mode() & 0o7777 != 0o500
             || data.metadata()?.mode() & 0o7777 != 0o500
@@ -391,6 +388,11 @@ impl WorldStore {
         {
             return Err(invalid("unsealed snapshot"));
         }
+        // A racing publisher may still be syncing this entry, or its sync
+        // may have failed. Darwin can apply the seal after the rename.
+        #[cfg(target_os = "macos")]
+        dir.sync_all()?;
+        self.snapshots.sync_all()?;
         let manifest = Manifest::read(&dir, id)?;
         let mut cache = self
             .cache

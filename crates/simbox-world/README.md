@@ -29,7 +29,9 @@ Forks restore owner read and write access, plus search access for directories. S
 
 Native cloning uses Linux FICLONE or macOS fclonefileat. Unsupported clones fall back to copying into a private staging directory. Publishing a directory requires atomic exclusive rename. A filesystem without that primitive returns `Unsupported`. Individual files can also publish through an exclusive hard link to the independent staged copy.
 
-A parent sync failure after installing a file or immutable snapshot leaves the complete destination in place. The returned I/O error wraps `cow::DurabilityUnconfirmed`. Inspect the destination before retrying a file clone. A repeated capture verifies the existing snapshot and syncs its containing directory without staging another copy. Writable forks and tree clones attempt rollback on sync failure. If rollback also fails, the I/O error wraps `cow::RollbackUnconfirmed` with the destination name and both errors. Inspect the destination before retrying.
+Some macOS versions require write permission on a directory during rename. If macOS rejects a sealed directory for this reason, Simbox retries the exclusive rename with its outer directory set to `0200` (owner write only, no traversal). It restores the requested mode through the open directory handle and syncs it before reporting success. The contents stay sealed. An interruption before the mode is restored can leave an inaccessible directory. Readers refuse it.
+
+A directory sync failure after installing a file or sealing an immutable snapshot leaves the complete destination in place. The returned I/O error wraps `cow::DurabilityUnconfirmed`. Inspect the destination before retrying a file clone. A repeated capture verifies the existing snapshot and syncs its containing directory without staging another copy. Writable forks and tree clones attempt rollback on sync failure. If rollback also fails, the I/O error wraps `cow::RollbackUnconfirmed` with the destination name and both errors. Inspect the destination before retrying.
 
 ## Interfere with a running session
 

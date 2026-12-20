@@ -44,14 +44,18 @@ pub enum CloneMethod {
     Copy,
 }
 
-/// The destination was installed, but the containing directory failed to sync.
+/// The destination was installed, but a directory sync failed.
 /// Callers can inspect `io::Error::get_ref` for this type before retrying.
 #[derive(Debug)]
 pub struct DurabilityUnconfirmed(pub io::Error);
 
 impl std::fmt::Display for DurabilityUnconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "destination installed, parent sync failed: {}", self.0)
+        write!(
+            f,
+            "destination installed, directory sync failed: {}",
+            self.0
+        )
     }
 }
 
@@ -61,7 +65,7 @@ impl std::error::Error for DurabilityUnconfirmed {
     }
 }
 
-/// A writable directory was installed and its rollback could not be confirmed.
+/// A directory was installed and its rollback could not be confirmed.
 /// Check the destination before retrying. It may contain a partial tree.
 #[derive(Debug)]
 pub struct RollbackUnconfirmed {
@@ -74,7 +78,7 @@ impl std::fmt::Display for RollbackUnconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "installed {:?}, parent sync failed: {}, rollback unconfirmed: {}",
+            "installed {:?}, publication failed: {}, rollback unconfirmed: {}",
             self.destination, self.sync, self.rollback
         )
     }
@@ -351,6 +355,11 @@ pub(crate) struct Stage {
     remove: bool,
 }
 
+enum Publication {
+    Snapshot,
+    Tree,
+}
+
 impl Stage {
     pub fn new(parent: &File) -> io::Result<Self> {
         let parent = parent.try_clone()?;
@@ -364,12 +373,63 @@ impl Stage {
         })
     }
 
-    fn install(&mut self, name: &OsStr) -> io::Result<()> {
-        self.dir.sync_all()?;
+    fn rename(&mut self, name: &OsStr) -> io::Result<()> {
         ensure_owned(&self.parent, &self.name, &self.dir)?;
         publish(&self.parent, &self.name, &self.parent, name, true)?;
         self.name = name.into();
+        // From here on, rollback must be explicit and report any failure.
+        self.remove = false;
         Ok(())
+    }
+
+    fn rollback(&mut self, error: io::Error) -> io::Result<()> {
+        match self.cleanup() {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(io::Error::other(RollbackUnconfirmed {
+                destination: self.name.clone(),
+                sync: error,
+                rollback,
+            })),
+        }
+    }
+
+    fn install(
+        &mut self,
+        name: &OsStr,
+        publication: Publication,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.dir.sync_all()?;
+        let sync = match self.rename(name) {
+            Ok(()) => Ok(()),
+            #[cfg(target_os = "macos")]
+            Err(e) if e.raw_os_error() == Some(nix::libc::EACCES) => {
+                // macOS 15 can require write access to the directory being
+                // renamed, even within one parent. Deny both listing and
+                // traversal while granting that right on the pinned stage.
+                let mode = self.dir.metadata()?.permissions();
+                if mode.mode() & 0o200 != 0 {
+                    return Err(e);
+                }
+                ensure_owned(&self.parent, &self.name, &self.dir)?;
+                self.dir.set_permissions(Permissions::from_mode(0o200))?;
+                self.rename(name)?;
+                if let Err(e) = self.dir.set_permissions(mode) {
+                    return self.rollback(e);
+                }
+                self.dir.sync_all()
+            }
+            Err(e) => return Err(e),
+        };
+        match sync.and_then(|()| sync_parent(&self.parent)) {
+            Ok(()) => Ok(()),
+            // Another reader can already hold the sealed snapshot. Never
+            // retract it, even if syncing the seal or parent failed.
+            Err(e) => match publication {
+                Publication::Snapshot => Err(unconfirmed(e)),
+                Publication::Tree => self.rollback(e),
+            },
+        }
     }
 
     pub fn publish_snapshot(
@@ -377,36 +437,11 @@ impl Stage {
         name: &OsStr,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.install(name)?;
-        // A concurrent reader can already hold this immutable snapshot. Never
-        // roll it back. Every lookup independently syncs the parent directory.
-        self.remove = false;
-        sync_parent(&self.parent).map_err(unconfirmed)
+        self.install(name, Publication::Snapshot, sync_parent)
     }
 
     pub fn publish(&mut self, name: &OsStr) -> io::Result<()> {
-        self.publish_with(name, File::sync_all)
-    }
-
-    fn publish_with(
-        &mut self,
-        name: &OsStr,
-        sync_parent: impl FnOnce(&File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.install(name)?;
-        // Do not let Drop silently retry a failed rollback after we report it.
-        self.remove = false;
-        if let Err(sync) = sync_parent(&self.parent) {
-            return match self.cleanup() {
-                Ok(()) => Err(sync),
-                Err(rollback) => Err(io::Error::other(RollbackUnconfirmed {
-                    destination: name.into(),
-                    sync,
-                    rollback,
-                })),
-            };
-        }
-        Ok(())
+        self.install(name, Publication::Tree, File::sync_all)
     }
 
     pub fn cleanup(&mut self) -> io::Result<()> {
@@ -621,21 +656,23 @@ mod tests {
     fn publishes_writable_and_sealed_directories_without_clobbering() {
         let tmp = tempfile::tempdir().unwrap();
         let parent = File::open(tmp.path()).unwrap();
-        for mode in [0o700, 0o500] {
+        for mode in [0o700, 0o500, 0o555] {
             let name = OsStr::new("published");
             let mut stage = Stage::new(&parent).unwrap();
             set_mode(&stage.dir, mode).unwrap();
             stage
-                .install(name)
+                .publish(name)
                 .unwrap_or_else(|e| panic!("install mode {mode:o}: {e}"));
             let installed = subdir(&parent, name).unwrap();
             assert_eq!(installed.metadata().unwrap().mode() & 0o777, mode);
             let mut rival = Stage::new(&parent).unwrap();
+            set_mode(&rival.dir, mode).unwrap();
             assert_eq!(
-                rival.install(name).unwrap_err().kind(),
+                rival.publish(name).unwrap_err().kind(),
                 io::ErrorKind::AlreadyExists
             );
             ensure_owned(&parent, name, &installed).unwrap();
+            stage.cleanup().unwrap();
         }
     }
 
@@ -664,7 +701,7 @@ mod tests {
         set_mode(&entry, 0o400).unwrap();
         set_mode(&stage.dir, 0o500).unwrap();
         let error = stage
-            .publish_with(name, |_| {
+            .install(name, Publication::Tree, |_| {
                 assert!(tmp.path().join(name).exists());
                 Err(io::ErrorKind::StorageFull.into())
             })
@@ -680,7 +717,7 @@ mod tests {
         let mut stage = Stage::new(&parent).unwrap();
         let name = OsStr::new("fork");
         let error = stage
-            .publish_with(name, |dir| {
+            .install(name, Publication::Tree, |dir| {
                 fs::renameat(dir, name, dir, "moved")?;
                 mkdir(dir, name)?;
                 Err(io::ErrorKind::StorageFull.into())
