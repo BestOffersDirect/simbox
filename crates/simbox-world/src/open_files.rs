@@ -69,6 +69,23 @@ impl OpenFiles {
 }
 
 #[test]
+fn current_listing_protects_a_live_file_and_releases_it_after_close() {
+    let tmp = tempfile::tempdir().unwrap();
+    let held = fs::File::create(tmp.path().join("source")).unwrap();
+    let stat = rustix::fs::fstat(&held).unwrap();
+    assert_eq!(
+        OpenFiles::current()
+            .unwrap()
+            .check(&stat)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    drop(held);
+    OpenFiles::current().unwrap().check(&stat).unwrap();
+}
+
+#[test]
 fn incomplete_listing_cannot_authorize_capture() {
     assert!(OpenFiles::from_listing(Err(io::ErrorKind::PermissionDenied.into())).is_err());
     let tmp = tempfile::tempdir().unwrap();

@@ -618,6 +618,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publishes_writable_and_sealed_directories_without_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = File::open(tmp.path()).unwrap();
+        for mode in [0o700, 0o500] {
+            let name = OsStr::new("published");
+            let mut stage = Stage::new(&parent).unwrap();
+            set_mode(&stage.dir, mode).unwrap();
+            stage
+                .install(name)
+                .unwrap_or_else(|e| panic!("install mode {mode:o}: {e}"));
+            let installed = subdir(&parent, name).unwrap();
+            assert_eq!(installed.metadata().unwrap().mode() & 0o777, mode);
+            let mut rival = Stage::new(&parent).unwrap();
+            assert_eq!(
+                rival.install(name).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            ensure_owned(&parent, name, &installed).unwrap();
+        }
+    }
+
+    #[test]
     fn creation_retries_sync_even_when_the_directory_exists() {
         let tmp = tempfile::tempdir().unwrap();
         let parent = directory(tmp.path(), false).unwrap();
