@@ -1,0 +1,73 @@
+version = 1
+
+# First failure pins the repeated operation even when two histories have
+# equal final balances. A successful retry can acknowledge an earlier commit.
+[[invariants]]
+kind = "http_at_most_once"
+path = "wire.http.json"
+method = "POST"
+endpoint = "/expenses"
+
+# Require the complete exchange. At-most-once alone accepts an empty trace.
+[[invariants]]
+kind = "json_field_equals"
+path = "wire.http.json"
+pointer = ""
+expected = [
+  {method="POST", path="/expenses", idempotency_key="travel-42", body={id=42, cents=1299}, status=201, committed=true, acknowledged=false},
+  {method="POST", path="/expenses", idempotency_key="travel-42", body={id=42, cents=1299}, status=200, committed=false, acknowledged=true},
+]
+
+[[invariants]]
+kind = "sqlite_rows_preserved"
+path = "expenses.sqlite"
+table = "expenses"
+
+[[invariants]]
+kind = "sqlite_row_count"
+path = "expenses.sqlite"
+table = "charges"
+expected = 1
+
+[[invariants]]
+kind = "sqlite_query_assert"
+path = "expenses.sqlite"
+query = """
+SELECT count(*) FROM charges c JOIN expenses e ON c.expense_id = e.id
+WHERE c.op = 'travel-42' AND e.id = 42 AND c.cents = e.cents
+  AND e.currency = 'USD' AND e.cents = 1299 AND e.category = 'travel'
+"""
+expected = 1
+
+[[invariants]]
+kind = "sqlite_row_count"
+path = "expenses.sqlite"
+table = "outbox"
+expected = 0
+
+[[invariants]]
+kind = "sqlite_query_assert"
+path = "expenses.sqlite"
+query = "SELECT count(*) FROM receipts WHERE op = 'travel-42'"
+expected = 1
+
+[[invariants]]
+kind = "prefs_preserved"
+path = "prefs.plist"
+
+[[invariants]]
+kind = "json_field_equals"
+path = "client.json"
+pointer = "/acknowledged"
+expected = ["travel-42"]
+
+[[invariants]]
+kind = "json_field_equals"
+path = "client.json"
+pointer = "/total_cents"
+expected = 1299
+
+[[invariants]]
+kind = "world_converged"
+backend = "server.json"
+participants = ["client.json"]
