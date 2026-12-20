@@ -196,12 +196,13 @@ jobs:
           skip-existing: true
 
       - name: Verify published PyPI file digests
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           url="https://pypi.org/pypi/simbox/${GITHUB_REF_NAME#v}/json"
           # A successful response can still list only some of the uploads.
           # Require one complete snapshot, including files skipped on a rerun.
+          json_verified=0
           for delay in 0 2 4 8 16 32; do
             sleep "$delay"
             if ! status=$(curl -sS --proto '=https' --max-time 15 --max-filesize 4194304 \
@@ -228,13 +229,58 @@ jobs:
               if [[ "$result" == missing ]]; then missing+=("${file##*/}"); fi
             done
             if (( ${#missing[@]} == 0 )); then
-              echo "Verified all PyPI file digests"
-              exit 0
+              echo "Verified all PyPI JSON API file digests"
+              json_verified=1
+              break
             fi
             echo "Waiting for PyPI files: ${missing[*]}"
           done
-          echo "::error::PyPI did not return a complete release after six attempts"
-          exit 1
+          if (( ! json_verified )); then
+            echo "::error::PyPI did not return a complete release after six attempts"
+            exit 1
+          fi
+
+          # Wait for the PyPI Simple index CDN (used by uv/pip) to serve all
+          # release artifacts with matching SHA-256 digests before verify-install.
+          simple_url="https://pypi.org/simple/simbox/"
+          simple_verified=0
+          for delay in 0 5 10 15 20 30; do
+            sleep "$delay"
+            if ! status=$(curl -sS --proto '=https' --max-time 15 --max-filesize 4194304 \
+              -H 'Accept: application/vnd.pypi.simple.v1+json' \
+              -o simple.json -w '%{http_code}' "$simple_url"); then
+              continue
+            fi
+            case "$status" in
+              200) ;;
+              404|5??) echo "Waiting for PyPI Simple index (HTTP $status)"; continue ;;
+              *) echo "::error::PyPI Simple index returned HTTP $status"; exit 1 ;;
+            esac
+
+            missing=()
+            for file in dist/*.whl dist/*.tar.gz; do
+              digest=$(sha256sum "$file" | cut -d' ' -f1)
+              result=$(jq -ers --arg name "${file##*/}" --arg hash "$digest" '
+                if length == 1 and (.[0].files | type) == "array" then .[0].files
+                else error("Invalid PyPI Simple JSON") end
+                | [.[] | select(.filename == $name) | .hashes.sha256]
+                | if . == [] then "missing"
+                  elif . == [$hash] then "verified"
+                  else error("Unexpected or duplicate Simple index SHA-256 for " + $name) end
+              ' simple.json)
+              if [[ "$result" == missing ]]; then missing+=("${file##*/}"); fi
+            done
+            if (( ${#missing[@]} == 0 )); then
+              echo "Verified all PyPI Simple index file digests"
+              simple_verified=1
+              break
+            fi
+            echo "Waiting for PyPI Simple index files: ${missing[*]}"
+          done
+          if (( ! simple_verified )); then
+            echo "::error::PyPI Simple index did not return a complete release after six attempts"
+            exit 1
+          fi
 
   verify-install:
     needs: publish-pypi

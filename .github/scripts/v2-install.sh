@@ -4,7 +4,8 @@ set -euo pipefail
 root=$PWD
 dist=$(cd "${1:?distribution directory required}" && pwd)
 version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-case ${2:?expected local or pypi} in
+mode=${2:?expected local or pypi}
+case $mode in
   local) set -- --no-index --find-links "$dist" ;;
   pypi)
     test "v$version" = "$GITHUB_REF_NAME"
@@ -16,7 +17,39 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 export UV_TOOL_DIR="$PWD/tools" UV_TOOL_BIN_DIR="$PWD/bin" SIMBOX_HOME="$PWD/state"
-uv tool install --no-config --no-cache --no-build --python "$(command -v python)" "$@" "simbox==$version"
+python_bin=$(command -v python)
+if [[ "$mode" == "local" ]]; then
+  uv tool install --no-config --no-cache --no-build --python "$python_bin" "$@" "simbox==$version"
+else
+  # PyPI Simple index CDN edges can briefly lag behind the JSON API.
+  # Retry bounded transient resolution/network failures without masking hard errors.
+  install_log="$work/uv-install.log"
+  attempt=1
+  max_attempts=6
+  while :; do
+    status=0
+    uv tool install --no-config --no-cache --no-build --refresh-package simbox \
+      --python "$python_bin" "$@" "simbox==$version" 2>"$install_log" || status=$?
+    cat "$install_log" >&2
+    if (( status == 0 )); then
+      break
+    fi
+    if (( attempt >= max_attempts )); then
+      echo "uv tool install failed after $max_attempts attempts" >&2
+      exit "$status"
+    fi
+    if ! grep -Eiq \
+      'no version of simbox|no solution found|failed to fetch|failed to download|http status (404|5[0-9][0-9])|timed out|connection|temporarily unavailable' \
+      "$install_log"; then
+      echo "uv tool install failed with non-transient error; not retrying" >&2
+      exit "$status"
+    fi
+    rm -rf "$UV_TOOL_DIR" "$UV_TOOL_BIN_DIR"
+    echo "Retrying PyPI install (attempt $((attempt + 1))/$max_attempts) in 10s..." >&2
+    sleep 10
+    attempt=$((attempt + 1))
+  done
+fi
 exe="$UV_TOOL_BIN_DIR/simbox"
 
 # The universal wheel also provides a simbox command. Require the executable
