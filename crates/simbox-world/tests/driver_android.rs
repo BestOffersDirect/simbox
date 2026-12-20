@@ -33,6 +33,10 @@ use simbox_world::{
     },
 };
 
+#[path = "common/android_quick_boot.rs"]
+mod quick_boot;
+use quick_boot::*;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BUNDLE: &str = "com.example.demo";
 
@@ -724,15 +728,6 @@ impl ToolRunner for FakeAndroidRunner {
     }
 }
 
-const IMAGE_DIR: &str = "system-images/android-35/google_apis/x86_64";
-
-fn write_boot_files(dir: &Path) {
-    fs::create_dir_all(dir).unwrap();
-    for file in ["system.img", "ramdisk.img", "kernel-ranchu"] {
-        fs::write(dir.join(file), file).unwrap();
-    }
-}
-
 fn pixel_config(tmp: &Path) -> AndroidDriverConfig {
     let sdk = tmp.join("sdk");
     write_boot_files(&sdk.join(IMAGE_DIR));
@@ -748,38 +743,6 @@ fn pixel_config(tmp: &Path) -> AndroidDriverConfig {
         avd_home_dirs: Some(vec![avds]),
         ..test_config(tmp)
     }
-}
-
-// AOSP Snapshot.images with explicit Image.type, path and present.
-fn snapshot_metadata(sdk: &Path, disk: &Path) -> Vec<u8> {
-    fn length(out: &mut Vec<u8>, mut n: usize) {
-        while n >= 128 {
-            out.push(n as u8 | 128);
-            n >>= 7;
-        }
-        out.push(n as u8);
-    }
-    let mut pb = Vec::new();
-    for (kind, file) in [
-        (2, sdk.join("kernel-ranchu")),
-        (3, sdk.join("system.img")),
-        (7, sdk.join("ramdisk.img")),
-        (6, disk.to_owned()),
-    ] {
-        let path = file.to_str().unwrap().as_bytes();
-        let mut entry = vec![8, kind, 18];
-        length(&mut entry, path.len());
-        entry.extend(path);
-        entry.extend([24, 1]);
-        if file.is_file() {
-            entry.push(32);
-            length(&mut entry, file.metadata().unwrap().len() as usize);
-        }
-        pb.push(26);
-        length(&mut pb, entry.len());
-        pb.extend(entry);
-    }
-    pb
 }
 
 fn pixel_device(serial: &str) -> FakeDevice {
@@ -2584,6 +2547,264 @@ fn install_uses_verified_private_apk_after_source_replacement() {
         !Path::new(path).exists(),
         "private APK should have been removed"
     );
+}
+
+#[test]
+fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let avd = paired_layout(tmp.path());
+    let overlay = avd.join("userdata-qemu.img.qcow2");
+    let cap = driver
+        .capture(&store, &capture_request(Some("paired")))
+        .unwrap();
+    let req = restore_request(cap.snapshot_digest);
+    let mut live = fs::read(&overlay).unwrap();
+    live[9 * CLUSTER] ^= 1;
+    // Deleting a shared snapshot can update COPIED in a surviving L2.
+    live[6 * CLUSTER] ^= 0x80;
+    live.extend([0xbb; CLUSTER]);
+    live[8 * CLUSTER..8 * CLUSTER + 8].copy_from_slice(&(10u64 * 512).to_be_bytes());
+    fs::write(&overlay, live).unwrap();
+    driver.restore(&store, &req).unwrap();
+    for (path, at) in [
+        (&overlay, 7 * CLUSTER + 42),
+        (&avd.join("userdata-qemu.img"), 123),
+        (&avd.join("snapshots/paired/ram.bin"), 1),
+        (&overlay, 6 * CLUSTER + 15),
+    ] {
+        let mut b = fs::read(path).unwrap();
+        b[at] ^= 1;
+        fs::write(path, &b).unwrap();
+        assert_eq!(
+            driver.restore(&store, &req).unwrap_err().code,
+            DriverErrorCode::InvalidArtifact,
+            "{path:?} offset {at}"
+        );
+        b[at] ^= 1;
+        fs::write(path, b).unwrap();
+    }
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .recorded_cmds
+            .iter()
+            .flatten()
+            .filter(|a| *a == "load")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn quick_boot_rejects_relocated_saved_l1_before_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let overlay = paired_layout(tmp.path()).join("userdata-qemu.img.qcow2");
+    let cap = driver
+        .capture(&store, &capture_request(Some("paired")))
+        .unwrap();
+    let mut bytes = fs::read(&overlay).unwrap();
+    let new_l1 = bytes.len() as u64;
+    bytes.extend_from_within(5 * CLUSTER..6 * CLUSTER);
+    bytes[4 * CLUSTER..4 * CLUSTER + 8].copy_from_slice(&new_l1.to_be_bytes());
+    // The running emulator still holds the old L1 offset.
+    bytes[5 * CLUSTER..5 * CLUSTER + 8].fill(0);
+    fs::write(&overlay, bytes).unwrap();
+    assert_eq!(
+        driver
+            .restore(&store, &restore_request(cap.snapshot_digest))
+            .unwrap_err()
+            .code,
+        DriverErrorCode::InvalidArtifact
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .recorded_cmds
+            .iter()
+            .flatten()
+            .any(|a| a == "load")
+    );
+}
+
+#[test]
+fn quick_boot_handles_v2_and_explicit_standalone_userdata_base() {
+    for version in [2, 3] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (driver, _, store) = fixture(tmp.path());
+        let avd = paired_layout(tmp.path());
+        let base = avd.join("userdata-qemu.img");
+        let overlay = avd.join("userdata-qemu.img.qcow2");
+        let mut b = overlay_bytes(base.to_str().unwrap(), "paired");
+        b[7] = version;
+        if version == 2 {
+            b.copy_within(104..120, 72);
+            b[88..120].fill(0);
+            b[6 * CLUSTER + 15] = 0;
+        } else {
+            // The emulator explicitly names the format of its userdata base.
+            b[104..117].copy_from_slice(b"\xe2\x79\x2a\xca\0\0\0\x05qcow2");
+            let mut leaf = overlay_bytes("", "unused");
+            leaf[8..20].fill(0);
+            leaf[60..72].fill(0);
+            fs::write(&base, leaf).unwrap();
+            fs::write(
+                avd.join("snapshots/paired/snapshot.pb"),
+                snapshot_metadata(&tmp.path().join("sdk").join(IMAGE_DIR), &base),
+            )
+            .unwrap();
+        }
+        // Walk past a different tag with a non-aligned record length.
+        b[63] = 2;
+        b.copy_within(4 * CLUSTER..4 * CLUSTER + 64, 4 * CLUSTER + 64);
+        b[4 * CLUSTER + 57..4 * CLUSTER + 63].copy_from_slice(b"before");
+        b[4 * CLUSTER + 64 + 56] = b'2';
+        fs::write(&overlay, b).unwrap();
+        let cap = driver
+            .capture(&store, &capture_request(Some("paired")))
+            .unwrap();
+        let req = restore_request(cap.snapshot_digest);
+        driver.restore(&store, &req).unwrap();
+        if version == 3 {
+            let mut bytes = fs::read(&base).unwrap();
+            bytes[9 * CLUSTER] ^= 1;
+            fs::write(&base, bytes).unwrap();
+            assert_eq!(
+                driver.restore(&store, &req).unwrap_err().code,
+                DriverErrorCode::InvalidArtifact
+            );
+        }
+    }
+}
+
+#[test]
+fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
+    for case in [
+        "external",
+        "missing",
+        "duplicate",
+        "unpaired",
+        "unreferenced",
+        "parent",
+        "snapshot-overlay",
+        "nested-typed",
+        "base-hardlink",
+        "base-symlink",
+        "stray-ram",
+        "external-data",
+        "unknown-extension",
+        "missing-format",
+        "duplicate-format",
+        "unsupported-format",
+        "missing-backing",
+        "backing-overflow",
+        "l1",
+        "l2",
+        "data",
+        "misaligned",
+        "compressed",
+        "features",
+        "encrypted",
+        "version",
+        "bits",
+        "overflow",
+        "truncated",
+        "hardlink",
+        "symlink",
+        "nested",
+        "magic",
+        "zero-l1",
+        "extra",
+        "reserved",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (driver, _, store) = fixture(tmp.path());
+        let avd = paired_layout(tmp.path());
+        let path = avd.join("userdata-qemu.img.qcow2");
+        let mut b = fs::read(&path).unwrap();
+        match case {
+            "external" => b = overlay_bytes("../userdata-qemu.img", "paired"),
+            "missing" => b = overlay_bytes("userdata-qemu.img", "other"),
+            "duplicate" => {
+                b[63] = 2;
+                b.copy_within(4 * CLUSTER..4 * CLUSTER + 64, 4 * CLUSTER + 64);
+            }
+            "unpaired" => fs::write(avd.join("unknown.img.qcow2"), &b).unwrap(),
+            "unreferenced" => {
+                fs::write(avd.join("other.img"), b"data").unwrap();
+                fs::write(
+                    avd.join("other.img.qcow2"),
+                    overlay_bytes("other.img", "paired"),
+                )
+                .unwrap();
+            }
+            "parent" => fs::OpenOptions::new()
+                .append(true)
+                .open(avd.join("snapshots/paired/snapshot.pb"))
+                .unwrap()
+                .write_all(&[106, 1, b'x'])
+                .unwrap(),
+            "nested-typed" => {
+                b[104..117].copy_from_slice(b"\xe2\x79\x2a\xca\0\0\0\x05qcow2");
+                let mut chained = overlay_bytes("/outside.img", "unused");
+                chained[60..72].fill(0);
+                fs::write(avd.join("userdata-qemu.img"), &chained[..1024]).unwrap();
+            }
+            "base-hardlink" => {
+                fs::hard_link(avd.join("userdata-qemu.img"), avd.join("alias")).unwrap()
+            }
+            "base-symlink" => {
+                fs::rename(avd.join("userdata-qemu.img"), avd.join("target")).unwrap();
+                symlink("target", avd.join("userdata-qemu.img")).unwrap();
+            }
+            "stray-ram" => fs::write(avd.join("ram.bin.dirty"), b"ram").unwrap(),
+            "external-data" => b[104..108].copy_from_slice(b"DATA"),
+            "unknown-extension" => b[104] = 42,
+            "missing-format" => b[104..120].fill(0),
+            "duplicate-format" => b.copy_within(104..120, 120),
+            "unsupported-format" => b[112..115].copy_from_slice(b"qed"),
+            "missing-backing" => {
+                b[8..20].fill(0);
+                b[104..120].fill(0);
+            }
+            "backing-overflow" => b[8..16].copy_from_slice(&(u64::MAX - 7).to_be_bytes()),
+            "snapshot-overlay" => fs::write(avd.join("snapshots/paired/data.qcow2"), &b).unwrap(),
+            "l1" => b[4 * CLUSTER + 5] = 1,
+            "l2" => b[5 * CLUSTER + 5] = 1,
+            "data" => b[6 * CLUSTER + 5] = 1,
+            "misaligned" => b[5 * CLUSTER + 7] = 2,
+            "compressed" => b[6 * CLUSTER] = 0x40,
+            "features" => b[79] = 4,
+            "encrypted" => b[35] = 1,
+            "version" => b[7] = 4,
+            "bits" => b[23] = 32,
+            "overflow" => b[64..72].fill(0xff),
+            "truncated" => b.truncate(7 * CLUSTER + 1),
+            "hardlink" => fs::hard_link(&path, avd.join("alias")).unwrap(),
+            "symlink" => {
+                fs::rename(&path, avd.join("target")).unwrap();
+                symlink("target", &path).unwrap();
+            }
+            "nested" => fs::write(avd.join("userdata-qemu.img"), &b[..1024]).unwrap(),
+            "magic" => b[0] = 0,
+            "zero-l1" => b[4 * CLUSTER + 11] = 0,
+            "extra" => b[4 * CLUSTER + 36..4 * CLUSTER + 40].fill(0xff),
+            "reserved" => b[6 * CLUSTER] = 0x10,
+            _ => unreachable!(),
+        }
+        fs::write(path, b).unwrap();
+        assert_eq!(
+            driver
+                .capture(&store, &capture_request(Some("paired")))
+                .unwrap_err()
+                .code,
+            DriverErrorCode::CapabilityUnsupported,
+            "{case}"
+        );
+    }
 }
 
 #[test]
