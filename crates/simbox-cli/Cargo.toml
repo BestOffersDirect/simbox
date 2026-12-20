@@ -1,9 +1,13 @@
 [package]
 name = "simbox-cli"
-version = "0.2.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "Native Simbox verification CLI and MCP server"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "simbox-v2"
@@ -23,7 +27,7 @@ python-compat = []
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-simbox-verify = { path = "../simbox-verify" }
+simbox-verify.workspace = true
 
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }

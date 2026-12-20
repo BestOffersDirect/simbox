@@ -1,11 +1,16 @@
 [package]
 name = "simbox-verify"
-version = "0.2.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "Semantic world comparison and pinned invariant verification"
 
+[lints]
+workspace = true
+
 [dependencies]
+simbox-world.workspace = true
 hex = "0.4"
 plist = { version = "1.7", default-features = false }
 roxmltree = "0.21"
@@ -17,6 +22,4 @@ sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
-# Temporary immutable source until the world crate lands in the root workspace.
-simbox-world = { git = "https://github.com/anshpay/simbox.git", rev = "1226122079acf5139c9f5a55057db3b8a1c1f689" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

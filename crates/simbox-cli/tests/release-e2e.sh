@@ -166,12 +166,15 @@ binary, mode = sys.argv[1:3]
 replaying = mode != "client" and len(sys.argv) > 3
 events = json.load(sys.stdin) if replaying else ["drop_after_commit", "upload", "retry"]
 
-def post(endpoint):
+def post(endpoint, *, expect_continue=False, media=b"application/json"):
     host, port = endpoint.rsplit(":", 1)
     with socket.create_connection((host,int(port)), timeout=3) as conn:
-        conn.sendall(b'POST /refunds HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
-                     b'Content-Type: application/json\r\nIdempotency-Key: refund-42\r\n'
-                     b'Content-Length: 13\r\n\r\n{"amount":42}')
+        headers = (b'POST /refunds HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+                   b'Content-Type: ' + media + b'\r\nIdempotency-Key: refund-42\r\n'
+                   b'Content-Length: 13\r\n')
+        # A 100-continue client withholds the body until the interim reply.
+        conn.sendall(headers + (b'Expect: 100-continue\r\n\r\n' if expect_continue
+                                else b'\r\n{"amount":42}'))
         response = bytearray()
         while True:
             try:
@@ -235,15 +238,20 @@ def agent_trial(server, upstream):
                 return result["structuredContent"]
             proxy = tool(1,"fault_arm",upstream=upstream,seed=91,epoch_ms=17,path_prefix="/refunds")["proxy"]
             assert tool(2,"clock_advance",expected_ms=17,millis=25)["epoch_ms"] == 42
+            assert post(proxy, expect_continue=True) == b"" and count() == 0
+            rejected = tool(3,"fault_events",cursor=0)["events"][-1]
+            assert rejected["event"] == "Failed"
             expect_loss(proxy)
-            expect_fired(tool(3,"fault_events",cursor=0)["events"])
+            expect_fired(tool(4,"fault_events",cursor=rejected["cursor"])["events"])
             server.shutdown()
             server.server_close()
-            offline = tool(4,"fault_replay")
+            offline = tool(5,"fault_replay")
+            # Identical bytes with an opaque media type cannot consume a JSON record.
+            assert post(offline["proxy"], media=b"application/octet-stream") == b""
             assert offline["replay"] and post(offline["proxy"]).startswith(b"HTTP/1.1 201")
-            assert tool(5,"fault_events")["events"][1]["event"]["Response"]["replay"]
+            assert tool(6,"fault_events")["events"][-1]["event"]["Response"]["replay"]
             assert count() == 1
-            assert tool(6,"fault_stop")["stopped"]
+            assert tool(7,"fault_stop")["stopped"]
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
@@ -327,6 +335,8 @@ Path("faults.json").write_text(json.dumps(events))
 minimal = cli("shrink", "--trace", "faults.json", "--cmd", *upload_cmd, "broken", refund_spec, sha(refund_spec))
 assert minimal["trace"] == ["drop_after_commit","upload","retry"], minimal
 assert minimal["failure_id"] == duplicate["receipt"]["failure_id"]
+print(json.dumps({"seed":duplicate["seed"], "failure_id":minimal["failure_id"],
+                  "trace":minimal["trace"]}, sort_keys=True))
 for protected in (False, True):
     world = Path(control["path"]) if protected else fork_dir
     subprocess.run([*upload_cmd, "fixed" if protected else "broken"], cwd=world, timeout=10, check=True)

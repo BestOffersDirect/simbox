@@ -27,6 +27,8 @@ Use the `digest` returned by `snap` for `$DIGEST` and the returned fork `path` a
 
 The chaos client runs in the current directory. Have it send HTTP/1.1 requests to the loopback `host:port` in `SIMBOX_PROXY`. The proxy sets `X-Simbox-Virtual-Time-Ms`, consumes a complete upstream response, records its status and closes the connection before forwarding it. This applies to the first matching POST by default. Change `--method` and `--count` to select other mutations. Success requires a zero client exit and the requested number of observed drops. Confirm actual database commits separately with a backend query. HTTPS interception and automatic rerouting are unsupported.
 
+Disable `Expect: 100-continue` on the client. The proxy closes requests with `Expect` before contacting the backend. For offline replay, use JSON, URL-encoded forms or plain text. The proxy forwards opaque bodies live but refuses to match them during replay, leaving the next recorded exchange available.
+
 ## Compare a rewrite
 
 ```sh
