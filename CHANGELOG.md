@@ -5,6 +5,22 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Added
+
+- Added `WorldStore::with_full_copy()` for explicit bounded buffered copy fallback (bypassing native cloning and kernel copy offload) and `WorldStore::recover_staging()` with nonblocking exclusive namespace locks to clean up interrupted capture and fork stages without mutating parents or published worlds (#200).
+- Added world-gate coverage for `SIGKILL` interruption after 17 synced bytes, partial write exhaustion (`/dev/full` on Linux, injected `ENOSPC` on macOS), concurrent SQLite capture convergence, and proxy rule/body/recording overflow limits, plus verified APFS, Linux Btrfs reflink, and copy-only storage measurements (#200; see [0.2.1 storage evidence](docs/PARITY.md#world-recovery-and-storage-evidence-in-021)).
+
+### Changed
+
+- Hardened ordered provenance routing and exact policy refusal verification across Kani bounded harnesses (two-node unwind bound 5), Quint/Apalache specs, and stateful property tests without changing runtime routing APIs (#197).
+- Hardened PyPI release verification with `skip-existing` reruns, bounded metadata refetch (up to 6 attempts within 3 minutes), and mandatory SHA-256 digest matching for all wheels and sdists before running the hosted native install matrix (#207).
+
+### Fixed
+
+- Added an EOF probe before publishing buffered file clones so sources whose readable bytes exceed reported `st_size` (such as zero-length procfs files) fail before publication while genuine empty files still copy cleanly (#200).
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
@@ -148,6 +164,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.2.1]: https://github.com/anshpay/simbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.7...v0.2.0
 [0.1.7]: https://github.com/anshpay/simbox/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/anshpay/simbox/compare/v0.1.5...v0.1.6
