@@ -383,6 +383,10 @@ impl Recorder {
         request: &Request<Bytes>,
         response: &Response<Bytes>,
     ) -> bool {
+        if self.overflow || self.entries.len() >= RECORDS {
+            self.overflow = true;
+            return false;
+        }
         let head_length = request.method() == Method::HEAD
             && response.status() != StatusCode::NO_CONTENT
             && valid_head_length(response.headers());
@@ -396,7 +400,6 @@ impl Recorder {
         };
         self.used = self.used.saturating_add(exchange.size());
         if self.used > LIMIT
-            || self.entries.len() >= RECORDS
             || exchange.response.body.len() > BODY_LIMIT
             || exchange
                 .request
@@ -424,6 +427,31 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_never_exports_a_partial_recording() {
+        let req = Request::get("/").body(Bytes::new()).unwrap();
+        let empty = Response::new(Bytes::new());
+        let mut recorder = Recorder::default();
+        for i in 0..RECORDS {
+            assert!(recorder.record(i as u64, &req, &empty));
+        }
+        assert_eq!(recorder.finish().unwrap().len(), RECORDS);
+        assert!(!recorder.record(RECORDS as u64, &req, &empty));
+        assert!(recorder.finish().is_err());
+
+        let mut recorder = Recorder::default();
+        let large = Response::builder()
+            .header("content-type", "text/plain")
+            .body(Bytes::from(vec![b'a'; BODY_LIMIT]))
+            .unwrap();
+        for i in 0..(LIMIT / BODY_LIMIT) - 1 {
+            assert!(recorder.record(i as u64, &req, &large));
+        }
+        assert!(!recorder.record(100, &req, &large));
+        assert!(!recorder.record(101, &req, &empty));
+        assert!(recorder.finish().is_err());
+    }
 
     #[test]
     fn nested_redirects_and_short_secret_names_are_redacted() {

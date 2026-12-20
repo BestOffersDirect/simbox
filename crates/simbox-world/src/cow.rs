@@ -4,7 +4,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, Permissions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use simbox_kernel::Sha256Digest;
 
 use crate::{invalid, open_files::OpenFiles};
+
+mod recovery;
+pub(crate) use recovery::recover;
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 const READ: OFlags = OFlags::RDONLY
@@ -275,9 +278,15 @@ fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
     }
 }
 
-fn cleanup_child(parent: &File, name: &OsStr, device: u64) -> io::Result<File> {
+fn cleanup_child(
+    parent: &File,
+    name: &OsStr,
+    device: u64,
+    expected: Option<u64>,
+) -> io::Result<File> {
     let before = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if before.st_dev as u64 != device
+        || expected.is_some_and(|ino| before.st_ino as u64 != ino)
         || FileType::from_raw_mode(before.st_mode) != FileType::Directory
     {
         return Err(invalid(
@@ -327,7 +336,7 @@ fn remove_contents(root: &File) -> io::Result<()> {
     dir.set_permissions(Permissions::from_mode(0o700))?;
     loop {
         if let Some(name) = drain_files(&dir)? {
-            let child = cleanup_child(&dir, &name, device)?;
+            let child = cleanup_child(&dir, &name, device, None)?;
             ancestors.push((dir.metadata()?.ino(), name));
             dir = child;
             continue;
@@ -362,8 +371,11 @@ enum Publication {
 
 impl Stage {
     pub fn new(parent: &File) -> io::Result<Self> {
+        Self::create(parent, unique())
+    }
+
+    fn create(parent: &File, name: OsString) -> io::Result<Self> {
         let parent = parent.try_clone()?;
-        let name = unique();
         let dir = mkdir(&parent, &name)?;
         Ok(Self {
             parent,
@@ -482,6 +494,8 @@ fn publish(from: &File, old: &OsStr, to: &File, new: &OsStr, directory: bool) ->
     ))
 }
 
+pub(crate) type Transfer = fn(&File, &File, &OsStr, bool) -> io::Result<(File, CloneMethod)>;
+
 pub(crate) fn clone_into(
     src: &File,
     dest: &File,
@@ -492,21 +506,48 @@ pub(crate) fn clone_into(
     if accelerate && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok() {
         return Ok((regular(dest, name)?, CloneMethod::Reflink));
     }
-    let mut out = create_file(dest, name)?;
+    let out = create_file(dest, name)?;
     #[cfg(target_os = "linux")]
     if accelerate && fs::ioctl_ficlone(&out, src).is_ok() {
         return Ok((out, CloneMethod::Reflink));
     }
+    out.set_len(0)?;
+    copy_bytes(src, dest, &out)?;
+    Ok((out, CloneMethod::Copy))
+}
+
+fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+// A File-to-File io::copy can use copy_file_range, which can itself
+// reflink. Explicit reads and writes exercise the full allocation path.
+pub(crate) fn copy_bytes(src: &File, dest: &File, mut out: impl Write) -> io::Result<()> {
     let size = src.metadata()?.len();
     let space = fs::fstatvfs(dest)?;
     if size > space.f_bavail.saturating_mul(space.f_frsize) {
         return Err(io::ErrorKind::StorageFull.into());
     }
-    out.set_len(0)?;
-    if io::copy(&mut src.take(size.saturating_add(1)), &mut out)? != size {
+    let mut reader = src.take(size);
+    let mut buf = [0; 64 * 1024];
+    while reader.limit() > 0 {
+        let n = read_retry(&mut reader, &mut buf)?;
+        if n == 0 {
+            return Err(invalid("source changed while copying"));
+        }
+        out.write_all(&buf[..n])?;
+    }
+    // Take stops at its budget even when the file still has readable
+    // bytes (including zero-sized procfs files). Probe the original fd.
+    if read_retry(&mut reader.into_inner(), &mut buf[..1])? != 0 || src.metadata()?.len() != size {
         return Err(invalid("source changed while copying"));
     }
-    Ok((out, CloneMethod::Copy))
+    Ok(())
 }
 
 fn split(path: &Path) -> io::Result<(File, &OsStr)> {
@@ -747,6 +788,11 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("copy")).unwrap(), b"prior");
         out.set_len(1).unwrap();
         assert_eq!(src.metadata().unwrap().len(), 5);
+
+        let empty = create_file(&parent, "empty".as_ref()).unwrap();
+        let (out, method) = clone_into(&empty, &parent, "empty-copy".as_ref(), false).unwrap();
+        assert_eq!(method, CloneMethod::Copy);
+        assert_eq!(out.metadata().unwrap().len(), 0);
     }
 
     #[test]

@@ -58,6 +58,32 @@ fn store_and_source_refuse_symlink_ancestors() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn buffered_clone_rejects_data_beyond_reported_size_but_allows_empty_files() {
+    use std::io::{ErrorKind, Read};
+
+    let tmp = common::Fixture::new();
+    let dest = tmp.path().join("copy");
+    // This regular procfs file has a stable zero st_size but yields data.
+    let source = Path::new("/proc/version");
+    assert_eq!(fs::metadata(source).unwrap().len(), 0);
+    fs::File::open(source)
+        .unwrap()
+        .read_exact(&mut [0])
+        .unwrap();
+    assert_eq!(
+        clone_file_cow(source, &dest).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(names(tmp.path()).is_empty());
+
+    let empty = tmp.path().join("empty");
+    fs::write(&empty, []).unwrap();
+    clone_file_cow(&empty, &dest).unwrap();
+    assert_eq!(fs::metadata(&dest).unwrap().len(), 0);
+}
+
+#[test]
 fn private_inodes_safe_modes_and_no_clobber() {
     let tmp = common::Fixture::new();
     let src = tmp.path().join("src");

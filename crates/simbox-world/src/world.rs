@@ -23,6 +23,9 @@ use crate::{
     open_files::OpenFiles,
 };
 
+#[cfg(test)]
+mod gates;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldSnapshot {
     pub digest: String,
@@ -208,6 +211,7 @@ pub struct WorldStore {
     snapshots: File,
     forks: File,
     cache: Mutex<Arc<Cache>>,
+    transfer: cow::Transfer,
 }
 
 fn sealed_mode(entry: &Entry) -> u32 {
@@ -240,10 +244,27 @@ impl WorldStore {
             forks: child("forks")?,
             root,
             cache: Mutex::default(),
+            transfer: cow::clone_into,
         };
         dir.sync_all()?;
         store.check_storage()?;
         Ok(store)
+    }
+
+    /// Disable native clones for every new snapshot and fork made by this
+    /// handle, including crash prefixes. Existing snapshots are still reused.
+    #[must_use]
+    pub fn with_full_copy(mut self) -> Self {
+        self.transfer = |src, dest, name, _| cow::clone_into(src, dest, name, false);
+        self
+    }
+
+    /// Remove abandoned, unpublished stages in this private store. A live
+    /// publisher or recovery returns WouldBlock without removing anything.
+    /// No published digest or fork label is a candidate for removal.
+    pub fn recover_staging(&self) -> io::Result<usize> {
+        self.check_storage()?;
+        cow::recover(&self.snapshots, &self.forks)
     }
 
     fn check_storage(&self) -> io::Result<()> {
@@ -309,8 +330,14 @@ impl WorldStore {
             cow::ensure_owned(&self.forks, label, &data)?;
             Some(fork.parent)
         } else {
-            // A path-only capture has no trusted lineage.
-            if !path.canonicalize()?.starts_with(self.root.join("forks")) {
+            // A path-only capture has no trusted lineage. Never mistake
+            // an unpublished stage or the fork namespace for a fork.
+            if let Ok(relative) = path.canonicalize()?.strip_prefix(self.root.join("forks")) {
+                let label = relative.iter().next().and_then(|s| s.to_str());
+                if label.is_none_or(|s| SafeSegment::new(s).is_err()) {
+                    return Err(invalid("expected a published fork label"));
+                }
+            } else {
                 cow::reject_overlap(path, &self.root)?;
             }
             None
@@ -345,10 +372,10 @@ impl WorldStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let mut stage = cow::Stage::new(&self.snapshots)?;
+        let (_guard, mut stage) = cow::Stage::for_store(&self.snapshots)?;
         encoded.write(&stage.dir)?;
         let tree = cow::mkdir(&stage.dir, "data".as_ref())?;
-        assemble(&tree, image.layout(), true)?;
+        assemble(&tree, image.layout(), true, self.transfer)?;
         let stamps = verify(&tree, &image.manifest, &Cache::new())?;
         image.recheck_source()?;
         cow::set_mode(&stage.dir, 0o500)?;
@@ -422,8 +449,8 @@ impl WorldStore {
             SafeSegment::new(label).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let label = label.as_str();
         self.check_storage()?;
-        let mut stage = cow::Stage::new(&self.forks)?;
-        assemble(&stage.dir, layout, false)?;
+        let (_guard, mut stage) = cow::Stage::for_store(&self.forks)?;
+        assemble(&stage.dir, layout, false, self.transfer)?;
         self.check_storage()?;
         stage.publish(label.as_ref())?;
         Ok(WorldFork {
@@ -436,7 +463,12 @@ impl WorldStore {
     }
 }
 
-fn assemble(root: &File, layout: Layout<'_>, seal: bool) -> io::Result<()> {
+fn assemble(
+    root: &File,
+    layout: Layout<'_>,
+    seal: bool,
+    transfer: cow::Transfer,
+) -> io::Result<()> {
     let mut directories = Vec::new();
     for (path, material) in layout {
         let parent = cow::parent(root, &path)?;
@@ -451,7 +483,7 @@ fn assemble(root: &File, layout: Layout<'_>, seal: bool) -> io::Result<()> {
             let src = material.source.file(&entry.path)?;
             // Truncated WALs need a writable handle. Use the original
             // exclusive creation descriptor even on APFS, never reopen by name.
-            let (out, _) = cow::clone_into(&src, &parent, name, material.truncate.is_none())?;
+            let (out, _) = transfer(&src, &parent, name, material.truncate.is_none())?;
             material.source.check_file(&entry.path, &src)?;
             if let Some(len) = material.truncate {
                 out.set_len(len)?;
