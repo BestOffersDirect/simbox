@@ -5,6 +5,17 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-20
+
+### Added
+
+- Added the runnable [offline-expense regression example](examples/offline-expense/README.md) (`examples/offline-expense/expense.py`, `demo.py`, `check.py`) exercising offline queue replay and SQLite v1-to-v2 schema migration, typed SQLite/JSON/plist/HTTP observation comparison, MCP session checks, malformed trace/evidence handling, and stale MCP clock updates (#202; see [0.2.2 verification](docs/PARITY.md#offline-expense-verification-in-022)).
+- Added the minimized failing schedule (`specs/offline-expense/minimal.json`, reducing 8 events to 5 while preserving the `http_duplicate` `failure_id`), digest-pinned spec and sidecar (`specs/offline-expense/expense.simspec`, `specs/offline-expense/expense.simspec.sha256`), passing idempotent fix control, `bisect` boundary across `baseline` and `buggy`, and documented comparison and fresh-install policy in [`docs/v2/COMPARISON_POLICY.md`](docs/v2/COMPARISON_POLICY.md), wired into `crates/simbox-cli/tests/release-e2e.sh` (#202).
+
+### Changed
+
+- Hardened PyPI release publication to poll the PEP 691 Simple index (`application/vnd.pypi.simple.v1+json`) until all wheels and the sdist report matching SHA-256 digests before starting `verify-install`, raised the digest verification step timeout to 7 minutes, and added bounded retries (up to 6 attempts with `--refresh-package simbox`) in `.github/scripts/v2-install.sh` for transient PyPI resolution/network errors while failing fast on non-transient or digest failures (#210).
+
 ## [0.2.1] - 2026-12-20
 
 ### Added
@@ -164,6 +175,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.2.2]: https://github.com/anshpay/simbox/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/anshpay/simbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.7...v0.2.0
 [0.1.7]: https://github.com/anshpay/simbox/compare/v0.1.6...v0.1.7
