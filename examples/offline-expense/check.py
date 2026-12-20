@@ -18,19 +18,22 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import demo
 import expense
 
 BINARY: Path
-APP = [sys.executable, "-I", str(expense.HERE / "expense.py")]
-POLICY = ["--spec", str(expense.SPEC), "--spec-sha256", expense.PIN]
-TRACE = expense.HERE / "trace.json"
-MINIMAL = json.loads((expense.HERE / "minimal.json").read_bytes())
+MINIMAL = expense.load_trace(expense.FIXTURES / "minimal.json")
+
+
+def contents(world: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in world.iterdir()}
 
 
 class ExpenseContract(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="offline expense "))
-        self.root = Path(tmp).resolve()
+        tmp = tempfile.TemporaryDirectory(prefix="offline expense ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
         self.env = {**os.environ, "SIMBOX_HOME": str(self.root / "home"), "LC_ALL": "C"}
         self.before = self.root / "before"
         expense.initialize(self.before)
@@ -42,57 +45,71 @@ class ExpenseContract(unittest.TestCase):
         world = self.root / mode
         shutil.copytree(self.before, world)
         if trace is None:
-            with TRACE.open("rb") as stream:
-                trace = expense.read_trace(stream)
+            trace = expense.load_trace(demo.TRACE)
         expense.run(world, mode, trace)
         return world
 
     def cli(self, *argv: str | Path, status: int = 0) -> dict[str, Any]:
-        result = subprocess.run(
-            [BINARY, *argv, "--json"], cwd=self.root, env=self.env, capture_output=True, timeout=90
-        )
-        self.assertEqual(result.returncode, status, (argv, result.stdout, result.stderr))
-        report: dict[str, Any] = json.loads(result.stdout)
-        return report
+        return demo.cli(BINARY, self.root, *argv, status=status)
 
     def verify(self, world: Path, status: int = 0) -> dict[str, Any]:
-        return self.cli("verify", "--before", self.before, "--world", world, *POLICY, status=status)
+        return self.cli(
+            "verify", "--before", self.before, "--world", world, *demo.POLICY, status=status
+        )
 
-    def test_rewrite(self) -> None:
-        original = {p.name: p.read_bytes() for p in self.before.iterdir()}
+    def test_installed_demo(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-E", "-s", "-B", demo.__file__, BINARY],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            timeout=240,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        saved = Path(report["directory"])
+        self.assertEqual(contents(saved / "before"), contents(self.before))
         self.assertEqual(hashlib.sha256(expense.SPEC.read_bytes()).hexdigest(), expense.PIN)
-        args: list[str | Path] = [
-            "equiv",
-            "--from",
-            self.before,
-            "--seed",
-            "0",
-            *POLICY,
-            "--old",
-            *APP,
-            "baseline",
-            TRACE,
-            "--new",
-            *APP,
-        ]
-        bad = self.cli(*args, "buggy", TRACE, status=1)
+        sidecar = expense.SPEC.with_suffix(".simspec.sha256")
+        self.assertEqual(sidecar.read_text(encoding="ascii").strip(), expense.PIN)
+        bad = report["buggy"]
         witness = bad["first_difference"]
         self.assertEqual((witness["kind"], witness["table"]), ("extra_row", "charges"))
         self.assertEqual(
             witness["actual"], {"seq": 2, "op": "travel-42", "expense_id": 42, "cents": 1299}
         )
         self.assertEqual(bad["receipt"]["first_difference"]["kind"], "http_duplicate")
-        self.assertEqual(
-            bad["receipt"]["failure_id"], self.verify(self.play("buggy"), 1)["failure_id"]
-        )
-        good = self.cli(*args, "fixed", TRACE)
+        good = report["fixed"]
         self.assertTrue(good["equivalent"])
         self.assertTrue(good["receipt"]["passed"])
         self.assertEqual(good["receipt"]["seeds_checked"], [0])
         self.assertEqual(good["receipt"]["spec_sha256"], expense.PIN)
         self.assertEqual(good["receipt"]["checkpoint_sha256"], bad["checkpoint_sha256"])
         self.assertNotEqual(good["candidate_sha256"], bad["candidate_sha256"])
-        self.assertEqual(original, {p.name: p.read_bytes() for p in self.before.iterdir()})
+        small = report["reduction"]
+        self.assertEqual(small["trace"], MINIMAL)
+        self.assertEqual(json.loads((saved / "minimal.json").read_bytes()), MINIMAL)
+        self.assertEqual(small["failure_id"], bad["receipt"]["failure_id"])
+        self.assertEqual(small["failure_id"], report["verification"]["buggy"]["failure_id"])
+        self.assertTrue(report["verification"]["fixed"]["passed"])
+        self.assertEqual(len(MINIMAL), 5)
+        self.assertEqual(small["original_steps"], 8)
+        self.assertEqual(
+            small["passes"] + small["failures"] + small["other_failures"], 2 * small["probes"]
+        )
+        self.assertEqual(report["boundary"]["last_good"]["revision"], "baseline")
+        self.assertEqual(report["boundary"]["first_bad"]["revision"], "buggy")
+        self.assertTrue(self.cli("diff", saved / "baseline", saved / "fixed")["equivalent"])
+
+    def test_removing_any_event_loses_the_duplicate(self) -> None:
+        for index, event in enumerate(MINIMAL):
+            with self.subTest(remove=event):
+                probe = self.root / f"probe-{index}"
+                shutil.copytree(self.before, probe)
+                expense.run(probe, "buggy", MINIMAL[:index] + MINIMAL[index + 1 :])
+                # Even incomplete schedules can violate another invariant.
+                failure = self.verify(probe, 1)["first_difference"]
+                self.assertEqual(failure["kind"], "json_field_equals")
 
     def test_commit_precedes_retry(self) -> None:
         lost = self.play("buggy", MINIMAL[:-1])
@@ -104,32 +121,6 @@ class ExpenseContract(unittest.TestCase):
             )
         self.assertEqual(json.loads((lost / "client.json").read_bytes())["acknowledged"], [])
         self.assertTrue(self.verify(self.fixed)["passed"])
-
-    def test_shrink_and_bisect(self) -> None:
-        bad = self.verify(self.play("buggy"), 1)
-        good = self.verify(self.fixed)
-        small = self.cli(
-            "shrink", "--trace", TRACE, "--retries", "2", "--cmd", *APP, "replay", BINARY
-        )
-        self.assertEqual(small["trace"], MINIMAL)
-        self.assertEqual(small["failure_id"], bad["failure_id"])
-        self.assertEqual(small["original_steps"], 8)
-        self.assertEqual(
-            small["passes"] + small["failures"] + small["other_failures"], 2 * small["probes"]
-        )
-        history = {
-            "checkpoint": "before",
-            "checkpoint_sha256": good["checkpoint_sha256"],
-            "spec_sha256": expense.PIN,
-            "revisions": [
-                {"revision": mode, "world": mode, "artifact_sha256": r["world_sha256"]}
-                for mode, r in (("fixed", good), ("buggy", bad))
-            ],
-        }
-        (self.root / "history.json").write_text(json.dumps(history), encoding="utf-8")
-        boundary = self.cli("bisect", "--history", "history.json", *POLICY)
-        self.assertEqual(boundary["verdict"], "Exact")
-        self.assertEqual(boundary["first_bad"]["revision"], "buggy")
 
     def test_formatting_does_not_change_semantics(self) -> None:
         prefs = self.other / "prefs.plist"
@@ -165,7 +156,12 @@ class ExpenseContract(unittest.TestCase):
         self.assertEqual(self.verify(self.other, 1)["first_difference"]["kind"], "sqlite_row_count")
 
     def test_migration_must_preserve_the_queued_purchase(self) -> None:
+        with closing(sqlite3.connect(self.other / "expenses.sqlite")) as db:
+            db.execute("PRAGMA user_version = 1")
+        diff = self.cli("diff", self.fixed, self.other, status=1)
+        self.assertEqual(diff["first_difference"]["kind"], "user_version_changed")
         with closing(sqlite3.connect(self.other / "expenses.sqlite")) as db, db:
+            db.execute("PRAGMA user_version = 2")
             db.execute("DELETE FROM expenses WHERE id=42")
         d = self.verify(self.other, 1)["first_difference"]
         self.assertEqual((d["kind"], d["key"]), ("missing_row", {"id": 42}))
@@ -198,10 +194,47 @@ class ExpenseContract(unittest.TestCase):
                         ],
                         "http_changed",
                     )
+        # Generic HTTP diff observes server mutations. The pinned JSON rule
+        # also requires the client's acknowledgement evidence.
+        rows[0]["acknowledged"] = True
+        wire.write_text(json.dumps(rows), encoding="utf-8")
+        self.assertTrue(self.cli("diff", self.fixed, self.other)["equivalent"])
+        self.assertEqual(
+            self.verify(self.other, 1)["first_difference"]["kind"], "json_field_equals"
+        )
+
+    def test_unsafe_paths_and_damaged_queue_are_rejected_before_migration(self) -> None:
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(ValueError, "regular trace"):
+            expense.load_trace(fifo)
+        link = self.root / "trace"
+        link.symlink_to(demo.TRACE)
+        with self.assertRaises(OSError):
+            expense.load_trace(link)
+        path = self.before / "expenses.sqlite"
+        saved = contents(self.before)
+        alias = self.root / "alias"
+        os.link(path, alias)
+        with self.assertRaisesRegex(ValueError, "private fixture"):
+            expense.run(self.before, "fixed", MINIMAL)
+        alias.unlink()
+        self.assertEqual(contents(self.before), saved)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM outbox")
+        damaged = contents(self.before)
+        with self.assertRaisesRegex(ValueError, "queued travel-42"):
+            expense.run(self.before, "fixed", MINIMAL)
+        self.assertEqual(contents(self.before), damaged)
 
     def test_trace_validation_precedes_mutation(self) -> None:
+        original = contents(self.before)
+        malformed = self.root / "invalid.json"
         for raw in (
             b"{}",
+            b'["migrate", "reconnect", "wrong"]',
+            b"[" * 1500 + b"]" * 1500,
+            b"\xff",
             b'[["sync"]]',
             b'["unknown"]',
             b"[]" + b" " * 4095,
@@ -209,6 +242,21 @@ class ExpenseContract(unittest.TestCase):
         ):
             with self.subTest(size=len(raw)), self.assertRaises(ValueError):
                 expense.read_trace(io.BytesIO(raw))
+            malformed.write_bytes(raw)
+            run = subprocess.run(
+                [*demo.APP, "buggy", malformed],
+                cwd=self.before,
+                env=self.env,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertTrue(run.stderr.startswith(b"expense: "), run.stderr)
+            self.assertNotIn(b"Traceback", run.stderr)
+            self.assertEqual(original, contents(self.before))
+        with self.assertRaises(ValueError):
+            expense.run(self.before, "buggy", ["migrate", "wrong"])
+        self.assertEqual(original, contents(self.before))
         with self.assertRaises(FileExistsError):
             expense.initialize(self.before)
         with self.assertRaises(ValueError):
@@ -216,6 +264,8 @@ class ExpenseContract(unittest.TestCase):
         self.assertTrue(self.verify(self.fixed)["passed"])
 
     def test_bad_inputs_are_errors(self) -> None:
+        before = contents(self.before)
+        fixed = contents(self.fixed)
         for name, payload in (
             ("client.json", rb'{"a":1,"\u0061":2}'),
             ("prefs.plist", b"not a plist"),
@@ -225,7 +275,11 @@ class ExpenseContract(unittest.TestCase):
             with self.subTest(name=name):
                 path = self.other / name
                 path.write_bytes(payload)
-                self.assertFalse(self.verify(self.other, 2)["ok"])
+                damaged = contents(self.other)
+                error = self.verify(self.other, 2)
+                self.assertFalse(error["ok"])
+                self.assertTrue(error["error"])
+                self.assertEqual(contents(self.other), damaged)
                 path.write_bytes((self.fixed / name).read_bytes())
         changed = self.root / "tampered.simspec"
         changed.write_bytes(expense.SPEC.read_bytes() + b"\n")
@@ -242,6 +296,8 @@ class ExpenseContract(unittest.TestCase):
             status=2,
         )
         self.assertIn("mismatch", error["error"])
+        self.assertEqual(contents(self.before), before)
+        self.assertEqual(contents(self.fixed), fixed)
 
     def test_mcp_clock_and_verification(self) -> None:
         calls = [
@@ -254,6 +310,7 @@ class ExpenseContract(unittest.TestCase):
             ("fault_arm", dict(upstream="127.0.0.1:1", epoch_ms=10)),
             ("clock_advance", dict(expected_ms=10, millis=5)),
             ("clock_advance", dict(expected_ms=10, millis=50)),
+            ("clock_advance", dict(expected_ms=15, millis="1")),
             ("clock_advance", dict(expected_ms=15, millis=1)),
             ("fault_stop", {}),
         ]
@@ -267,24 +324,32 @@ class ExpenseContract(unittest.TestCase):
                 for i, (name, args) in enumerate(calls, 1)
             ),
         ]
+        original = contents(self.fixed)
+        # A malformed frame between calls must not consume the following request.
+        lines = [json.dumps(message) for message in messages]
+        lines.insert(-2, '{"jsonrpc":')
         result = subprocess.run(
             [BINARY, "mcp"],
             cwd=self.root,
             env=self.env,
             timeout=15,
             check=True,
-            input="".join(json.dumps(m) + "\n" for m in messages).encode(),
+            input=("\n".join(lines) + "\n").encode(),
             capture_output=True,
         )
         replies = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertEqual([r["id"] for r in replies], list(range(7)))
-        outcomes = [r["result"] for r in replies[1:]]
+        self.assertNotIn(b"panicked", result.stderr)
+        self.assertEqual(contents(self.fixed), original)
+        self.assertEqual([r["id"] for r in replies], [0, 1, 2, 3, 4, 5, None, 6, 7])
+        self.assertEqual(replies[5]["error"]["code"], -32602)
+        self.assertEqual(replies[6]["error"]["code"], -32700)
+        outcomes = [r["result"] for r in replies[1:] if "result" in r]
         self.assertEqual(
             [r["isError"] for r in outcomes], [False, False, False, True, False, False]
         )
         data = [r["structuredContent"] for r in outcomes]
         self.assertEqual(data[0], self.verify(self.fixed))
-        self.assertIn("stale", data[3]["error"])
+        self.assertEqual(data[3]["error"], "stale clock value")
         self.assertEqual((data[2]["epoch_ms"], data[4]["epoch_ms"]), (15, 16))
 
 

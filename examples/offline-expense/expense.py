@@ -9,6 +9,7 @@ import plistlib
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -19,8 +20,10 @@ from socketserver import BaseServer
 from typing import Any, BinaryIO
 
 HERE = Path(__file__).resolve().parent
-SPEC = HERE / "expense.simspec"
-PIN = (HERE / "expense.simspec.sha256").read_text(encoding="ascii").strip()
+FIXTURES = HERE.parents[1] / "specs" / "offline-expense"
+SPEC = FIXTURES / "expense.simspec"
+# Replay every probe against the reviewed policy, even if the sidecar changes.
+PIN = "31f8a46acb4f6c5d0c9fc7f8f8ca5bb66c506f79a6a7a9bd27f394eb8efffc0f"
 EVENTS = {"migrate", "reconnect", "drop_after_commit", "sync", "retry"}
 
 
@@ -68,7 +71,7 @@ def post(db: sqlite3.Connection, mode: str, drop: bool, wire: list[dict[str, Any
                     ).fetchone()
                 else:
                     first = db.execute(
-                        "INSERT OR IGNORE INTO receipts VALUES (?)", (operation,)
+                        "INSERT INTO receipts VALUES (?) ON CONFLICT(op) DO NOTHING", (operation,)
                     ).rowcount
                     # Regression: the rewrite ignores a rejected duplicate claim.
                     charge = mode == "buggy" or first == 1
@@ -115,11 +118,7 @@ def post(db: sqlite3.Connection, mode: str, drop: bool, wire: list[dict[str, Any
         return True
 
 
-def read_trace(stream: BinaryIO) -> list[str]:
-    data = stream.read(4097)
-    if len(data) > 4096:
-        raise ValueError("trace exceeds 4096 bytes")
-    events = json.loads(data)
+def validate(events: object) -> list[str]:
     if (
         not isinstance(events, list)
         or len(events) > 64
@@ -129,17 +128,49 @@ def read_trace(stream: BinaryIO) -> list[str]:
     return events
 
 
+def read_trace(stream: BinaryIO) -> list[str]:
+    data = stream.read(4097)
+    if len(data) > 4096:
+        raise ValueError("trace exceeds 4096 bytes")
+    try:
+        return validate(json.loads(data.decode("utf-8")))
+    except RecursionError as exc:
+        raise ValueError("trace nesting is too deep") from exc
+
+
+def load_trace(path: Path) -> list[str]:
+    def open_input(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+    with open(path, "rb", opener=open_input) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("expected a regular trace file")
+        return read_trace(stream)
+
+
 def run(root: Path, mode: str, events: list[str]) -> None:
-    if mode not in {"baseline", "buggy", "fixed"} or not isinstance(events, list):
-        raise ValueError("invalid implementation or trace")
+    if mode not in {"baseline", "buggy", "fixed"}:
+        raise ValueError("invalid implementation")
+    validate(events)
     ready = online = drop = uncertain = False
     wire: list[dict[str, Any]] = []
     path = root / "expenses.sqlite"
-    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+    if root.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("expected a private fixture database")
+    for suffix in ("-journal", "-wal", "-shm"):
+        if os.path.lexists(path.with_name(path.name + suffix)):
+            raise ValueError("expected a closed fixture database without sidecars")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema = OFF")
         if db.execute("PRAGMA user_version").fetchone() != (1,):
             raise ValueError("start from a fresh copy of schema version 1")
+        for name in ("client.json", "server.json", "wire.http.json"):
+            if os.path.lexists(root / name):
+                raise FileExistsError(f"refusing to replace {name}")
+        if db.execute("SELECT * FROM expenses LIMIT 2").fetchall() != [
+            (42, 1299, "USD")
+        ] or db.execute("SELECT * FROM outbox LIMIT 2").fetchall() != [(42, "travel-42")]:
+            raise ValueError("expected the queued travel-42 purchase")
         for event in events:
             if event == "migrate" and not ready:
                 migrate(db)
@@ -227,10 +258,13 @@ def main() -> int:
     elif args.mode == "replay":
         return replay(args.binary)
     else:
-        with args.trace.open("rb") as stream:
-            run(Path.cwd(), args.mode, read_trace(stream))
+        run(Path.cwd(), args.mode, load_trace(args.trace))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, sqlite3.Error, RuntimeError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"expense: {exc}\n")
+        sys.exit(2)
