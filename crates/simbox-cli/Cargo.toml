@@ -26,5 +26,5 @@ serde_json = "1"
 simbox-verify = { path = "../simbox-verify" }
 
 [dev-dependencies]
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"

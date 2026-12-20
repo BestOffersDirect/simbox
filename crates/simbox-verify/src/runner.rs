@@ -97,17 +97,36 @@ fn run_with_limit(
     trace: Option<&Path>,
     limit: Duration,
 ) -> Result<(i32, Vec<u8>)> {
+    execute(args, cwd, seed, trace, limit, None)
+}
+
+pub(crate) fn run_proxy(args: &[String], seed: u64, proxy: std::net::SocketAddr) -> Result<i32> {
+    Ok(execute(args, &env::current_dir()?, seed, None, LIMIT, Some(proxy))?.0)
+}
+
+fn execute(
+    args: &[String],
+    cwd: &Path,
+    seed: u64,
+    trace: Option<&Path>,
+    limit: Duration,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<(i32, Vec<u8>)> {
     let mut cmd = Command::new(program(args, cwd)?);
     cmd.args(&args[1..])
         .current_dir(cwd)
         .process_group(0)
         .env("LC_ALL", "C")
+        .env("PWD", cwd)
         .env("SIMBOX_WORLD", cwd)
         .env("SIMBOX_SEED", seed.to_string())
         .env_remove("SIMBOX_TRACE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(addr) = proxy {
+        cmd.env("SIMBOX_PROXY", addr.to_string());
+    }
     if let Some(input) = trace {
         cmd.env("SIMBOX_TRACE", input)
             .stdin(File::open(input)?)

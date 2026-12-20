@@ -9,11 +9,14 @@ description = "Semantic world comparison and pinned invariant verification"
 hex = "0.4"
 plist = { version = "1.7", default-features = false }
 roxmltree = "0.21"
-rusqlite = { version = "0.40", features = ["bundled", "extra_check", "hooks", "limits"] }
+rusqlite = { version = "0.44", features = ["bundled", "extra_check", "hooks", "limits"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
+# Temporary immutable source until the world crate lands in the root workspace.
+simbox-world = { git = "https://github.com/anshpay/simbox.git", rev = "aff65f0b6b6bcedd3440bc90fb81e7bced78543f" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

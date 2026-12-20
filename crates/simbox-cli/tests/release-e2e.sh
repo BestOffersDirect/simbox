@@ -42,6 +42,13 @@ with sqlite3.connect(db) as conn:
     conn.executemany("INSERT INTO expenses VALUES(?, ?, ?)", [(1, "paid", 90), (42, "pending", 123)])
 conn.close()
 original = sha(db)
+snap = cli("snap", start, "--epoch-ms", "17")
+fork = cli("fork", snap["digest"], "--label", "retry")
+control = cli("fork", snap["digest"], "--label", "control")
+assert control["epoch_ms"] == fork["epoch_ms"] == 17
+fork_dir = Path(fork["path"])
+assert cli("diff", start, fork_dir)["equivalent"]
+assert cli("fork", snap["digest"], "--label", "retry", status=2)["ok"] is False
 
 upgrade = root / "upgrade.py"
 upgrade.write_text("""
@@ -149,23 +156,106 @@ expected = 1
 
 upload = root / "upload.py"
 upload.write_text(r"""
-import json, sqlite3, subprocess, sys
+import json, os, socket, sqlite3, subprocess, sys
 from pathlib import Path
 from threading import Thread
-from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-mode = sys.argv[1]
 world = Path.cwd()
-replaying = len(sys.argv) > 2
+binary, mode = sys.argv[1:3]
+replaying = mode != "client" and len(sys.argv) > 3
 events = json.load(sys.stdin) if replaying else ["drop_after_commit", "upload", "retry"]
 
+def post(endpoint):
+    host, port = endpoint.rsplit(":", 1)
+    with socket.create_connection((host,int(port)), timeout=3) as conn:
+        conn.sendall(b'POST /refunds HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+                     b'Content-Type: application/json\r\nIdempotency-Key: refund-42\r\n'
+                     b'Content-Length: 13\r\n\r\n{"amount":42}')
+        response = bytearray()
+        while True:
+            try:
+                block = conn.recv(4096)
+            except ConnectionResetError:
+                break
+            if not block:
+                break
+            response.extend(block)
+            assert len(response) <= 16384
+        return bytes(response)
+
+
+def count():
+    with sqlite3.connect("refunds.db") as db:
+        n = db.execute("SELECT count(*) FROM refunds").fetchone()[0]
+    db.close()
+    return n
+
+
+def expect_loss(proxy):
+    assert post(proxy) == b""
+    assert count() == 1
+
+
+def expect_fired(timeline):
+    assert timeline[1]["event"]["Response"]["status"] == 201, timeline
+    assert timeline[2]["event"] == {"Fault":"DropAfterCommit"}, timeline
+    assert timeline[1]["request_id"] == timeline[2]["request_id"]
+    assert timeline[1]["unix_ms"] == 42
+
+
+if mode == "client":
+    proxy = os.environ["SIMBOX_PROXY"]
+    expect_loss(proxy)
+    if "retry" in sys.argv[3:]:
+        assert post(proxy).startswith(b"HTTP/1.1 201")
+    sys.exit(0)
+
+
+def rpc(proc, ident, method, **params):
+    message = dict(jsonrpc="2.0",method=method,params=params)
+    if ident is not None:
+        message["id"] = ident
+    print(json.dumps(message), file=proc.stdin, flush=True)
+    if ident is None:
+        return
+    reply = json.loads(proc.stdout.readline())
+    assert reply["id"] == ident and "error" not in reply, reply
+    return reply["result"]
+
+
+def agent_trial(server, upstream):
+    with subprocess.Popen([binary,"mcp"],text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
+        try:
+            rpc(proc,0,"initialize",protocolVersion="2025-06-18")
+            rpc(proc,None,"notifications/initialized")
+            def tool(ident, name, **args):
+                result = rpc(proc,ident,"tools/call",name=name,arguments=args)
+                assert not result["isError"], result
+                return result["structuredContent"]
+            proxy = tool(1,"fault_arm",upstream=upstream,seed=91,epoch_ms=17,path_prefix="/refunds")["proxy"]
+            assert tool(2,"clock_advance",expected_ms=17,millis=25)["epoch_ms"] == 42
+            expect_loss(proxy)
+            expect_fired(tool(3,"fault_events",cursor=0)["events"])
+            server.shutdown()
+            server.server_close()
+            offline = tool(4,"fault_replay")
+            assert offline["replay"] and post(offline["proxy"]).startswith(b"HTTP/1.1 201")
+            assert tool(5,"fault_events")["events"][1]["event"]["Response"]["replay"]
+            assert count() == 1
+            assert tool(6,"fault_stop")["stopped"]
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+
 class Refunds(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = self.headers["Idempotency-Key"]
         with sqlite3.connect(self.server.db) as db:
-            if mode == "fixed":
+            if mode in ("fixed", "mcp"):
                 cursor = db.execute("INSERT INTO refunds SELECT ? WHERE NOT EXISTS (SELECT 1 FROM refunds WHERE op_id=?)", (key,key))
             elif mode == "legacy":
                 db.execute("BEGIN IMMEDIATE")
@@ -178,11 +268,10 @@ class Refunds(BaseHTTPRequestHandler):
                    body=body, committed=cursor is not None and cursor.rowcount == 1)
         with self.server.wire.open("a") as stream:
             print(json.dumps(row), file=stream)
-        if self.server.drop:
-            self.server.drop = False
-            self.close_connection = True
-            return
+        if self.headers.get("X-Simbox-Virtual-Time-Ms"):
+            assert self.headers["X-Simbox-Virtual-Time-Ms"] == "42"
         self.send_response_only(201)
+        self.send_header("Content-Length","0")
         self.end_headers()
 
 
@@ -190,40 +279,42 @@ with HTTPServer(("127.0.0.1", 0), Refunds) as server:
     server.db = world / "refunds.db"
     server.wire = world / "wire.jsonl"
     server.wire.touch()
-    server.drop = False
     with sqlite3.connect(server.db) as db_conn:
         db_conn.execute("CREATE TABLE refunds(op_id TEXT)")
     db_conn.close()
     thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
-        retry = False
-        for event in events:
-            if event == "drop_after_commit":
-                server.drop = True
-                continue
-            if event != "upload" and not (event == "retry" and retry):
-                continue
-            http = HTTPConnection(*server.server_address, timeout=3)
-            try:
-                http.request("POST", "/refunds", '{"amount":42}', {"Idempotency-Key":"refund-42"})
-                assert http.getresponse().status == 201
-                retry = False
-            except RemoteDisconnected:
-                retry = True
-            finally:
-                http.close()
+        upstream = "%s:%d" % server.server_address
+        if mode == "mcp":
+            agent_trial(server, upstream)
+        elif "upload" in events:
+            where = events.index("upload")
+            if "drop_after_commit" in events[:where]:
+                chaos = subprocess.run(
+                    [binary,"chaos","--json","--upstream",upstream,"--path-prefix","/refunds",
+                     "--seed","91","--epoch-ms","42","--fault","drop_after_commit",
+                     "--cmd",sys.executable,"-I",__file__,binary,"client",*events[where+1:]],
+                    capture_output=True,timeout=10,check=True)
+                evidence = json.loads(chaos.stdout)
+                assert evidence["passed"] and evidence["drops"] == 1
+                expect_fired(evidence["events"])
+            else:
+                assert post(upstream).startswith(b"HTTP/1.1 201")
     finally:
         server.shutdown()
         thread.join(3)
 if replaying:
-    result = subprocess.run([sys.argv[2], "verify", "--spec", sys.argv[3], "--spec-sha256",
+    result = subprocess.run([binary, "verify", "--spec", sys.argv[3], "--spec-sha256",
                              sys.argv[4], "--world", ".", "--json"], timeout=5)
     sys.exit(result.returncode)
-assert not retry and not server.drop
+assert count() == (2 if mode == "broken" else 1)
 """)
-upload_cmd = [sys.executable, "-I", str(upload)]
-compare = ["equiv", "--from", start, "--spec", refund_spec, "--spec-sha256", sha(refund_spec),
+upload_cmd = [sys.executable, "-I", str(upload), binary]
+agent_dir = root / "agent"
+agent_dir.mkdir()
+subprocess.run([*upload_cmd, "mcp"], cwd=agent_dir, timeout=15, check=True)
+compare = ["equiv", "--from", fork_dir, "--spec", refund_spec, "--spec-sha256", sha(refund_spec),
            "--seed", "91", "--old", *upload_cmd, "legacy", "--new", *upload_cmd]
 duplicate = cli(*compare, "broken", status=1)
 assert duplicate["first_difference"]["kind"] == "extra_row", duplicate
@@ -233,12 +324,11 @@ dedup = cli(*compare, "fixed")
 assert dedup["equivalent"] and dedup["receipt"]["passed"]
 events = ["open","drop_after_commit","tick","upload","back","retry","close"]
 Path("faults.json").write_text(json.dumps(events))
-minimal = cli("shrink", "--trace", "faults.json", "--cmd", *upload_cmd, "broken", binary, refund_spec, sha(refund_spec))
+minimal = cli("shrink", "--trace", "faults.json", "--cmd", *upload_cmd, "broken", refund_spec, sha(refund_spec))
 assert minimal["trace"] == ["drop_after_commit","upload","retry"], minimal
 assert minimal["failure_id"] == duplicate["receipt"]["failure_id"]
 for protected in (False, True):
-    world = root / ("dedup" if protected else "duplicate")
-    world.mkdir()
+    world = Path(control["path"]) if protected else fork_dir
     subprocess.run([*upload_cmd, "fixed" if protected else "broken"], cwd=world, timeout=10, check=True)
     result = cli("verify", "--spec", refund_spec, "--spec-sha256", sha(refund_spec),
                  "--world", world, status=int(not protected))
@@ -246,7 +336,9 @@ for protected in (False, True):
     if not protected:
         assert result["first_difference"]["kind"] == "http_duplicate"
     assert len((world / "wire.jsonl").read_text().splitlines()) == 2
-print("Lost HTTP acknowledgement reproduced, duplicate commit detected, idempotent retry passed")
+assert sha(db) == original and not (start / "refunds.db").exists()
+assert cli("snap", start, "--epoch-ms", "17")["digest"] == snap["digest"]
+print("Live proxy and offline replay passed. Lost HTTP acknowledgement reproduced, duplicate commit detected, idempotent retry passed")
 
 def request(method, **params):
     return dict(jsonrpc="2.0", method=method, params=params)
@@ -261,21 +353,25 @@ requests = [
     dict(request("tools/call", name="simbox_bisect", arguments={"spec":str(spec),"history":"history.json"}), id=5),
     dict(request("tools/call", name="simbox_discover"), id=6),
     dict(request("tools/call", name="simbox_shrink", arguments={"trace":"trace.json","cmd":[sys.executable,"-I",str(replay)]}), id=7),
+    dict(request("tools/call", name="world_snap", arguments={"world":str(start),"epoch_ms":17}), id=8),
+    dict(request("tools/call", name="world_fork", arguments={"digest":snap["digest"],"label":"agent-fork"}), id=9),
 ]
 wire = "".join(json.dumps(r)+"\n" for r in requests)
 rpc = subprocess.run([binary,"mcp"],input=wire,text=True,capture_output=True,check=True,timeout=60)
 answers = [json.loads(s) for s in rpc.stdout.splitlines()]
-assert [r["id"] for r in answers] == [0,1,"d",3,4,5,6,7], answers
+assert [r["id"] for r in answers] == [0,1,"d",3,4,5,6,7,8,9], answers
 assert answers[0]["result"]["protocolVersion"] == "2025-06-18"
 assert len(answers[1]["result"]["tools"]) >= 6
 results = [r["result"]["structuredContent"] for r in answers[2:]]
 assert results[0]["first_difference"] == d and results[1]["passed"] and results[2]["first_difference"] == d
 assert results[3]["verdict"] == "Exact" and "simbox_verify" in results[4]["tools"]
 assert results[5]["trace"] == small["trace"]
+assert results[6]["digest"] == results[7]["parent_digest"] == snap["digest"]
+assert cli("diff", start, results[7]["path"])["equivalent"]
 starter = cli("init-spec")
 assert cli("verify", "--world", starter["world"], "--spec", starter["spec"])["passed"]
 assert not cli("init-spec", status=2)["ok"]
-print("SQLite migration caught pending expense 42, fixed receipt verified, 12 → 3 steps, all six MCP tools passed")
+print("SQLite migration caught pending expense 42, fixed receipt verified, 12 → 3 steps, all 13 MCP tools passed")
 os.chdir("/")
 tmp.cleanup()
 PY

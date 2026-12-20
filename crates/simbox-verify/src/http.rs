@@ -74,13 +74,13 @@ fn duplicate(
         {
             continue;
         }
-        let key = m
-            .idempotency_key
-            .as_deref()
-            .or_else(|| m.body.get("op_id")?.as_str());
-        let identity = match key {
-            Some(id) if !id.is_empty() => json!({"id":id}),
-            _ => json!({"body":m.body}),
+        let identity = match m.idempotency_key.as_deref().filter(|key| !key.is_empty()) {
+            Some(id) => json!({"id":id}),
+            None => match m.body.get("op_id") {
+                Some(Value::String(id)) if !id.is_empty() => json!({"id":id}),
+                Some(Value::Number(id)) => json!({"id":id}),
+                _ => json!({"body":m.body}),
+            },
         };
         let op = json!({"method":m.method,"path":m.path,"operation":identity});
         if let Some(first) = seen.insert(op.to_string(), i) {

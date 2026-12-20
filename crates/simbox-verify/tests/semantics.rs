@@ -337,3 +337,24 @@ fn unique_indexes_and_unnamed_xml_properties() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn large_json_numbers_preserve_replay_and_difference_identity() -> Test {
+    let (a, b) = (tempdir()?, tempdir()?);
+    let trace = a.path().join("trace.json");
+    fs::write(&trace, "[18446744073709551617]")?;
+    fs::write(b.path().join("trace.json"), "[18446744073709551616]")?;
+    let d = diff(a.path(), b.path())?
+        .first_difference
+        .ok_or("rounded number")?;
+    assert_eq!(d.pointer.as_deref(), Some("/0"));
+    let input = simbox_verify::read_json(&trace)?;
+    let reduced = simbox_verify::shrink::ddmin(input, 1, |steps| {
+        Ok((serde_json::to_string(steps)? == "[18446744073709551617]").then(|| "precise".into()))
+    })?;
+    assert_eq!(
+        serde_json::to_string(&reduced.trace)?,
+        "[18446744073709551617]"
+    );
+    Ok(())
+}

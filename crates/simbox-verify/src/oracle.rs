@@ -9,6 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, path::Path};
 
 #[derive(Debug, Serialize)]
@@ -24,6 +25,21 @@ pub struct VerificationReceipt {
     pub seeds_checked: Vec<u64>,
 }
 
+// Compare the integral and fractional parts separately. An i64 or u64 always
+// fits in i128, even outside the exact integer range of an f64. A larger real
+// saturates at an i128 bound, which still orders it beyond either integer.
+fn integer_vs_real(integer: i128, real: f64) -> Ordering {
+    integer.cmp(&(real as i128)).then_with(|| {
+        if real.fract() > 0.0 {
+            Ordering::Less
+        } else if real.fract() < 0.0 {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
+}
+
 fn compare(op: Op, expected: &Value, actual: &Value) -> Result<bool> {
     let integer = |v: &Value| {
         v.as_i64()
@@ -32,7 +48,9 @@ fn compare(op: Op, expected: &Value, actual: &Value) -> Result<bool> {
     };
     let order = match (integer(actual), integer(expected)) {
         (Some(a), Some(b)) => Some(a.cmp(&b)),
-        _ => match (actual.as_f64(), expected.as_f64()) {
+        (Some(a), None) => expected.as_f64().map(|b| integer_vs_real(a, b)),
+        (None, Some(b)) => actual.as_f64().map(|a| integer_vs_real(b, a).reverse()),
+        (None, None) => match (actual.as_f64(), expected.as_f64()) {
             (Some(a), Some(b)) => a.partial_cmp(&b),
             _ => None,
         },
@@ -157,9 +175,13 @@ pub(crate) fn evaluate(
     let world_sha256 = world.digest()?;
     let checkpoint_sha256 = before.map(World::digest).transpose()?;
     let mut first_difference = None;
-    for inv in &spec.invariants {
+    let mut failure_id = None;
+    for (index, inv) in spec.invariants.iter().enumerate() {
         first_difference = check(inv, world, before)?;
-        if first_difference.is_some() {
+        if let Some(witness) = &first_difference {
+            // Two distinct SQL predicates can have identical scalar witnesses.
+            let identity = serde_json::to_vec(&(spec.sha256(), index, witness))?;
+            failure_id = Some(hex::encode(Sha256::digest(identity)));
             break;
         }
     }
@@ -177,10 +199,7 @@ pub(crate) fn evaluate(
         checkpoint_sha256,
         candidate_sha256,
         evidence_tier,
-        failure_id: first_difference
-            .as_ref()
-            .map(Difference::failure_id)
-            .transpose()?,
+        failure_id,
         seeds_checked,
         passed: first_difference.is_none(),
         first_difference,

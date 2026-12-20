@@ -22,7 +22,16 @@ mod compat {
             .to_str()?;
         if matches!(
             verb,
-            "diff" | "equiv" | "bisect" | "shrink" | "mcp" | "init-spec" | "help"
+            "snap"
+                | "fork"
+                | "chaos"
+                | "diff"
+                | "equiv"
+                | "bisect"
+                | "shrink"
+                | "mcp"
+                | "init-spec"
+                | "help"
         ) || (verb == "verify"
             && args.iter().any(|v| {
                 matches!(

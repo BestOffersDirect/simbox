@@ -66,13 +66,40 @@ pub(crate) fn check_pin(label: &str, expected: &str, actual: &str) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn scratch() -> Result<TempDir> {
-    let home = env::var_os("SIMBOX_HOME")
+pub(crate) fn home() -> Option<PathBuf> {
+    env::var_os("SIMBOX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/simbox")))
+}
+
+// Inspect every input before a copy or a SQLite WAL read can create scratch
+// directories. The nearest existing ancestor resolves symlinks and ".." even
+// when SIMBOX_HOME itself has not been created yet.
+pub(crate) fn outside_world(root: &Path, parent: &Path) -> Result<()> {
+    for ancestor in std::path::absolute(parent)?.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(path) if path.starts_with(root) => {
+                return Err(invalid("SIMBOX_HOME storage must be outside input worlds"));
+            }
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Creating a missing component before a parent traversal
+                // can leave a directory behind, even on a later refusal.
+                if ancestor.file_name().is_none() {
+                    return Err(invalid("unresolved parent traversal in SIMBOX_HOME"));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(invalid("cannot resolve SIMBOX_HOME"))
+}
+
+pub(crate) fn scratch() -> Result<TempDir> {
+    let parent = home()
+        .map(|path| path.join("verify"))
         .ok_or_else(|| invalid("set SIMBOX_HOME for temporary worlds"))?;
-    let parent = home.join("verify");
     fs::create_dir_all(&parent)?;
     Ok(tempfile::Builder::new()
         .prefix("run-")
@@ -102,6 +129,9 @@ impl World {
             root: path.canonicalize()?,
             entries: BTreeMap::new(),
         };
+        if let Some(home) = home() {
+            outside_world(&world.root, &home.join("verify"))?;
+        }
         world.visit(Path::new(""), 0)?;
         let size = world
             .entries

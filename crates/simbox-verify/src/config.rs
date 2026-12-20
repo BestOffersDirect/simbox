@@ -42,13 +42,23 @@ fn real(v: f64) -> Result<Value> {
         .ok_or_else(|| invalid("non-finite number"))
 }
 
+// Preserve a separate namespace for typed leaves such as $data and $datetime.
+// Doubling the leading dollar also disambiguates existing $$data keys.
+fn dictionary_key(key: String) -> String {
+    if key.starts_with('$') {
+        format!("${key}")
+    } else {
+        key
+    }
+}
+
 fn toml_value(value: toml::Value) -> Result<Value> {
     use toml::Value as T;
     Ok(match value {
         T::Array(a) => Value::Array(a.into_iter().map(toml_value).collect::<Result<_>>()?),
         T::Table(t) => Value::Object(
             t.into_iter()
-                .map(|(k, v)| Ok((k, toml_value(v)?)))
+                .map(|(k, v)| Ok((dictionary_key(k), toml_value(v)?)))
                 .collect::<Result<_>>()?,
         ),
         T::Float(f) => real(f)?,
@@ -65,7 +75,7 @@ fn plist_value(v: plist::Value, depth: u32) -> Result<Value> {
     Ok(match v {
         P::Dictionary(d) => Value::Object(
             d.into_iter()
-                .map(|(k, v)| Ok((k, plist_value(v, depth + 1)?)))
+                .map(|(k, v)| Ok((dictionary_key(k), plist_value(v, depth + 1)?)))
                 .collect::<Result<_>>()?,
         ),
         P::Array(a) => Value::Array(

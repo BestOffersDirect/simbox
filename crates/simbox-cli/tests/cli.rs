@@ -50,7 +50,7 @@ fn json_errors_and_bounded_rpc_resynchronization() -> Result<(), Box<dyn std::er
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(responses.len(), 5);
-    for (r, code) in responses.iter().zip([-32600, -32700, -32601, -32602]) {
+    for (r, code) in responses.iter().zip([-32600, -32700, -32601, -32600]) {
         assert_eq!(r["error"]["code"], code);
     }
     assert_eq!(responses[4]["id"], 3);
@@ -122,5 +122,75 @@ fn no_implicit_shell_and_no_false_equivalence_on_crash() -> Result<(), Box<dyn s
             .code(),
         Some(2)
     );
+    Ok(())
+}
+
+#[test]
+fn mcp_checks_session_ids_stale_clocks_and_locality_before_effects()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("SIMBOX_HOME", root.path().join("unused"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("missing stdin")?;
+    let arm = |id: Value, upstream: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"fault_arm","arguments":{"upstream":upstream}}});
+    let advance = |id: i32, ms: i64| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"clock_advance","arguments":{"expected_ms":ms,"millis":10}}});
+    for message in [
+        arm(json!(1), "127.0.0.1:1234"),
+        json!({"jsonrpc":"2.0","method":"initialize","id":2,"params":{"protocolVersion":"2025-11-25"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        arm(Value::Null, "127.0.0.1:1234"),
+        arm(json!(1.5), "127.0.0.1:1234"),
+        arm(json!(4), "192.0.2.10:1234"),
+        arm(json!(5), "127.0.0.1:1234"),
+        advance(6, 0),
+        advance(7, 0),
+        advance(8, 10),
+        arm(json!(9), "127.0.0.1:1234"),
+    ] {
+        writeln!(input, "{message}")?;
+    }
+    drop(input);
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let responses = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(responses.len(), 10);
+    for i in [0, 2, 3] {
+        assert_eq!(responses[i]["error"]["code"], -32600);
+    }
+    for i in [4, 7, 9] {
+        assert_eq!(responses[i]["error"]["code"], -32602);
+    }
+    assert_eq!(responses[5]["result"]["structuredContent"]["epoch_ms"], 0);
+    assert_eq!(responses[6]["result"]["structuredContent"]["epoch_ms"], 10);
+    assert_eq!(responses[8]["result"]["structuredContent"]["epoch_ms"], 20);
+    assert!(!root.path().join("unused").exists());
+    Ok(())
+}
+
+#[test]
+fn chaos_fails_when_the_requested_drop_never_fires() -> Result<(), Box<dyn std::error::Error>> {
+    let out = Command::new(BIN)
+        .args([
+            "chaos",
+            "--upstream",
+            "127.0.0.1:1234",
+            "--cmd",
+            "true",
+            "--json",
+        ])
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["drops"], 0);
+    assert_eq!(result["passed"], false);
     Ok(())
 }

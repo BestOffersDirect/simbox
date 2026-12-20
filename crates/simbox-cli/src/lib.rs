@@ -5,13 +5,14 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simbox_verify::{
-    Error, Result, bisect, diff, equiv, oracle, read_json, shrink,
+    Error, Result, bisect, diff, equiv, oracle, read_json, session, shrink,
     spec::{self, PinnedSpec},
 };
 use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Write},
+    net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
 };
@@ -34,9 +35,87 @@ fn trials() -> u32 {
     1
 }
 
+#[derive(Debug, Clone, Deserialize, clap::Args)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    /// Loopback HTTP service, such as 127.0.0.1:9000.
+    #[arg(long)]
+    pub upstream: SocketAddr,
+    #[arg(long, default_value="drop_after_commit",value_parser=["drop_after_commit"])]
+    #[serde(default = "drop_after_commit")]
+    pub fault: String,
+    #[arg(long, default_value = "/")]
+    #[serde(default = "prefix")]
+    pub path_prefix: String,
+    #[arg(long, default_value = "POST")]
+    #[serde(default = "post")]
+    pub method: String,
+    #[arg(long, default_value_t = 1)]
+    #[serde(default = "one")]
+    pub count: u32,
+    #[arg(long, default_value_t = 0)]
+    #[serde(default)]
+    pub seed: u64,
+    #[arg(long, default_value_t = 0)]
+    #[serde(default)]
+    pub epoch_ms: i64,
+}
+
+fn drop_after_commit() -> String {
+    "drop_after_commit".into()
+}
+fn prefix() -> String {
+    "/".into()
+}
+fn post() -> String {
+    "POST".into()
+}
+fn one() -> u32 {
+    1
+}
+
+impl Rule {
+    fn checked(self) -> Result<session::Rule> {
+        if self.fault != "drop_after_commit" {
+            return Err(Error::Invalid("unsupported fault".into()));
+        }
+        Ok(session::Rule {
+            upstream: self.upstream,
+            path_prefix: self.path_prefix,
+            method: self.method,
+            count: self.count,
+            seed: self.seed,
+            epoch_ms: self.epoch_ms,
+        })
+    }
+}
+
 #[derive(Subcommand, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    /// Capture a quiescent directory in the private world store.
+    #[serde(rename = "world_snap")]
+    Snap {
+        world: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        #[serde(default)]
+        epoch_ms: i64,
+    },
+    /// Create a writable fork of a sealed snapshot.
+    #[serde(rename = "world_fork")]
+    Fork {
+        digest: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Run a client through a loopback HTTP proxy. Read SIMBOX_PROXY in the client.
+    #[serde(skip)]
+    Chaos {
+        #[command(flatten)]
+        rule: Rule,
+        #[arg(long, required = true, value_name = "ARGV")]
+        cmd: Vec<String>,
+    },
     /// Find the first semantic difference between snapshots.
     Diff { world_a: PathBuf, world_b: PathBuf },
     /// Check a snapshot against a pinned TOML .simspec.
@@ -150,6 +229,33 @@ impl Report {
 impl Action {
     fn execute(self) -> Result<Report> {
         match self {
+            Self::Snap { world, epoch_ms } => {
+                let r = session::snap(&world, epoch_ms)?;
+                Report::new(
+                    true,
+                    &r,
+                    format!("Captured {} entries in {}", r.entries, r.digest),
+                )
+            }
+            Self::Fork { digest, label } => {
+                let r = session::fork(&digest, &label)?;
+                Report::new(
+                    true,
+                    &r,
+                    format!("Forked {} into {}", r.parent_digest, r.path.display()),
+                )
+            }
+            Self::Chaos { rule, cmd } => {
+                let r = session::chaos(rule.checked()?, &cmd)?;
+                Report::new(
+                    r.passed,
+                    &r,
+                    format!(
+                        "Dropped {} responses at seed {}, client exit {}",
+                        r.drops, r.seed, r.exit_code
+                    ),
+                )
+            }
             Self::Diff { world_a, world_b } => {
                 let d = diff::diff(&world_a, &world_b)?;
                 Report::new(
@@ -320,7 +426,10 @@ fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
 }
 
 pub fn run(name: &'static str) -> ExitCode {
-    let args = env::args_os().collect::<Vec<_>>();
+    let mut args = env::args_os().collect::<Vec<_>>();
+    if args.len() == 1 {
+        args.push("--help".into());
+    }
     let json = args.iter().any(|a| a == "--json");
     let parsed = Cli::command()
         .name(name)

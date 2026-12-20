@@ -1,0 +1,181 @@
+use rusqlite::Connection;
+use serde_json::json;
+use simbox_verify::{diff::diff, equiv::equiv, file_sha256, oracle::verify, spec::PinnedSpec};
+use std::{fs, path::Path};
+use tempfile::tempdir;
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+
+fn pin(file: &Path, body: &str) -> simbox_verify::Result<PinnedSpec> {
+    fs::write(file, format!("version = 1\n[[invariants]]\n{body}"))?;
+    PinnedSpec::load(file, Some(&file_sha256(file)?))
+}
+
+#[test]
+fn nonfinite_values_never_become_null_expectations() -> Test {
+    let tmp = tempdir()?;
+    let spec = tmp.path().join("test.simspec");
+    for expected in ["nan", "inf", "-inf", "{k=[1,nan]}"] {
+        for predicate in [
+            "kind='json_field_equals'\npath='a.json'\npointer='/x'",
+            "kind='sqlite_query_assert'\npath='x.db'\nquery='SELECT NULL'",
+        ] {
+            assert!(pin(&spec, &format!("{predicate}\nexpected={expected}")).is_err());
+        }
+    }
+    assert!(
+        pin(
+            &spec,
+            "kind='json_field_equals'\npath='a.json'\npointer='/x'\nexpected={k=[1, 1.5]}"
+        )
+        .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn numeric_comparisons_are_exact_across_sqlite_storage_classes() -> Test {
+    let w = tempdir()?;
+    let meta = tempdir()?;
+    Connection::open(w.path().join("x.db"))?;
+    for (actual, op, expected, passed) in [
+        ("9007199254740993", "<=", "9007199254740992.0", false),
+        ("9007199254740992.0", "<", "9007199254740993", true),
+        ("-9007199254740993", ">=", "-9007199254740992.0", false),
+        ("-3", ">", "-3.5", true),
+        ("3", "<", "3.5", true),
+        ("0", ">=", "0.25", false),
+        ("1e30", ">", "9223372036854775807", true),
+    ] {
+        let spec = pin(
+            &meta.path().join("test.simspec"),
+            &format!(
+                "kind='sqlite_query_assert'\npath='x.db'\nquery='SELECT {actual}'\nop='{op}'\nexpected={expected}"
+            ),
+        )?;
+        assert_eq!(
+            verify(&spec, w.path(), None)?.passed,
+            passed,
+            "{actual} {op} {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_keys_fall_back_to_operation_identity() -> Test {
+    let w = tempdir()?;
+    let meta = tempdir()?;
+    let spec = pin(
+        &meta.path().join("test.simspec"),
+        "kind='http_at_most_once'\npath='http.json'",
+    )?;
+    for id in [json!("refund-42"), json!(42)] {
+        let request = |key: &str, amount: i32| json!({"method":"POST","path":"/refund","status":201,"idempotency_key":key,"body":{"op_id":id,"amount":amount}});
+        for (key, passed) in [("", false), ("second", true)] {
+            fs::write(
+                w.path().join("http.json"),
+                serde_json::to_vec(&[request("", 3), request(key, 4)])?,
+            )?;
+            assert_eq!(verify(&spec, w.path(), None)?.passed, passed);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_version_and_next_generated_key_are_observable() -> Test {
+    let (a, b) = (tempdir()?, tempdir()?);
+    let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT); CREATE TABLE u(id INTEGER PRIMARY KEY AUTOINCREMENT);";
+    let x = Connection::open(a.path().join("app.db"))?;
+    let y = Connection::open(b.path().join("app.db"))?;
+    x.execute_batch(setup)?;
+    y.execute_batch(setup)?;
+    x.execute_batch("INSERT INTO t VALUES(1);INSERT INTO u VALUES(1);")?;
+    y.execute_batch("INSERT INTO u VALUES(1);INSERT INTO t VALUES(1);")?;
+    assert!(diff(a.path(), b.path())?.equivalent);
+    y.execute_batch("PRAGMA user_version=2")?;
+    assert_eq!(
+        diff(a.path(), b.path())?
+            .first_difference
+            .ok_or("lost schema version")?
+            .kind,
+        "user_version_changed"
+    );
+    y.execute_batch("PRAGMA user_version=0;INSERT INTO t VALUES(42);DELETE FROM t WHERE id=42;")?;
+    let d = diff(a.path(), b.path())?
+        .first_difference
+        .ok_or("lost high water mark")?;
+    assert_eq!(d.table.as_deref(), Some("sqlite_sequence"));
+    assert_eq!(d.key, Some(json!({"name":"t"})));
+    assert_eq!((d.expected, d.actual), (Some(json!(1)), Some(json!(42))));
+    Ok(())
+}
+
+#[test]
+fn ordinary_dictionary_keys_cannot_impersonate_typed_values() -> Test {
+    let (a, b) = (tempdir()?, tempdir()?);
+    for (name, left, right) in [
+        (
+            "p.plist",
+            "<plist version=\"1.0\"><data>AA==</data></plist>",
+            "<plist version=\"1.0\"><dict><key>$data</key><string>00</string></dict></plist>",
+        ),
+        (
+            "p.toml",
+            "value=2026-01-01",
+            "value={'$datetime'='2026-01-01'}",
+        ),
+        (
+            "p.toml",
+            "value={'$datetime'='2026-01-01'}",
+            "value={'$$datetime'='2026-01-01'}",
+        ),
+    ] {
+        fs::write(a.path().join(name), left)?;
+        fs::write(b.path().join(name), right)?;
+        assert!(!diff(a.path(), b.path())?.equivalent);
+        fs::remove_file(a.path().join(name))?;
+        fs::remove_file(b.path().join(name))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failure_id_binds_the_failing_rule_and_pin() -> Test {
+    let w = tempdir()?;
+    let meta = tempdir()?;
+    let file = meta.path().join("x.simspec");
+    let body = "kind='sqlite_query_assert'\npath='x.db'\nquery='SELECT count(*) FROM expenses'\nexpected=0\n[[invariants]]\nkind='sqlite_query_assert'\npath='x.db'\nquery='SELECT count(*) FROM refunds'\nexpected=0";
+    let spec = pin(&file, body)?;
+    let c = Connection::open(w.path().join("x.db"))?;
+    c.execute_batch(
+        "CREATE TABLE expenses(id); CREATE TABLE refunds(id); INSERT INTO expenses VALUES(1)",
+    )?;
+    let id = verify(&spec, w.path(), None)?
+        .failure_id
+        .ok_or("first predicate passes")?;
+    assert_eq!(
+        verify(&spec, w.path(), None)?.failure_id.as_ref(),
+        Some(&id)
+    );
+    c.execute_batch("DELETE FROM expenses; INSERT INTO refunds VALUES(1)")?;
+    drop(c);
+    let second = verify(&spec, w.path(), None)?
+        .failure_id
+        .ok_or("second predicate passes")?;
+    assert_ne!(id, second);
+    let cmd = ["/usr/bin/true".to_owned()];
+    assert_eq!(
+        equiv(w.path(), &cmd, &cmd, Some(&spec), 1)?
+            .failure_id
+            .as_ref(),
+        Some(&second)
+    );
+    let changed = pin(&file, &format!("{body}\n# revision"))?;
+    assert_ne!(
+        verify(&changed, w.path(), None)?.failure_id.as_ref(),
+        Some(&second)
+    );
+    Ok(())
+}

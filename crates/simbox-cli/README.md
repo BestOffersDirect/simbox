@@ -12,6 +12,21 @@ The starter writes a spec, a digest sidecar and a sample world. It refuses to re
 
 Use `--json` for compact stdout. Human summaries go to stderr. Exit 0 means success, 1 means a semantic failure or uncertain bisect boundary, and 2 means invalid input or an execution error. The MCP server reserves stdout for JSON-RPC.
 
+## Snapshot and inject a fault
+
+Pause writers and close same-process SQLite handles before capture. Keep the store under a private `SIMBOX_HOME` outside the input tree. The input must stay quiescent through capture. A snapshot includes the database and its sidecars, file modes, hashes and logical epoch. A fork persists as a writable directory. Its label must be new.
+
+```sh
+simbox-v2 snap before --epoch-ms 17 --json
+simbox-v2 fork "$DIGEST" --label retry --json
+simbox-v2 chaos --upstream 127.0.0.1:9000 --path-prefix /refunds \
+  --fault drop_after_commit --seed 91 --epoch-ms 42 --cmd python3 retry.py --json
+```
+
+Use the `digest` returned by `snap` for `$DIGEST` and the returned fork `path` as the input directory for `equiv`. A snapshot digest covers more than the verification byte digest. Keep their roles separate.
+
+The chaos client runs in the current directory. Have it send HTTP/1.1 requests to the loopback `host:port` in `SIMBOX_PROXY`. The proxy sets `X-Simbox-Virtual-Time-Ms`, consumes a complete upstream response, records its status and closes the connection before forwarding it. This applies to the first matching POST by default. Change `--method` and `--count` to select other mutations. Success requires a zero client exit and the requested number of observed drops. Confirm actual database commits separately with a backend query. HTTPS interception and automatic rerouting are unsupported.
+
 ## Compare a rewrite
 
 ```sh
@@ -95,14 +110,18 @@ simbox-v2 shrink --trace trace.json --retries 2 --cmd python3 "$PWD/replay.py" -
 simbox-v2 bisect --history history.json --spec expense.simspec --json
 ```
 
-Interleave actions and faults in a single JSON array. Each replay gets a fresh scratch directory, the reduced array on stdin and its path in `SIMBOX_TRACE`. Exit 0 for pass, 1 with a JSON object containing a nonempty string `failure_id` for failure, or another code for infrastructure errors. Native diff, verify and equiv failures include a SHA-256 over the semantic witness. Every trial of an accepted reduction must reproduce the same ID. The result is 1-minimal under that predicate. Removing any single remaining step failed to reproduce it consistently.
+Interleave actions and faults in a single JSON array. Each replay gets a fresh scratch directory, the reduced array on stdin and its path in `SIMBOX_TRACE`. Exit 0 for pass, 1 with a JSON object containing a nonempty string `failure_id` for failure, or another code for infrastructure errors. Native failures include a SHA-256 over the semantic witness. Invariant failure IDs also bind the spec digest and the failed rule's index. Every trial of an accepted reduction must reproduce the same ID. The result is 1-minimal under that predicate. Removing any single remaining step failed to reproduce it consistently.
 
 A history is a JSON object with `checkpoint` (directory), `checkpoint_sha256`, `spec_sha256` and an ordered `revisions` array. Each entry has `revision`, `artifact_sha256` and optional `world` (output directory). Use `world_sha256` from verification as the artifact digest. Relative paths resolve beside the history. Bisect assumes a monotone good-to-bad transition and rechecks both boundary probes. An unavailable intermediate world, represented by an omitted field, can yield `Range`. Inconsistent endpoints yield `Inconclusive`. Only adjacent, reproduced boundaries yield `Exact`. Digest mismatches are errors.
 
 ## Agents and limits
 
-Launch `simbox-v2 mcp` over stdio. Send newline-delimited JSON-RPC 2.0 messages. Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. The server exposes `simbox_discover`, `simbox_diff`, `simbox_verify`, `simbox_equiv`, `simbox_shrink` and `simbox_bisect`. Arguments use snake_case names and command arrays. Inspect `structuredContent` for semantic outcomes and `isError` for execution errors.
+Launch `simbox-v2 mcp` over stdio. Send newline-delimited JSON-RPC 2.0 messages. Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. The server exposes `simbox_discover`, `simbox_diff`, `simbox_verify`, `simbox_equiv`, `simbox_shrink` and `simbox_bisect`. Use `world_snap` and `world_fork` for snapshot storage. Arguments use snake_case names and command arrays.
+
+Each MCP connection can hold one recording proxy. Call `fault_arm` with `upstream` and any combination of `seed`, `epoch_ms`, `method`, `count` and `path_prefix`. Route the client to the returned `proxy`. Use `clock_advance` with the current `expected_ms` and positive `millis`. A stale request leaves the clock unchanged. Inspect `fault_events` after an optional `cursor`. Match response and fault events by request ID. After requests finish, `fault_replay` switches to a new offline endpoint backed by the recorded exchanges. Call `fault_stop` to release the proxy. Disconnecting also stops it.
+
+Inspect `structuredContent` for semantic outcomes and `isError` for execution errors.
 
 Limits include 1 MiB per MCP request, 16 MiB per structured file or SQLite value, 1 GiB per file, 4 GiB and 250,000 entries per world, 30 seconds per command, 64 KiB replay stdout and 1,024 trace events. The shrinker allows 1–10 trials per probe, with a 10,000-probe budget and a five-minute cutoff for starting new trials.
 
-Run `tests/release-e2e.sh /absolute/path/to/simbox` from this crate to exercise migration, a real HTTP retry after a lost acknowledgement, shrink, verification, bisect and MCP against an installed binary. This test needs Python 3 with the standard SQLite module. Mixed wheels use `--no-default-features --features python-compat` to preserve legacy commands through the wheel's virtual environment.
+Run `tests/release-e2e.sh /absolute/path/to/simbox` from this crate to exercise migration, snapshot isolation, a real proxy-driven HTTP retry after a lost acknowledgement, offline replay, shrink, verification, bisect and MCP against an installed binary. This test needs Python 3 with the standard SQLite module. Mixed wheels use `--no-default-features --features python-compat` to preserve legacy commands through the wheel's virtual environment.

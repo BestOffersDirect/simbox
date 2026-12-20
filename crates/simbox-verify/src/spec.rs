@@ -90,6 +90,17 @@ fn sidecar(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+// TOML has no null literal. During deserialization into a JSON value, a
+// non-finite TOML float becomes null, including inside arrays and tables.
+fn has_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.iter().any(has_null),
+        Value::Object(m) => m.values().any(has_null),
+        _ => false,
+    }
+}
+
 impl PinnedSpec {
     pub fn load(path: &Path, pin: Option<&str>) -> Result<Self> {
         let expected = match pin {
@@ -120,6 +131,12 @@ impl PinnedSpec {
         }
         for invariant in &spec.invariants {
             match invariant {
+                Invariant::SqliteQueryAssert { expected, .. }
+                | Invariant::JsonFieldEquals { expected, .. }
+                    if has_null(expected) =>
+                {
+                    return Err(invalid("non-finite numbers in expected value"));
+                }
                 Invariant::WorldConverged {
                     backend,
                     participants,

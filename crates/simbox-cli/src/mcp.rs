@@ -1,6 +1,8 @@
 //! MCP stdio framing: one bounded JSON-RPC message per line, no stdout logging.
-use super::Action;
+use super::{Action, Rule};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use simbox_verify::session::Session;
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_LINE: u64 = 1024 * 1024;
@@ -21,6 +23,51 @@ fn tools() -> Value {
         tool(
             "simbox_discover",
             "List available local capabilities and limits.",
+            json!({}),
+            &[]
+        ),
+        tool(
+            "world_snap",
+            "Capture a quiescent directory.",
+            json!({"world":string,"epoch_ms":{"type":"integer"}}),
+            &["world"]
+        ),
+        tool(
+            "world_fork",
+            "Create a persistent writable fork.",
+            json!({"digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"label":string}),
+            &["digest", "label"]
+        ),
+        tool(
+            "fault_arm",
+            "Start one live HTTP recording proxy for this session. The default fault drops the first POST response.",
+            json!({
+                "upstream":string,"path_prefix":string,"method":string,"count":{"type":"integer","minimum":1},
+                "seed":{"type":"integer","minimum":0},"epoch_ms":{"type":"integer"},"fault":{"const":"drop_after_commit","type":"string"}
+            }),
+            &["upstream"]
+        ),
+        tool(
+            "clock_advance",
+            "Advance the logical HTTP clock if the expected time still matches.",
+            json!({"expected_ms":{"type":"integer"},"millis":{"type":"integer","minimum":1}}),
+            &["expected_ms", "millis"]
+        ),
+        tool(
+            "fault_events",
+            "Read HTTP observations after a cursor.",
+            json!({"cursor":{"type":"integer","minimum":0}}),
+            &[]
+        ),
+        tool(
+            "fault_replay",
+            "Switch to offline cassette replay and return the new endpoint.",
+            json!({}),
+            &[]
+        ),
+        tool(
+            "fault_stop",
+            "Stop and release the current proxy.",
             json!({}),
             &[]
         ),
@@ -65,77 +112,169 @@ fn content(value: Value, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":is_error})
 }
 
-fn call(params: &Value) -> Result<Value, String> {
-    let name = params["name"].as_str().ok_or("expected tool name")?;
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    if !args.is_object() {
-        return Err("arguments must be an object".into());
-    }
-    if name == "simbox_discover" {
-        if args != json!({}) {
-            return Err("discover takes no arguments".into());
-        }
-        let all = tools();
-        let names = all
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|t| &t["name"])
-            .collect::<Vec<_>>();
-        return Ok(content(
-            json!({"tools":names,"version":env!("CARGO_PKG_VERSION"),"max_request_bytes":MAX_LINE,"command_timeout_seconds":30,"execution":"trusted local argv"}),
-            false,
-        ));
-    }
-    let verb = name.strip_prefix("simbox_").ok_or("unknown tool")?;
-    let action: Action = serde_json::from_value(json!({(verb):args})).map_err(|e| e.to_string())?;
-    Ok(match action.execute() {
-        Ok(report) => content(report.data, false),
-        Err(e) => content(
-            json!({"ok":false,"type":"verification","error":e.to_string()}),
-            true,
-        ),
-    })
+#[derive(Default)]
+struct Client {
+    initialized: bool,
+    ready: bool,
+    session: Option<Session>,
 }
 
-fn respond(req: Value) -> Option<Value> {
-    let Some(method) = req["method"].as_str() else {
-        return Some(error(&Value::Null, -32600, "Invalid Request"));
-    };
-    let id = &req["id"];
-    if req["jsonrpc"] != "2.0" || !(id.is_null() || id.is_string() || id.is_number()) {
-        return Some(error(&Value::Null, -32600, "Invalid Request"));
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Advance {
+    expected_ms: i64,
+    millis: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Events {
+    #[serde(default)]
+    cursor: u64,
+}
+
+fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|e| e.to_string())
+}
+
+impl Client {
+    fn active(&mut self) -> Result<&mut Session, String> {
+        self.session
+            .as_mut()
+            .ok_or_else(|| "arm a proxy first".to_owned())
     }
-    // Notifications never trigger commands, including malformed tools/call.
-    req.get("id")?;
-    if req.get("params").is_some_and(|p| !p.is_object()) {
-        return Some(error(id, -32602, "Invalid params"));
-    }
-    let params = &req["params"];
-    let result = match method {
-        "initialize" => {
-            let version = match params["protocolVersion"].as_str() {
-                Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
-                _ => VERSION,
-            };
-            json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"simbox","version":env!("CARGO_PKG_VERSION")}})
+
+    fn call(&mut self, params: &Value) -> Result<Value, String> {
+        let name = params["name"].as_str().ok_or("expected tool name")?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !args.is_object() {
+            return Err("arguments must be an object".into());
         }
-        "ping" => json!({}),
-        "tools/list" => json!({"tools":tools()}),
-        "tools/call" => match call(params) {
-            Ok(v) => v,
-            Err(e) => return Some(error(id, -32602, &e)),
-        },
-        _ => return Some(error(id, -32601, "Method not found")),
-    };
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+        if name == "simbox_discover" {
+            if args != json!({}) {
+                return Err("discover takes no arguments".into());
+            }
+            let all = tools();
+            let names = all
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| &t["name"])
+                .collect::<Vec<_>>();
+            return Ok(content(
+                json!({"tools":names,"version":env!("CARGO_PKG_VERSION"),"max_request_bytes":MAX_LINE,"command_timeout_seconds":30,"execution":"trusted local argv"}),
+                false,
+            ));
+        }
+        let verb = match name {
+            "fault_arm" => {
+                if self.session.is_some() {
+                    return Err("stop the active proxy first".into());
+                }
+                let rule: Rule = parse(args)?;
+                let session = rule
+                    .checked()
+                    .and_then(Session::arm)
+                    .map_err(|e| e.to_string())?;
+                let endpoint = session.endpoint().map_err(|e| e.to_string())?;
+                self.session = Some(session);
+                return Ok(content(json!(endpoint), false));
+            }
+            "clock_advance" => {
+                let a: Advance = parse(args)?;
+                if a.millis == 0 {
+                    return Err("millis must be positive".into());
+                }
+                let epoch_ms = self
+                    .active()?
+                    .advance(a.millis, a.expected_ms)
+                    .map_err(|e| e.to_string())?;
+                return Ok(content(json!({"epoch_ms":epoch_ms}), false));
+            }
+            "fault_events" => {
+                let e: Events = parse(args)?;
+                let events = self.active()?.events(e.cursor).map_err(|e| e.to_string())?;
+                return Ok(content(json!({"events":events}), false));
+            }
+            "fault_replay" if args == json!({}) => {
+                let endpoint = self.active()?.replay().map_err(|e| e.to_string())?;
+                return Ok(content(json!(endpoint), false));
+            }
+            "fault_stop" if args == json!({}) => {
+                return Ok(content(
+                    json!({"stopped":self.session.take().is_some()}),
+                    false,
+                ));
+            }
+            "world_snap" | "world_fork" => name,
+            "simbox_verify" | "simbox_diff" | "simbox_equiv" | "simbox_shrink"
+            | "simbox_bisect" => name.strip_prefix("simbox_").ok_or("unknown tool")?,
+            _ => return Err("unknown tool or invalid arguments".into()),
+        };
+        let action: Action =
+            serde_json::from_value(json!({(verb):args})).map_err(|e| e.to_string())?;
+        Ok(match action.execute() {
+            Ok(report) => content(report.data, false),
+            Err(e) => content(
+                json!({"ok":false,"type":"verification","error":e.to_string()}),
+                true,
+            ),
+        })
+    }
+
+    fn respond(&mut self, req: Value) -> Option<Value> {
+        let Some(method) = req["method"].as_str() else {
+            return Some(error(&Value::Null, -32600, "Invalid Request"));
+        };
+        let id = &req["id"];
+        if req["jsonrpc"] != "2.0"
+            || (req.get("id").is_some() && !(id.is_string() || id.is_i64() || id.is_u64()))
+        {
+            return Some(error(&Value::Null, -32600, "Invalid Request"));
+        }
+        // Notifications never trigger commands, including malformed tools/call.
+        if req.get("id").is_none() {
+            if method == "notifications/initialized" && self.initialized {
+                self.ready = true;
+            }
+            return None;
+        }
+        if req.get("params").is_some_and(|p| !p.is_object()) {
+            return Some(error(id, -32602, "Invalid params"));
+        }
+        let params = &req["params"];
+        let result = match method {
+            "initialize" => {
+                if self.initialized {
+                    return Some(error(id, -32600, "Already initialized"));
+                }
+                self.initialized = true;
+                let version = match params["protocolVersion"].as_str() {
+                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
+                    _ => VERSION,
+                };
+                json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},
+                "serverInfo":{"name":"simbox","version":env!("CARGO_PKG_VERSION")}})
+            }
+            "ping" => json!({}),
+            "tools/list" | "tools/call" if !self.ready => {
+                return Some(error(id, -32600, "Initialize the MCP session first"));
+            }
+            "tools/list" => json!({"tools":tools()}),
+            "tools/call" => match self.call(params) {
+                Ok(v) => v,
+                Err(e) => return Some(error(id, -32602, &e)),
+            },
+            _ => return Some(error(id, -32601, "Method not found")),
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
 }
 
 pub fn serve() -> io::Result<()> {
+    let mut client = Client::default();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
@@ -155,7 +294,7 @@ pub fn serve() -> io::Result<()> {
             Some(error(&Value::Null, -32600, "Request exceeds 1 MiB"))
         } else {
             match serde_json::from_slice(&line) {
-                Ok(req) => respond(req),
+                Ok(req) => client.respond(req),
                 Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
             }
         };

@@ -79,14 +79,16 @@ pub fn equiv(
     let first_difference = if status != 0 {
         Some(Difference::new("command_exit", "new").values(json!(0), json!(status)))
     } else {
-        diff::first(&a, &b)?.or_else(|| receipt.as_ref()?.first_difference.clone())
+        diff::first(&a, &b)?
     };
+    let failure_id = match &first_difference {
+        Some(difference) => Some(difference.failure_id()?),
+        None => receipt.as_ref().and_then(|r| r.failure_id.clone()),
+    };
+    let first_difference = first_difference.or_else(|| receipt.as_ref()?.first_difference.clone());
     Ok(Equivalence {
         equivalent: first_difference.is_none(),
-        failure_id: first_difference
-            .as_ref()
-            .map(Difference::failure_id)
-            .transpose()?,
+        failure_id,
         first_difference,
         checkpoint_sha256,
         baseline_sha256,

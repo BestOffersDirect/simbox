@@ -61,7 +61,7 @@ fn open(path: &Path) -> Result<Database> {
         }
         snapshot = Some(dir);
     }
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
@@ -81,7 +81,7 @@ fn open(path: &Path) -> Result<Database> {
 }
 
 pub(crate) fn scalar(path: &Path, sql: &str) -> Result<Value> {
-    let db = open(path)?;
+    let mut db = open(path)?;
     db.conn
         .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Select
@@ -151,7 +151,12 @@ fn columns(c: &Connection, table: &str) -> Result<Vec<Column>> {
     .collect::<rusqlite::Result<_>>()?)
 }
 
-fn keys(cols: &[Column]) -> Result<Vec<String>> {
+fn keys(table: &str, cols: &[Column]) -> Result<Vec<String>> {
+    // SQLite allocates one sequence per AUTOINCREMENT table. The rowid
+    // reflects insertion order, but the table name determines the next ID.
+    if table == "sqlite_sequence" {
+        return Ok(vec!["name".to_owned()]);
+    }
     let mut pk = cols.iter().filter(|c| c.pk > 0).collect::<Vec<_>>();
     pk.sort_by_key(|c| c.pk);
     if !pk.is_empty() {
@@ -249,10 +254,11 @@ fn table_diff(
     if right.is_empty() {
         return Ok(Some(make("missing_table")));
     }
-    let pk = keys(&left)?;
-    if pk != keys(&right)? {
+    let pk = keys(table, &left)?;
+    let other_pk = keys(table, &right)?;
+    if pk != other_pk {
         return Ok(Some(
-            make("primary_key_changed").values(json!(pk), json!(keys(&right)?)),
+            make("primary_key_changed").values(json!(pk), json!(other_pk)),
         ));
     }
     let mut names = Vec::new();
@@ -349,7 +355,7 @@ pub(crate) fn preserved(
 
 fn tables(c: &Connection) -> Result<BTreeSet<String>> {
     let names = c.prepare(
-            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 4097",
+            "SELECT name FROM sqlite_schema WHERE type='table' AND (name NOT GLOB 'sqlite_*' OR name='sqlite_sequence') LIMIT 4097",
         )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
@@ -386,7 +392,15 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
 pub(crate) fn compare(name: &str, left: &Path, right: &Path) -> Result<Option<Difference>> {
     let (a, b) = (open(left)?, open(right)?);
     let (x, y) = (tables(&a.conn)?, tables(&b.conn)?);
-    for table in x.union(&y) {
+    // Prefer missing or changed application rows over sequence metadata.
+    let sequence = x
+        .get("sqlite_sequence")
+        .or_else(|| y.get("sqlite_sequence"));
+    for table in x
+        .union(&y)
+        .filter(|t| *t != "sqlite_sequence")
+        .chain(sequence)
+    {
         if !x.contains(table) || !y.contains(table) {
             let mut d = Difference::new(
                 if x.contains(table) {
@@ -408,6 +422,13 @@ pub(crate) fn compare(name: &str, left: &Path, right: &Path) -> Result<Option<Di
             d.table = Some(table.clone());
             return Ok(Some(d));
         }
+    }
+    let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    let (before, after) = (version(&a.conn)?, version(&b.conn)?);
+    if before != after {
+        return Ok(Some(
+            Difference::new("user_version_changed", name).values(json!(before), json!(after)),
+        ));
     }
     Ok(None)
 }
