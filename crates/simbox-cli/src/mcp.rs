@@ -293,8 +293,11 @@ pub fn serve() -> io::Result<()> {
             }
             Some(error(&Value::Null, -32600, "Request exceeds 1 MiB"))
         } else {
-            match serde_json::from_slice(&line) {
+            match simbox_verify::parse_json(&line) {
                 Ok(req) => client.respond(req),
+                Err(simbox_verify::Error::Invalid(message)) => {
+                    Some(error(&Value::Null, -32600, &message))
+                }
                 Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
             }
         };

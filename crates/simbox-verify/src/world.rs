@@ -46,13 +46,24 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    serde_json::from_slice(&read(path)?).map_err(|e| invalid(format!("{}: {e}", path.display())))
+    crate::parse_json(&read(path)?)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
+        .map_err(|e| invalid(format!("{}: {e}", path.display())))
 }
 
 pub fn file_sha256(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
-    if io::copy(&mut regular(path)?.take(MAX_FILE + 1), &mut hash)? > MAX_FILE {
-        return Err(invalid("file exceeds 1 GiB"));
+    let mut input = regular(path)?.take(MAX_FILE + 1);
+    let mut block = [0; 32 * 1024];
+    loop {
+        let n = input.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        if input.limit() == 0 {
+            return Err(invalid("file exceeds 1 GiB"));
+        }
+        hash.update(&block[..n]);
     }
     Ok(hex::encode(hash.finalize()))
 }

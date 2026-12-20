@@ -5,6 +5,7 @@ mod config;
 pub mod diff;
 pub mod equiv;
 mod http;
+mod json;
 pub mod oracle;
 mod runner;
 pub mod shrink;
@@ -12,6 +13,7 @@ pub mod spec;
 mod sqlite;
 mod world;
 
+pub use json::parse_json;
 pub use world::{file_sha256, read_json, world_sha256};
 
 #[derive(Debug, thiserror::Error)]

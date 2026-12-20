@@ -14,7 +14,7 @@ pub(crate) fn load(path: &Path) -> Result<Value> {
     let bytes = read(path)?;
     let text = || std::str::from_utf8(&bytes).map_err(|_| invalid("invalid UTF-8"));
     match path.extension().and_then(|s| s.to_str()) {
-        Some("json") => Ok(serde_json::from_slice(&bytes)?),
+        Some("json") => crate::parse_json(&bytes),
         Some("toml") => {
             let v: toml::Value = toml::from_str(text()?).map_err(|e| invalid(e.to_string()))?;
             toml_value(v)

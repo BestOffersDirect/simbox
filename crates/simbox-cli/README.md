@@ -42,6 +42,8 @@ Each program gets an independent copy of the same starting directory as its work
 
 The differ walks paths in lexical order. It compares SQLite tables, column definitions, key order, index metadata, foreign keys and rows by declared primary key or rowid. A NULL primary key fails closed. It reads committed WAL state in a private copy. It does not prove equivalence of arbitrary trigger, view or SQL expression definitions. JSON, TOML, XML preferences and XML or binary plists compare by typed fields. Ordered arrays retain their order. Other files compare by SHA-256. Symlinks and special files are rejected.
 
+JSON inputs reject duplicate keys, including equivalent Unicode escapes. Each document is limited to 250,000 opening brackets, opening braces and commas outside strings in total.
+
 For HTTP, use `http.json`, `wire.jsonl`, `transcript.ndjson` or a prefixed name like `api.http.jsonl`. JSON holds an array. JSONL and NDJSON hold one record per line.
 
 ```json

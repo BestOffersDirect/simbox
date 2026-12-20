@@ -179,3 +179,28 @@ fn failure_id_binds_the_failing_rule_and_pin() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn ambiguous_json_cannot_hide_a_change_or_an_extra_commit() -> Test {
+    let (a, b) = (tempdir()?, tempdir()?);
+    let clean = r#"{"prefs":{"enabled":true}}"#;
+    let ambiguous = r#"{"prefs":{"enabled":false,"\u0065nabled":true}}"#;
+    fs::write(a.path().join("prefs.json"), clean)?;
+    fs::write(b.path().join("prefs.json"), ambiguous)?;
+    assert!(diff(a.path(), b.path()).is_err());
+    let meta = tempdir()?;
+    let spec = pin(
+        &meta.path().join("check.simspec"),
+        "kind='json_field_equals'\npath='prefs.json'\npointer='/prefs/enabled'\nexpected=true",
+    )?;
+    assert!(verify(&spec, b.path(), None).is_err());
+    fs::write(b.path().join("prefs.json"), clean)?;
+    for body in [ambiguous.to_owned(), serde_json::to_string(ambiguous)?] {
+        let record = format!(r#"{{"method":"POST","path":"/","status":201,"body":{body}}}"#);
+        for path in [a.path(), b.path()] {
+            fs::write(path.join("wire.jsonl"), &record)?;
+        }
+        assert!(diff(a.path(), b.path()).is_err());
+    }
+    Ok(())
+}

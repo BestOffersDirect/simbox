@@ -1,7 +1,7 @@
 use crate::{
     Result,
     diff::{Difference, fields},
-    invalid,
+    invalid, parse_json,
     world::read,
 };
 use serde::{Deserialize, Serialize};
@@ -33,13 +33,13 @@ struct Mutation {
 fn mutations(path: &Path) -> Result<Vec<Mutation>> {
     let bytes = read(path)?;
     let mut records: Vec<Mutation> = if path.extension().is_some_and(|e| e == "json") {
-        serde_json::from_slice(&bytes)?
+        serde_json::from_value(parse_json(&bytes)?)?
     } else {
         bytes
             .split(|b| *b == b'\n')
             .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-            .map(serde_json::from_slice)
-            .collect::<serde_json::Result<_>>()?
+            .map(|line| Ok(serde_json::from_value(parse_json(line)?)?))
+            .collect::<Result<_>>()?
     };
     for record in &mut records {
         record.method.make_ascii_uppercase();
@@ -49,11 +49,13 @@ fn mutations(path: &Path) -> Result<Vec<Mutation>> {
         {
             return Err(invalid("invalid HTTP record"));
         }
-        if let Value::String(raw) = &record.body
-            && let Ok(v) = serde_json::from_str::<Value>(raw)
-            && (v.is_object() || v.is_array())
-        {
-            record.body = v;
+        if let Value::String(raw) = &record.body {
+            match parse_json(raw.as_bytes()) {
+                Ok(v @ (Value::Object(_) | Value::Array(_))) => record.body = v,
+                // Plain text and scalar bodies stay strings.
+                Ok(_) | Err(crate::Error::Json(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     records.retain(|r| !matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE"));

@@ -38,6 +38,7 @@ fn json_errors_and_bounded_rpc_resynchronization() -> Result<(), Box<dyn std::er
     for line in [
         r#"{"jsonrpc":"2.0","id":1,"method":"bad"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"simbox_diff","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","method":"ping"}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
     ] {
         writeln!(input, "{line}")?;
@@ -49,11 +50,14 @@ fn json_errors_and_bounded_rpc_resynchronization() -> Result<(), Box<dyn std::er
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(responses.len(), 5);
-    for (r, code) in responses.iter().zip([-32600, -32700, -32601, -32600]) {
+    assert_eq!(responses.len(), 6);
+    for (r, code) in responses
+        .iter()
+        .zip([-32600, -32700, -32601, -32600, -32600])
+    {
         assert_eq!(r["error"]["code"], code);
     }
-    assert_eq!(responses[4]["id"], 3);
+    assert_eq!(responses[5]["id"], 3);
     Ok(())
 }
 

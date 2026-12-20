@@ -13,10 +13,10 @@ rusqlite = { version = "0.44", features = ["bundled", "extra_check", "hooks", "l
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-sha2 = "0.10"
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
 # Temporary immutable source until the world crate lands in the root workspace.
-simbox-world = { git = "https://github.com/anshpay/simbox.git", rev = "aff65f0b6b6bcedd3440bc90fb81e7bced78543f" }
+simbox-world = { git = "https://github.com/anshpay/simbox.git", rev = "1226122079acf5139c9f5a55057db3b8a1c1f689" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
