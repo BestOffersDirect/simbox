@@ -510,3 +510,46 @@ async fn limits_reject_large_and_nonlocal_inputs_and_release_the_listener() {
     proxy.shutdown().await;
     assert!(TcpStream::connect(addr).await.is_err());
 }
+
+#[tokio::test]
+async fn oversized_reply_does_not_consume_commit_drop_or_poison_next_request() {
+    use simbox_world::fault_proxy::BODY_LIMIT;
+
+    timeout(Duration::from_secs(15), async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = FaultProxy::http(upstream.local_addr().unwrap(), 91, VirtualClock::new(0))
+            .await
+            .unwrap();
+        let control = proxy.control();
+        control.arm(commit_drop()).unwrap();
+        control.start_recording().unwrap();
+        let server = tokio::spawn(async move {
+            for size in [BODY_LIMIT + 1, 2, BODY_LIMIT] {
+                let (mut peer, _) = upstream.accept().await.unwrap();
+                read_post(&mut peer).await;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                );
+                peer.write_all(headers.as_bytes()).await.unwrap();
+                peer.write_all(&vec![b'a'; size]).await.unwrap();
+            }
+        });
+        let input = post("/sync");
+        let send = || request(proxy.local_addr(), &input);
+        assert!(send().await.is_empty());
+        wait_for_event(&proxy, 1, |e| matches!(e, Event::Failed)).await;
+        assert_eq!(control.cassette().unwrap().len(), 0);
+        assert!(send().await.is_empty());
+        wait_for_event(&proxy, 2, |e| {
+            matches!(e, Event::Fault(Fired::DropAfterCommit))
+        })
+        .await;
+        let response = send().await;
+        assert!(response.ends_with(&vec![b'a'; BODY_LIMIT]));
+        assert_eq!(control.cassette().unwrap().len(), 2);
+        server.await.unwrap();
+        proxy.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

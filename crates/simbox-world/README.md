@@ -29,9 +29,29 @@ Forks restore owner read and write access, plus search access for directories. S
 
 Native cloning uses Linux FICLONE or macOS fclonefileat. Unsupported clones fall back to copying into a private staging directory. Publishing a directory requires atomic exclusive rename. A filesystem without that primitive returns `Unsupported`. Individual files can also publish through an exclusive hard link to the independent staged copy.
 
+Call `WorldStore::open(path)?.with_full_copy()` to force buffered reads and writes on that handle, including forks and crash prefixes. This bypasses native cloning and kernel copy offload. Identical snapshots still reuse the verified store entry. Space checks use the logical file size, so expanding sparse files can require more space than the source occupies.
+
 Some macOS versions require write permission on a directory during rename. If macOS rejects a sealed directory for this reason, Simbox retries the exclusive rename with its outer directory set to `0200` (owner write only, no traversal). It restores the requested mode through the open directory handle and syncs it before reporting success. The contents stay sealed. An interruption before the mode is restored can leave an inaccessible directory. Readers refuse it.
 
 A directory sync failure after installing a file or sealing an immutable snapshot leaves the complete destination in place. The returned I/O error wraps `cow::DurabilityUnconfirmed`. Inspect the destination before retrying a file clone. A repeated capture verifies the existing snapshot and syncs its containing directory without staging another copy. Writable forks and tree clones attempt rollback on sync failure. If rollback also fails, the I/O error wraps `cow::RollbackUnconfirmed` with the destination name and both errors. Inspect the destination before retrying.
+
+## Recover an interrupted capture or fork
+
+After a writer exits unexpectedly, reopen its private store and call `store.recover_staging()?`. It returns the number of removed stages. Calling it again is safe. A live staging writer or another recovery causes `WouldBlock` before cleanup begins. Each publisher holds a shared lock on its destination directory. Recovery takes both directory locks exclusively and never waits for them. Use a local filesystem with advisory file locks and exclusive rename.
+
+Only Simbox should write the store namespaces. The names `.simbox-new-v1-<nonce>` and `.simbox-stage-v1-<inode>-<nonce>` are reserved inside `snapshots` and `forks`. The first form must be empty. The second must identify the original directory on the same device. Recovery refuses symlinks and replaced stages, leaves published digests and fork labels alone, and ignores older unmarked stages. It does not repair a published but unsealed Darwin destination or sweep arbitrary clone destinations. Check those separately before retrying.
+
+## Reproduce the storage checks
+
+Run `cargo test --locked -p simbox-world` for the process interruption, concurrent publication, partial write, SQLite and proxy controls. Linux routes the write after a short staged write to `/dev/full`. Other hosts inject `ENOSPC` at the same point. The crash test kills a separate process after it syncs 17 bytes. These tests exercise process exit and I/O failure. They do not simulate loss of power.
+
+Point `TMPDIR` at an existing writable directory on the filesystem to measure. Run the same command on APFS, a reflink-capable Linux filesystem and a copy-only filesystem.
+
+```sh
+cargo test --locked -p simbox-world --lib measure_snapshot_and_fork -- --nocapture
+```
+
+The `simbox-world-measure` JSON lines record the actual transfer method and elapsed microseconds for each snapshot and first fork. Three rounds alternate automatic and forced copy on fresh stores with the same 4 MiB input (ChaCha8 seed 91). Each run checks distinct inodes, mutates the fork and compares the source and sealed parent with the original bytes. Use matching build profiles when comparing results. Times include verification and sync and depend on host load and caching. Only a reported `Reflink` qualifies as native clone evidence.
 
 ## Interfere with a running session
 

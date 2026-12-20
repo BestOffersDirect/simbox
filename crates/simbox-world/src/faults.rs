@@ -479,6 +479,29 @@ mod tests {
     }
 
     #[test]
+    fn rule_capacity_rejects_one_more_and_recovers_after_consumption() {
+        let h = FaultControl::new(91, VirtualClock::new(0), Mode::Http);
+        let rule = Fault::DropAfterCommit {
+            path_prefix: "/pay".into(),
+            method: "POST".into(),
+            count: 1,
+        };
+        for _ in 0..RULES {
+            h.arm(rule.clone()).unwrap();
+        }
+        assert!(h.arm(rule.clone()).is_err());
+        let req = Request::post("/pay").body(Bytes::new()).unwrap();
+        let res = Response::new(Bytes::new());
+        assert!(h.received(h.begin("POST", "/pay").id, &req, &res, true));
+        h.arm(rule.clone()).unwrap();
+        assert!(h.arm(rule).is_err());
+        for _ in 0..RULES {
+            assert!(h.received(h.begin("POST", "/pay").id, &req, &res, true));
+        }
+        assert!(!h.received(h.begin("POST", "/pay").id, &req, &res, true));
+    }
+
+    #[test]
     fn cursor_eviction_and_invalid_rules() {
         let h = FaultControl::new(42, VirtualClock::new(0), Mode::Tcp);
         assert!(
