@@ -146,44 +146,79 @@ fn tier(number: u8) -> EvidenceTier {
     [FormalProof, LiveHardware, DeterministicSim, SyntheticMock][usize::from(number % 4)]
 }
 
+const STEPS: [StepKind; 13] = {
+    use StepKind::*;
+    [
+        Sign, Archive, Release, KmpLink, XcodeAsset, Test, Boot, Build, Verify, Preflight, DevRun,
+        XcTest, Sweep,
+    ]
+};
+
+const BINDINGS: [(BackendKind, HardwareProvenance); 7] = {
+    use BackendKind::*;
+    use HardwareProvenance::*;
+    [
+        (MacNative, AppleHardware),
+        (MacTartVm, AppleHardware),
+        (PhysicalIos, PhysicalDevice),
+        (LinuxKvmVm, LinuxKvm),
+        (LinuxX86Sim, LinuxEmulated),
+        (Android, AndroidHost),
+        (ExternalInterop, ExternalProvider),
+    ]
+};
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(5120))]
 
     #[test]
-    fn provenance_changes(ops in prop::collection::vec((0u8..9, 0u8..7, any::<u8>()), 1..32)) {
-        use BackendKind::*;
+    fn provenance_changes(ops in prop::collection::vec((
+        0usize..STEPS.len(), any::<bool>(), any::<bool>(),
+        prop::collection::vec((
+            prop::sample::select(&BINDINGS),
+            // Use the correct provenance or a claim from any backend.
+            prop::option::of(prop::sample::select(&BINDINGS).prop_map(|(_, source)| source)),
+            any::<bool>(), any::<bool>(),
+        ), 0..5),
+    ), 1..32)) {
         use HardwareProvenance::*;
         use StepKind::*;
         let mut policy = PolicyConfig::default();
-        let mut extra = [false; 9];
-        let mut denied = [false; 9];
-        for (s, b, flags) in ops {
-            let i = usize::from(s);
-            let step = [Sign, Archive, Release, KmpLink, XcodeAsset, Test, Boot, Build, Verify][i];
-            let (backend, source) = [
-                (MacNative, AppleHardware), (MacTartVm, AppleHardware), (PhysicalIos, PhysicalDevice),
-                (LinuxKvmVm, LinuxKvm), (LinuxX86Sim, LinuxEmulated), (Android, AndroidHost),
-                (ExternalInterop, ExternalProvider),
-            ][usize::from(b)];
-            if flags & 1 != 0 {
+        let mut extra = [false; STEPS.len()];
+        let mut denied = [false; STEPS.len()];
+        for (i, toggle_extra, toggle_deny, candidates) in ops {
+            let step = STEPS[i];
+            if toggle_extra {
                 extra[i] = !extra[i];
                 policy.require_apple_hardware_for.retain(|kind| *kind != step);
                 if extra[i] { policy.require_apple_hardware_for.push(step); }
             }
-            if flags & 2 != 0 {
+            if toggle_deny {
                 denied[i] = !denied[i];
                 policy.deny.retain(|kind| *kind != step);
                 if denied[i] { policy.deny.push(step); }
             }
-            let nodes = [NodeCapabilities {
-                id: segment("n"), backend,
-                provenance: if flags & 4 != 0 { AppleHardware } else { source },
-                ready: flags & 8 == 0,
-                supported_steps: if flags & 16 == 0 { vec![step] } else { vec![] },
-            }];
-            let allowed = flags & 24 == 0 && !denied[i] && (flags & 4 == 0 || b < 2)
-                && (b < 3 || (i >= 5 && !extra[i]));
-            prop_assert_eq!(route_step(step, &policy, &nodes).is_ok(), allowed);
+            let restricted = extra[i] || matches!(step, Sign | Archive | Release | KmpLink | XcodeAsset);
+            let mut nodes = Vec::new();
+            let mut preferred = None;
+            for (index, ((backend, source), claim, ready, supports)) in candidates.into_iter().enumerate() {
+                let provenance = claim.unwrap_or(source);
+                let id = segment(&format!("n{index}"));
+                let apple = matches!(source, AppleHardware | PhysicalDevice);
+                if ready && supports && provenance == source && (apple || !restricted) {
+                    preferred.get_or_insert(index);
+                }
+                nodes.push(NodeCapabilities {
+                    id, backend, provenance, ready,
+                    supported_steps: if supports { vec![step] } else { vec![] },
+                });
+            }
+            let expected = if denied[i] {
+                Err(RouteError::Denied)
+            } else {
+                preferred.map(|index| &nodes[index].id).ok_or(RouteError::Unavailable)
+            };
+            prop_assert_eq!(route_step(step, &policy, &nodes).map(|n| &n.id), expected);
         }
     }
 

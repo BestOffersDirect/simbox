@@ -43,10 +43,15 @@ quint verify specs/fault_proxy.qnt --invariant=inv --max-steps=7
 
 | Model | State and checks | Runtime responsibility |
 | --- | --- | --- |
-| [Policy](policy_provenance.qnt) | All 13 step kinds, six provenance classes and every combination of additional restriction, denial and eligibility. The mandatory set always applies. | Verify hardware independently, match the advertised backend, and supply current readiness and actual step support. |
+| [Policy](policy_provenance.qnt) | Two ordered nodes, each with seven possible backends, six independent provenance claims, readiness and step support. Across 13 step kinds and both policy membership bits, check the first eligible node or the exact refusal. | Verify hardware independently and supply current readiness, actual step support and preference order. |
 | [Lease](lease_fencing.qnt) | One stable device, two owners and a separate ledger of outstanding grants. Revisions fence observations. Generations fence stale grants, including same-owner retries. Crash preserves the owner and generation of unresolved effects. | Serialize one writer per identity. A fresh observation must rule out replacement, conflicting inventory, pending freeze records and partial scans. Keep all unresolved records until affirmative cleanup. |
 | [World](world_fork.qnt) | Two writable overlays, immutable root and a three-level binary checkpoint tree. An injective key represents a digest of parent and payload. Both writers can stage the same address. GC removes only unreferenced leaves, preserving the full ancestor chain. | Hash the actual bytes, pin the parent, stage privately, publish atomically without replacement and verify existing content on collision. Sync the file and containing directory. |
 | [Fault proxy](fault_proxy.qnt) | Two operation IDs, two payloads and six seed phases. A dropped reply follows the durable commit. Reconnect restores transport. A matching journal lookup resolves uncertainty without another mutation. | Persist operation identity, payload binding and outcome across restart. Keep an unknown result uncertain when no authoritative lookup succeeds. |
+
+The policy model treats each decision as a fresh inventory. An extra restriction
+can only tighten the mandatory floor. A denial takes priority even when both
+nodes are unavailable. The two-node bound exercises preference and fallback.
+Longer inventories are sampled by the Rust property test.
 
 The lease model uses mathematical integers. The Rust implementation checks
 both counters for exhaustion. A crash before an append retains the old prefix.

@@ -128,51 +128,59 @@ pub fn route_step<'a>(
 mod proofs {
     use super::*;
 
-    #[kani::proof]
-    #[kani::unwind(5)]
-    fn overrides_preserve_provenance() {
-        let step = kani::any();
-        let policy = PolicyConfig {
-            require_apple_hardware_for: if kani::any() { vec![step] } else { vec![] },
-            deny: if kani::any() { vec![step] } else { vec![] },
-        };
-        let nodes = [NodeCapabilities {
-            id: SafeSegment::new("n").unwrap(),
+    fn candidate(id: &str) -> NodeCapabilities {
+        NodeCapabilities {
+            id: SafeSegment::new(id).unwrap(),
             backend: kani::any(),
             provenance: kani::any(),
             ready: kani::any(),
             supported_steps: vec![kani::any()],
-        }];
-        let result = route_step(step, &policy, &nodes);
-        let candidate = &nodes[0];
-        if candidate.ready
-            && candidate.backend == BackendKind::MacNative
-            && candidate.provenance == HardwareProvenance::AppleHardware
-            && candidate.supported_steps[0] == step
-            && policy.deny.is_empty()
-        {
-            assert!(result.is_ok());
         }
-        if let Ok(node) = result {
-            assert!(node.ready && node.supported_steps[0] == step && policy.deny.is_empty());
-            if matches!(
-                step,
-                StepKind::Sign
-                    | StepKind::Archive
-                    | StepKind::Release
-                    | StepKind::KmpLink
-                    | StepKind::XcodeAsset
-            ) || !policy.require_apple_hardware_for.is_empty()
-            {
-                assert!(matches!(
-                    node.provenance,
-                    HardwareProvenance::AppleHardware | HardwareProvenance::PhysicalDevice
-                ));
-                assert!(matches!(
-                    node.backend,
-                    BackendKind::MacNative | BackendKind::MacTartVm | BackendKind::PhysicalIos
-                ));
-            }
-        }
+    }
+
+    // Independent of the production backend lookup and requires_apple().
+    // Check the exact pair even when both claims are Apple-qualified.
+    fn eligible(node: &NodeCapabilities, step: StepKind, extra: bool) -> bool {
+        use BackendKind::*;
+        use HardwareProvenance::*;
+        use StepKind::*;
+        let restricted = extra || matches!(step, Sign | Archive | Release | KmpLink | XcodeAsset);
+        let permitted = match (node.backend, node.provenance) {
+            (MacNative | MacTartVm, AppleHardware) | (PhysicalIos, PhysicalDevice) => true,
+            (LinuxX86Sim, LinuxEmulated)
+            | (LinuxKvmVm, LinuxKvm)
+            | (Android, AndroidHost)
+            | (ExternalInterop, ExternalProvider) => !restricted,
+            _ => false,
+        };
+        permitted && node.ready && node.supported_steps[0] == step
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn overrides_preserve_provenance() {
+        let step = kani::any();
+        let extra = kani::any();
+        let denied = kani::any();
+        let policy = PolicyConfig {
+            require_apple_hardware_for: if extra { vec![step] } else { vec![] },
+            deny: if denied { vec![step] } else { vec![] },
+        };
+        let nodes = [candidate("a"), candidate("b")];
+        let expected = if denied {
+            Err(RouteError::Denied)
+        } else if eligible(&nodes[0], step, extra) {
+            Ok(&nodes[0])
+        } else if eligible(&nodes[1], step, extra) {
+            Ok(&nodes[1])
+        } else {
+            Err(RouteError::Unavailable)
+        };
+        let actual = route_step(step, &policy, &nodes);
+        assert!(match (actual, expected) {
+            (Ok(found), Ok(wanted)) => std::ptr::eq(found, wanted),
+            (Err(found), Err(wanted)) => found == wanted,
+            _ => false,
+        });
     }
 }

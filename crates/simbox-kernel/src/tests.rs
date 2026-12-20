@@ -103,6 +103,51 @@ fn mandatory_floor_is_independent_of_configuration() {
 }
 
 #[test]
+fn routing_checks_claims_on_unrestricted_steps_and_preserves_preference() {
+    use BackendKind::*;
+    use HardwareProvenance::*;
+    use StepKind::*;
+    let node = |id, backend, provenance| NodeCapabilities {
+        id: segment(id),
+        backend,
+        provenance,
+        ready: true,
+        supported_steps: vec![Boot, Sign],
+    };
+    let policy = PolicyConfig::default();
+    let mut nodes = [
+        node("a", Android, LinuxKvm),
+        node("b", LinuxX86Sim, LinuxKvm),
+    ];
+    assert!(matches!(
+        route_step(Boot, &policy, &nodes),
+        Err(RouteError::Unavailable)
+    ));
+    nodes[1].provenance = LinuxEmulated;
+    assert_eq!(route_step(Boot, &policy, &nodes).unwrap().id.as_str(), "b");
+
+    // Two otherwise identical signers must still respect caller preference.
+    let mut signers = [
+        node("a", MacNative, AppleHardware),
+        node("b", MacNative, AppleHardware),
+    ];
+    assert_eq!(
+        route_step(Sign, &policy, &signers).unwrap().id.as_str(),
+        "a"
+    );
+    signers.swap(0, 1);
+    assert_eq!(
+        route_step(Sign, &policy, &signers).unwrap().id.as_str(),
+        "b"
+    );
+    signers[0].provenance = PhysicalDevice;
+    assert_eq!(
+        route_step(Sign, &policy, &signers).unwrap().id.as_str(),
+        "a"
+    );
+}
+
+#[test]
 fn capability_expiry_and_revocation_are_exclusive() {
     let scope = || Scope {
         project: segment("project"),

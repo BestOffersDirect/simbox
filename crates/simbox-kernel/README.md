@@ -1,7 +1,7 @@
 # simbox-kernel
 
 This MIT-licensed crate contains the policy, lease, capability and artifact
-checks shared by Simbox adapters. It builds standalone on stable Rust 1.99.1.
+checks shared by Simbox adapters. It builds in the workspace on stable Rust 1.99.1.
 The [Quint protocols](../../specs/README.md) describe the safety properties
 and their assumptions.
 
@@ -18,12 +18,15 @@ cargo kani -p simbox-kernel --lib
 ```
 
 The five proptest properties each generate 5,120 sequences by default.
+The routing property changes policy lists across requests for all 13 step
+kinds. It compares the selected node ID or refusal reason against a reference
+decision for inventories of zero to four nodes, including conflicting claims.
 Directed tests cover real file locking and replay, pre-commit failures and
 lost acknowledgements, cross-language JSON pins and compile-time grant reuse.
 
 | Kani harness | Domain |
 | --- | --- |
-| `overrides_preserve_provenance` | Every step, backend and provenance for one candidate, readiness, one advertised step and both policy membership bits. Candidate selection applies the same test to each node. |
+| `overrides_preserve_provenance` | Two ordered nodes with distinct IDs. Each has an arbitrary backend, provenance, readiness and one advertised step. For every requested step and both policy membership bits, check the exact first eligible node or the specific refusal (`Denied` or `Unavailable`). Loop unwind bound 5. |
 | `fenced_transition` | Every phase and event, matching or different slot and owner, and all `u64` revisions and generations. Checks the accepted transition relation and the resulting state. |
 | `exact_capability_only` | Arbitrary 32-byte digests, roles, times, revocation, project match and target match. Assumes the SHA-256 primitive. |
 | `accepted_paths_stay_relative` | All zero-to-eight-byte inputs, member kinds and `u64` sizes. Checks the production member predicate, including rejection of all links. |
