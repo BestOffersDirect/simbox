@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 from contextlib import closing
-from http.client import HTTPConnection, RemoteDisconnected
+from http.client import HTTPConnection, HTTPException, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import BaseServer
@@ -265,6 +265,15 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, OSError, sqlite3.Error, RuntimeError, subprocess.TimeoutExpired) as exc:
-        sys.stderr.write(f"expense: {exc}\n")
+    except (
+        ValueError,
+        OSError,
+        sqlite3.Error,
+        RuntimeError,
+        HTTPException,
+        subprocess.TimeoutExpired,
+    ) as exc:
+        # The shrinker reserves stdout for a native verification witness.
+        error = {"ok": False, "type": type(exc).__name__, "error": str(exc)}
+        sys.stderr.write(json.dumps(error) + "\n")
         sys.exit(2)

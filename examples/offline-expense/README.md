@@ -59,5 +59,5 @@ MCP clock update. The example needs no device, account or external service.
 It uses real HTTP over a private socket pair. The MCP test separately opens
 a loopback proxy without sending traffic upstream.
 
-See the [comparison policy](../../docs/v2/OFFLINE_EXPENSE.md) for the
+See the [comparison policy](../../docs/v2/COMPARISON_POLICY.md) for the
 meaning of each check, what can vary and how to reproduce a fresh install.

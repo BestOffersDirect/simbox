@@ -251,9 +251,24 @@ class ExpenseContract(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(run.returncode, 2, run.stderr)
-            self.assertTrue(run.stderr.startswith(b"expense: "), run.stderr)
-            self.assertNotIn(b"Traceback", run.stderr)
+            self.assertEqual(run.stdout, b"")
+            error = json.loads(run.stderr)
+            self.assertIs(error["ok"], False)
+            self.assertIn(error["type"], {"ValueError", "UnicodeDecodeError", "JSONDecodeError"})
+            self.assertTrue(error["error"])
             self.assertEqual(original, contents(self.before))
+        replay = subprocess.run(
+            [*demo.APP, "replay", BINARY],
+            cwd=self.before,
+            env=self.env,
+            input=b'["migrate",',
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(replay.returncode, 2, replay.stderr)
+        self.assertEqual(replay.stdout, b"")
+        self.assertEqual(json.loads(replay.stderr)["type"], "JSONDecodeError")
+        self.assertEqual(original, contents(self.before))
         with self.assertRaises(ValueError):
             expense.run(self.before, "buggy", ["migrate", "wrong"])
         self.assertEqual(original, contents(self.before))

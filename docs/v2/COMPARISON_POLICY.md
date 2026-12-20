@@ -44,8 +44,13 @@ history pins the exact saved bytes, so editing them invalidates the replay.
 
 Native exit codes are 0 for success, 1 for a mismatch or uncertain boundary,
 and 2 for invalid input or execution errors. Missing required evidence
-blocks acceptance. The [tests](../../examples/offline-expense/check.py)
-check malformed inputs against unchanged files. In the same MCP session,
+blocks acceptance. The example validates the complete trace before opening
+the database. On malformed input, `expense.py` exits 2 and writes a JSON
+error to stderr with `ok = false`, `type` and `error`. This keeps replay
+errors separate from verification failures on stdout.
+
+The [tests](../../examples/offline-expense/check.py) check malformed
+inputs against unchanged files. In the same MCP session,
 the clock advances from 10 to 15 ms. An update expecting 10 ms fails with
 `stale clock value`. After malformed input, the next update expecting
 15 ms succeeds and returns 16 ms.
