@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -57,6 +59,79 @@ def test_python_only_maintenance_release(tmp_path: Path) -> None:
     wheel.write_bytes(b"pure")
     assert promote(tmp_path, "v0.1.7") == 0
     assert wheel.name in (dist / "SHA256SUMS.txt").read_text()
+
+
+@pytest.mark.parametrize(
+    ("responses", "success", "requests"),
+    [
+        (["complete"], True, 1),
+        (["404", "partial", "complete"], True, 3),
+        (["503", "complete"], True, 2),
+        (["429", "complete"], False, 1),
+        (["partial"], False, 6),
+        (["partial", "other_only"], False, 6),
+        (["wrong", "complete"], False, 1),
+        (["duplicate", "complete"], False, 1),
+        (["invalid"], False, 1),
+    ],
+)
+def test_pypi_verification(
+    tmp_path: Path, responses: list[str], success: bool, requests: int
+) -> None:
+    workflow = jobs("release.yml")
+    steps = workflow["publish-pypi"]["steps"]
+    publisher = next(s for s in steps if "gh-action-pypi-publish" in s.get("uses", ""))
+    assert publisher["with"]["skip-existing"] is True
+    assert workflow["verify-install"]["needs"] == "publish-pypi"
+    verify = next(s for s in steps if s.get("name") == "Verify published PyPI file digests")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    files = []
+    for name in ("simbox-0.2.1-py3-none-any.whl", "simbox-0.2.1.tar.gz"):
+        (dist / name).write_bytes(name.encode())
+        files.append(
+            {"filename": name, "digests": {"sha256": hashlib.sha256(name.encode()).hexdigest()}}
+        )
+    wrong = {"filename": files[1]["filename"], "digests": {"sha256": "0" * 64}}
+    for key, urls in {
+        "complete": files,
+        "partial": files[:1],
+        "other_only": files[1:],
+        "wrong": [wrong],  # The missing wheel must not hide the sdist mismatch.
+        "duplicate": [*files, wrong],
+    }.items():
+        (tmp_path / key).write_text(json.dumps({"urls": urls}))
+    (tmp_path / "invalid").write_text("{")
+    # Replay snapshots without network access or real backoff. Repeat the last
+    # response to exercise exhaustion even when PyPI keeps serving stale data.
+    stub = """
+    exec 3<queue
+    sleep() { :; }
+    curl() {
+        echo "$@" >> requests
+        read -r response <&3 || response=$LAST_RESPONSE
+        if [[ $response == [0-9][0-9][0-9] ]]; then echo "$response"; return; fi
+        cp "$response" published.json
+        echo 200
+    }
+    """
+    (tmp_path / "queue").write_text("\n".join(responses) + "\n")
+    result = subprocess.run(
+        ["bash", "-ec", stub + verify["run"]],
+        env={
+            "PATH": os.environ["PATH"],
+            "LC_ALL": "C",
+            "GITHUB_REF_NAME": "v0.2.1",
+            "LAST_RESPONSE": responses[-1],
+        },
+        cwd=tmp_path,
+        timeout=5,
+        check=False,
+    )
+    assert (result.returncode == 0) == success
+    calls = (tmp_path / "requests").read_text().splitlines()
+    assert len(calls) == requests
+    assert all("https://pypi.org/pypi/simbox/0.2.1/json" in call for call in calls)
 
 
 @pytest.mark.parametrize("fault", ["none", "tamper", "missing", "version", "extra", "manifest"])
