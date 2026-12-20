@@ -6,7 +6,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -111,9 +111,15 @@ pub(crate) fn scratch() -> Result<TempDir> {
     let parent = home()
         .map(|path| path.join("verify"))
         .ok_or_else(|| invalid("set SIMBOX_HOME for temporary worlds"))?;
-    fs::create_dir_all(&parent)?;
+    // The run can contain a complete copy of a database, WAL and trace.
+    // Set permissions at creation, even when an existing parent is public.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)?;
     Ok(tempfile::Builder::new()
         .prefix("run-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent.canonicalize()?)?)
 }
 

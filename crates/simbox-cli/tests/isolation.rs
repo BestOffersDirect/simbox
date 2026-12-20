@@ -101,3 +101,53 @@ fn wal_reads_keep_scratch_out_of_both_snapshots() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn scratch_copies_and_traces_are_private_even_with_a_permissive_umask() -> Test {
+    let temp = tempfile::tempdir()?;
+    let caller = temp.path();
+    fs::create_dir(caller.join("initial"))?;
+    fs::write(caller.join("trace.json"), "[1]")?;
+    let run = |args: &[&str]| {
+        // Change only the child umask. Other Rust tests run concurrently.
+        Command::new("python3")
+            .current_dir(caller)
+            .env("SIMBOX_HOME", caller.join("state"))
+            .args([
+                "-I",
+                "-c",
+                "import os,sys; os.umask(0o022); os.execv(sys.argv[1],sys.argv[1:])",
+                BIN,
+            ])
+            .args(args)
+            .arg("--json")
+            .output()
+    };
+    let check = "import os; assert os.stat('..').st_mode & 0o077 == 0";
+    let result = run(&[
+        "equiv", "--from", "initial", "--old", "python3", "-I", "-c", check, "--new", "python3",
+        "-I", "-c", check,
+    ])?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let result = run(&[
+        "shrink",
+        "--trace",
+        "trace.json",
+        "--cmd",
+        "python3",
+        "-I",
+        "-c",
+        r#"import os,sys; assert os.stat('.').st_mode & 0o077 == 0; print('{"failure_id":"private"}'); sys.exit(1)"#,
+    ])?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(fs::read_dir(caller.join("state/verify"))?.next().is_none());
+    Ok(())
+}
