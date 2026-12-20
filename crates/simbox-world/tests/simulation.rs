@@ -1,4 +1,4 @@
-//! Exercise the deterministic test harness before the real world driver lands.
+//! Seeded network partition and repair control for the HTTP fault simulations.
 use turmoil::net::UdpSocket;
 
 #[test]
