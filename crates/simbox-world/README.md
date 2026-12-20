@@ -19,7 +19,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Pause the app and its writers during capture. Close handles in the capturing process and prevent new opens until capture finishes. In particular, closing a second file descriptor for an SQLite database can release that process's SQLite locks. Capture returns `ResourceBusy` for an open source. If neither `/proc/self/fd` nor `/dev/fd` provides a descriptor listing, capture stops before opening source files. A paused application in a separate process can keep its database open. The store copies the entire database, WAL, shared memory, rollback journals and temporary files together. It verifies staged bytes and rechecks the source before publishing. These checks cannot turn concurrent writes into an atomic filesystem snapshot.
+Pause the app and its writers during capture. Close handles in the capturing process and prevent new opens until capture finishes. In particular, closing a second file descriptor for an SQLite database can release that process's SQLite locks. Capture returns `ResourceBusy` for an open source. Capture requires a descriptor listing from procfs at `/proc/self/fd` on Linux or `/dev/fd` on macOS. An unavailable listing stops capture before it opens the source files. A paused application in a separate process can keep its database open. The store copies the entire database, WAL, shared memory, rollback journals and temporary files together. It verifies staged bytes and rechecks the source before publishing. These checks cannot turn concurrent writes into an atomic filesystem snapshot.
 
 Use a dedicated, privately controlled store outside the input. Each immutable `snapshots/<sha256>.simworld` directory contains the kernel’s canonical `simworld.v1` manifest, a sealed data tree and `metadata.json`. The snapshot ID is the SHA-256 of the manifest. Its file list binds the data and the metadata that records empty directories, modes, epoch and user fields. Path-based captures create roots. Use `snap_fork` with the original handle to bind a new snapshot to its parent.
 
@@ -29,7 +29,7 @@ Forks restore owner read and write access, plus search access for directories. S
 
 Native cloning uses Linux FICLONE or macOS fclonefileat. Unsupported clones fall back to copying into a private staging directory. Publishing a directory requires atomic exclusive rename. A filesystem without that primitive returns `Unsupported`. Individual files can also publish through an exclusive hard link to the independent staged copy.
 
-A parent sync failure after installing a file or immutable snapshot leaves the complete destination in place. The returned I/O error wraps `cow::DurabilityUnconfirmed`. Inspect the destination before retrying a file clone. A repeated capture verifies the existing snapshot and syncs its containing directory. Writable fork publication rolls back its own directory on sync failure.
+A parent sync failure after installing a file or immutable snapshot leaves the complete destination in place. The returned I/O error wraps `cow::DurabilityUnconfirmed`. Inspect the destination before retrying a file clone. A repeated capture verifies the existing snapshot and syncs its containing directory without staging another copy. Writable forks and tree clones attempt rollback on sync failure. If rollback also fails, the I/O error wraps `cow::RollbackUnconfirmed` with the destination name and both errors. Inspect the destination before retrying.
 
 ## Interfere with a running session
 

@@ -146,6 +146,13 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    fn recheck_source(&self) -> io::Result<()> {
+        if inventory(&self.data, &self.stamps, &OpenFiles::current()?)?.0 != self.manifest.entries {
+            return Err(invalid("source changed during capture"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn file(&self, path: &Path) -> io::Result<File> {
         let file = cow::regular(
             &cow::parent(&self.data, path)?,
@@ -316,25 +323,37 @@ impl WorldStore {
             parent_world_sha256,
             entries,
         };
-        let mut stage = cow::Stage::new(&self.snapshots)?;
+        let encoded = manifest.encode()?;
         let image = Image {
-            id: manifest.write(&stage.dir)?,
+            id: encoded.digest(),
             data,
             stamps: Arc::new(stamps),
             manifest,
         };
         let digest = image.id.to_string();
+        let name = format!("{digest}.simworld");
+        // A retry must be able to verify an existing snapshot even when
+        // there is no space to stage another copy. Only a missing top-level
+        // entry permits staging. Missing contents are a verification error.
+        match cow::kind(&self.snapshots, name.as_ref()) {
+            Ok(_) => {
+                drop(encoded);
+                let manifest = self.inspect(&digest)?;
+                image.recheck_source()?;
+                return Ok(WorldSnapshot { digest, manifest });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let mut stage = cow::Stage::new(&self.snapshots)?;
+        encoded.write(&stage.dir)?;
         let tree = cow::mkdir(&stage.dir, "data".as_ref())?;
         assemble(&tree, image.layout(), true)?;
         let stamps = verify(&tree, &image.manifest, &Cache::new())?;
-        if inventory(&image.data, &image.stamps, &OpenFiles::current()?)?.0
-            != image.manifest.entries
-        {
-            return Err(invalid("source changed during capture"));
-        }
+        image.recheck_source()?;
         cow::set_mode(&stage.dir, 0o500)?;
         self.check_storage()?;
-        match stage.publish_snapshot(format!("{digest}.simworld").as_ref(), sync_parent) {
+        match stage.publish_snapshot(name.as_ref(), sync_parent) {
             Ok(()) => {
                 *self
                     .cache

@@ -48,6 +48,31 @@ impl std::error::Error for DurabilityUnconfirmed {
     }
 }
 
+/// A writable directory was installed and its rollback could not be confirmed.
+/// Check the destination before retrying. It may contain a partial tree.
+#[derive(Debug)]
+pub struct RollbackUnconfirmed {
+    pub destination: OsString,
+    pub sync: io::Error,
+    pub rollback: io::Error,
+}
+
+impl std::fmt::Display for RollbackUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "installed {:?}, parent sync failed: {}, rollback unconfirmed: {}",
+            self.destination, self.sync, self.rollback
+        )
+    }
+}
+
+impl std::error::Error for RollbackUnconfirmed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.sync)
+    }
+}
+
 fn unconfirmed(error: io::Error) -> io::Error {
     io::Error::other(DurabilityUnconfirmed(error))
 }
@@ -203,6 +228,51 @@ fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
     }
 }
 
+fn cleanup_child(parent: &File, name: &OsStr, device: u64) -> io::Result<File> {
+    let before = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if before.st_dev as u64 != device
+        || FileType::from_raw_mode(before.st_mode) != FileType::Directory
+    {
+        return Err(invalid(
+            "refusing to clean a replaced directory or another filesystem",
+        ));
+    }
+    let child = match subdir(parent, name) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // O_PATH pins the directory without requiring read access. Only
+            // follow the kernel's link to our held descriptor, never a link
+            // in the application tree.
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let pinned: File =
+                    fs::openat(parent, name, DIR | OFlags::PATH, Mode::empty())?.into();
+                let meta = pinned.metadata()?;
+                if meta.dev() != device || meta.ino() != before.st_ino as u64 {
+                    return Err(invalid("cleanup directory replaced"));
+                }
+                let fds = crate::open_files::proc_fds()?;
+                fs::chmodat(
+                    &fds,
+                    pinned.as_raw_fd().to_string(),
+                    Mode::RWXU,
+                    AtFlags::empty(),
+                )?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            fs::chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+            subdir(parent, name)?
+        }
+        result => result?,
+    };
+    let meta = child.metadata()?;
+    if meta.dev() != device || meta.ino() != before.st_ino as u64 {
+        return Err(invalid("cleanup directory replaced"));
+    }
+    child.set_permissions(Permissions::from_mode(0o700))?;
+    Ok(child)
+}
+
 fn remove_contents(root: &File) -> io::Result<()> {
     let device = root.metadata()?.dev();
     let mut dir = root.try_clone()?;
@@ -210,12 +280,8 @@ fn remove_contents(root: &File) -> io::Result<()> {
     dir.set_permissions(Permissions::from_mode(0o700))?;
     loop {
         if let Some(name) = drain_files(&dir)? {
-            let child = subdir(&dir, &name)?;
-            if child.metadata()?.dev() != device {
-                return Err(invalid("refusing to clean another filesystem"));
-            }
+            let child = cleanup_child(&dir, &name, device)?;
             ancestors.push((dir.metadata()?.ino(), name));
-            child.set_permissions(Permissions::from_mode(0o700))?;
             dir = child;
             continue;
         }
@@ -285,10 +351,18 @@ impl Stage {
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         self.install(name)?;
-        // Keep cleanup armed across parent fsync. A failed publish must not
-        // leave an inaccessible fork behind under the requested label.
-        sync_parent(&self.parent)?;
+        // Do not let Drop silently retry a failed rollback after we report it.
         self.remove = false;
+        if let Err(sync) = sync_parent(&self.parent) {
+            return match self.cleanup() {
+                Ok(()) => Err(sync),
+                Err(rollback) => Err(io::Error::other(RollbackUnconfirmed {
+                    destination: name.into(),
+                    sync,
+                    rollback,
+                })),
+            };
+        }
         Ok(())
     }
 
@@ -531,8 +605,33 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        drop(stage);
         assert!(names(&parent).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_rollback_reports_the_label_and_preserves_its_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = directory(tmp.path(), false).unwrap();
+        let mut stage = Stage::new(&parent).unwrap();
+        let name = OsStr::new("fork");
+        let error = stage
+            .publish_with(name, |dir| {
+                fs::renameat(dir, name, dir, "moved")?;
+                mkdir(dir, name)?;
+                Err(io::ErrorKind::StorageFull.into())
+            })
+            .unwrap_err();
+        let failure = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<RollbackUnconfirmed>()
+            .unwrap();
+        assert_eq!(failure.destination, name);
+        assert_eq!(failure.sync.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(failure.rollback.kind(), io::ErrorKind::InvalidInput);
+        drop(stage);
+        assert!(tmp.path().join(name).is_dir());
+        assert!(tmp.path().join("moved").is_dir());
     }
 
     #[test]

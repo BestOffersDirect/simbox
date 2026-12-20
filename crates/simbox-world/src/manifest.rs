@@ -48,6 +48,29 @@ fn member(name: &str) -> io::Result<SafeRelPath> {
     SafeRelPath::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
+pub(crate) struct EncodedManifest {
+    metadata: Vec<u8>,
+    index: Vec<u8>,
+}
+
+impl EncodedManifest {
+    pub fn digest(&self) -> Sha256Digest {
+        Sha256Digest::of(&self.index)
+    }
+
+    pub fn write(self, dir: &File) -> io::Result<()> {
+        for (name, bytes) in [
+            ("metadata.json", self.metadata),
+            ("manifest.json", self.index),
+        ] {
+            let mut file = cow::create_file(dir, name.as_ref())?;
+            file.write_all(&bytes)?;
+            cow::set_mode(&file, 0o400)?;
+        }
+        Ok(())
+    }
+}
+
 impl Manifest {
     fn index(&self, metadata: &[u8]) -> io::Result<Vec<u8>> {
         if self.format != 1
@@ -91,15 +114,10 @@ impl Manifest {
         Ok(bytes)
     }
 
-    pub(crate) fn write(&self, dir: &File) -> io::Result<Sha256Digest> {
+    pub(crate) fn encode(&self) -> io::Result<EncodedManifest> {
         let metadata = serde_json::to_vec(self)?;
         let index = self.index(&metadata)?;
-        for (name, bytes) in [("metadata.json", &metadata), ("manifest.json", &index)] {
-            let mut file = cow::create_file(dir, name.as_ref())?;
-            file.write_all(bytes)?;
-            cow::set_mode(&file, 0o400)?;
-        }
-        Ok(Sha256Digest::of(&index))
+        Ok(EncodedManifest { metadata, index })
     }
 
     pub(crate) fn read(dir: &File, id: Sha256Digest) -> io::Result<Self> {

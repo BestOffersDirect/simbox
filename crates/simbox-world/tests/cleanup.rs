@@ -2,7 +2,10 @@
 
 mod common;
 
-use std::{fs, os::unix::fs::symlink};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+};
 
 use simbox_world::WorldStore;
 
@@ -25,6 +28,8 @@ fn cleanup_handles_deep_forks_and_multiple_batches_without_following_links() {
         fs::File::create(leaf.join(n.to_string())).unwrap();
     }
     symlink(&app, leaf.join("outside")).unwrap();
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o300)).unwrap();
+    fs::set_permissions(leaf.parent().unwrap(), fs::Permissions::from_mode(0o000)).unwrap();
     fs::write(root.join("sibling"), "still here").unwrap();
     fork.cleanup().unwrap();
     assert!(!root.try_exists().unwrap());

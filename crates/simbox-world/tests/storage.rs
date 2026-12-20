@@ -88,7 +88,11 @@ fn stable_digest_duplicate_publication_and_tampering() {
     fs::create_dir_all(src.join("nested/empty")).unwrap();
     fs::write(src.join("nested/a"), b"old").unwrap();
     let snapshot = store.snap_dir(&src, 12).unwrap();
+    // A read-only store rules out even creating a temporary staging directory.
+    let snapshots = root.join("snapshots");
+    fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o500)).unwrap();
     assert_eq!(snapshot, store.snap_dir(&src, 12).unwrap());
+    fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(names(&root.join("snapshots")).len(), 1);
     assert_ne!(snapshot.digest, store.snap_dir(&src, 13).unwrap().digest);
     let id = &snapshot.digest;

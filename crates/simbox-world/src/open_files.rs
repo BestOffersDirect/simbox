@@ -5,6 +5,15 @@ use std::{collections::HashSet, fs, io};
 
 use nix::sys::stat::fstat;
 
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_fds() -> io::Result<fs::File> {
+    let dir = fs::File::open("/proc/self/fd")?;
+    if rustix::fs::fstatfs(&dir)?.f_type != rustix::fs::PROC_SUPER_MAGIC {
+        return Err(io::Error::other("expected procfs for descriptor listing"));
+    }
+    Ok(dir)
+}
+
 #[derive(Default)]
 pub(crate) struct OpenFiles(HashSet<(nix::libc::dev_t, nix::libc::ino_t)>);
 
@@ -12,15 +21,23 @@ impl OpenFiles {
     pub fn current() -> io::Result<Self> {
         // A lowered RLIMIT_NOFILE does not close higher descriptors. Without
         // a complete OS listing we cannot safely open and close any source.
-        Self::from_listing(fs::read_dir("/proc/self/fd").or_else(|_| fs::read_dir("/dev/fd")))
+        // On Linux /dev/fd may just be an empty directory without procfs.
+        #[cfg(target_os = "linux")]
+        let listing = proc_fds();
+        #[cfg(not(target_os = "linux"))]
+        let listing = fs::File::open("/dev/fd");
+        Self::from_listing(listing)
     }
 
-    fn from_listing(listing: io::Result<fs::ReadDir>) -> io::Result<Self> {
+    fn from_listing(listing: io::Result<fs::File>) -> io::Result<Self> {
         let mut files = Self::default();
-        for entry in listing? {
-            let fd = entry?
-                .file_name()
-                .to_string_lossy()
+        for entry in rustix::fs::Dir::new(listing?)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy();
+            if matches!(name.as_ref(), "." | "..") {
+                continue;
+            }
+            let fd = name
                 .parse()
                 .map_err(|_| io::Error::other("invalid file descriptor listing"))?;
             // fstat takes a descriptor number without taking ownership. Another
@@ -32,6 +49,10 @@ impl OpenFiles {
                 Err(nix::errno::Errno::EBADF) => (),
                 Err(e) => return Err(e.into()),
             }
+        }
+        // A real listing includes at least the directory descriptor itself.
+        if files.0.is_empty() {
+            return Err(io::Error::other("empty file descriptor listing"));
         }
         Ok(files)
     }
@@ -51,6 +72,7 @@ impl OpenFiles {
 fn incomplete_listing_cannot_authorize_capture() {
     assert!(OpenFiles::from_listing(Err(io::ErrorKind::PermissionDenied.into())).is_err());
     let tmp = tempfile::tempdir().unwrap();
+    assert!(OpenFiles::from_listing(fs::File::open(tmp.path())).is_err());
     fs::write(tmp.path().join("unknown"), b"").unwrap();
-    assert!(OpenFiles::from_listing(fs::read_dir(tmp.path())).is_err());
+    assert!(OpenFiles::from_listing(fs::File::open(tmp.path())).is_err());
 }
