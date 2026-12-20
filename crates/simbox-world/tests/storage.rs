@@ -21,6 +21,43 @@ fn names(path: &Path) -> Vec<String> {
 }
 
 #[test]
+fn snapshot_and_fork_below_restricted_ancestors() {
+    for mode in [0o111, 0o555, 0o311] {
+        let tmp = common::Fixture::new();
+        let ancestor = tmp.path().join("restricted");
+        let child = ancestor.join("writable");
+        let app = child.join("app");
+        let root = child.join("store");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("data"), b"original").unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(mode)).unwrap();
+
+        let store = WorldStore::open(&root).unwrap();
+        let snap = store.snap_dir(&app, 17).unwrap();
+        let fork = store.fork_world(&snap.digest, "test").unwrap();
+        fs::write(fork.path().join("data"), b"changed").unwrap();
+        assert_eq!(fs::read(app.join("data")).unwrap(), b"original");
+        let reopened = WorldStore::open(&root).unwrap();
+        assert_eq!(reopened.snap_dir(&app, 17).unwrap(), snap);
+        assert_eq!(ancestor.metadata().unwrap().mode() & 0o777, mode);
+    }
+}
+
+#[test]
+fn store_and_source_refuse_symlink_ancestors() {
+    let tmp = common::Fixture::new();
+    let real = tmp.path().join("real");
+    let alias = tmp.path().join("alias");
+    fs::create_dir_all(real.join("app")).unwrap();
+    symlink(&real, &alias).unwrap();
+    assert!(WorldStore::open(alias.join("store")).is_err());
+    assert!(!real.join("store").exists());
+    let store = WorldStore::open(real.join("store")).unwrap();
+    assert!(store.snap_dir(alias.join("app"), 0).is_err());
+    store.snap_dir(real.join("app"), 0).unwrap();
+}
+
+#[test]
 fn private_inodes_safe_modes_and_no_clobber() {
     let tmp = common::Fixture::new();
     let src = tmp.path().join("src");

@@ -24,6 +24,19 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
 const DIR: OFlags = READ.union(OFlags::DIRECTORY);
+const SEARCH: OFlags = {
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    // rustix does not expose Darwin's O_SEARCH as a named flag.
+    #[cfg(target_os = "macos")]
+    let access = OFlags::from_bits_retain(nix::libc::O_SEARCH as _);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let access = OFlags::RDONLY;
+    access
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW)
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloneMethod {
@@ -88,7 +101,8 @@ pub(crate) fn directory(path: &Path, create: bool) -> io::Result<File> {
     });
     #[cfg(target_os = "macos")]
     let path = expanded.as_deref().unwrap_or(path);
-    let mut dir = File::open(if path.is_absolute() { "/" } else { "." })?;
+    let start = if path.is_absolute() { "/" } else { "." };
+    let mut dir: File = fs::open(start, SEARCH, Mode::empty())?.into();
     for part in path.components() {
         match part {
             Component::RootDir | Component::CurDir => continue,
@@ -96,13 +110,18 @@ pub(crate) fn directory(path: &Path, create: bool) -> io::Result<File> {
                 dir = if create {
                     create_or_open(&dir, name, File::sync_all)?
                 } else {
-                    subdir(&dir, name)?
+                    search(&dir, name)?
                 };
             }
             _ => return Err(invalid("use a path without parent components")),
         }
     }
-    Ok(dir)
+    // Only the final directory needs to be readable. Reopen the pinned inode.
+    subdir(&dir, OsStr::new("."))
+}
+
+fn search(parent: &File, name: &OsStr) -> rustix::io::Result<File> {
+    Ok(fs::openat(parent, name, SEARCH, Mode::empty())?.into())
 }
 
 fn create_or_open(
@@ -110,13 +129,37 @@ fn create_or_open(
     name: &OsStr,
     sync_parent: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
-    match fs::mkdirat(parent, name, Mode::RWXU) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+    use rustix::io::Errno;
+
+    let child = match search(parent, name) {
+        Err(Errno::NOENT) => {
+            // Get a syncable descriptor before making any change. A parent
+            // may grant write and search access without granting read access.
+            let dir = subdir(parent, OsStr::new("."))?;
+            match fs::mkdirat(&dir, name, Mode::RWXU) {
+                Ok(()) => {
+                    let child = search(&dir, name)?;
+                    sync_parent(&dir)?;
+                    return Ok(child);
+                }
+                // A concurrent creator may have won. Some filesystems check
+                // write access before reporting that the name already exists.
+                Err(e @ (Errno::EXIST | Errno::ACCESS | Errno::ROFS)) => {
+                    search(&dir, name).map_err(|_| e)?
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        result => result?,
+    };
+    // An earlier mkdir may have succeeded before its sync failed. Retry on
+    // parents where we could have created the entry and synced it.
+    let access = fs::Access::READ_OK | fs::Access::WRITE_OK;
+    match fs::accessat(parent, ".", access, AtFlags::EACCESS) {
+        Ok(()) => sync_parent(&subdir(parent, OsStr::new("."))?)?,
+        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => (),
         Err(e) => return Err(e.into()),
     }
-    let child = subdir(parent, name)?;
-    // An earlier mkdir may have succeeded before its sync failed.
-    sync_parent(parent)?;
     Ok(child)
 }
 
