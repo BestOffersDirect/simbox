@@ -2339,7 +2339,14 @@ impl AndroidDriver {
                 None,
             ));
         }
-        self.wait_boot_completed(adb, dev, deadline)?;
+        // A successful snapshot-load command has already dispatched a
+        // device-wide restore. Until boot completion is observed affirmatively,
+        // every polling failure must keep the lease in recovery.
+        self.wait_boot_completed(adb, dev, deadline)
+            .map_err(|mut error| {
+                error.ownership_unconfirmed = true;
+                error
+            })?;
         Ok(RestoreOutcome {
             identity: dev.identity(),
             files_restored: 0,
@@ -2901,6 +2908,17 @@ impl WorldDriver for AndroidDriver {
         &self.id
     }
 
+    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+        if !is_supported_host(&self.config.host_os, &self.config.host_arch) {
+            return Err(DriverError::new(
+                DriverErrorCode::UnsupportedHost,
+                "unsupported Android emulator host",
+            ));
+        }
+        self.require_adb()?;
+        self.require_emulator().map(|_| ())
+    }
+
     fn probe(&self, deadline: Instant) -> CapabilityReport {
         let host_os = self.config.host_os.clone();
         let host_arch = self.config.host_arch.clone();
@@ -3108,6 +3126,7 @@ impl WorldDriver for AndroidDriver {
                 state: dev.state,
                 runtime: None,
                 ownership_unconfirmed: false,
+                identity_ambiguous: false,
             });
         }
         for dev in inv.unresolved {
@@ -3121,6 +3140,7 @@ impl WorldDriver for AndroidDriver {
                     state: dev.state,
                     runtime: None,
                     ownership_unconfirmed: true,
+                    identity_ambiguous: false,
                 });
             }
         }

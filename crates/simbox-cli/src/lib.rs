@@ -1,11 +1,12 @@
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod driver;
 mod mcp;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simbox_verify::{
-    Error, Result, bisect, diff, equiv, oracle, read_json, session, shrink,
+    Error, Result, bisect, diff, equiv, read_json, session, shrink,
     spec::{self, PinnedSpec},
 };
 use std::{
@@ -173,6 +174,9 @@ enum Action {
         #[arg(default_value = "example.simspec")]
         file: PathBuf,
     },
+    /// Probe, route and manage explicitly selected mobile devices.
+    #[command(subcommand)]
+    Driver(driver::Driver),
     /// Serve trusted local MCP clients over newline-delimited JSON-RPC.
     #[serde(skip)]
     Mcp,
@@ -278,11 +282,14 @@ impl Action {
                 before,
             } => {
                 let spec = PinnedSpec::load(&spec, spec_sha256.as_deref())?;
-                let r = oracle::verify(&spec, &world, before.as_deref())?;
+                let r = session::verify(&spec, &world, before.as_deref())?;
                 Report::new(
-                    r.passed,
+                    r.receipt.passed,
                     &r,
-                    format!("Spec {}  world {}", r.spec_sha256, r.world_sha256),
+                    format!(
+                        "Spec {}  world {}",
+                        r.receipt.spec_sha256, r.receipt.world_sha256
+                    ),
                 )
             }
             Self::Equiv {
@@ -364,6 +371,7 @@ impl Action {
                     ),
                 )
             }
+            Self::Driver(command) => command.execute(),
             Self::Mcp => {
                 mcp::serve()?;
                 Report::new(true, Value::Null, "")
@@ -438,13 +446,18 @@ fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// The native argument grammar, available without executing a command.
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
 pub fn run(name: &'static str) -> ExitCode {
     let mut args = env::args_os().collect::<Vec<_>>();
     if args.len() == 1 {
         args.push("--help".into());
     }
     let json = args.iter().any(|a| a == "--json");
-    let command = Cli::command().name(name);
+    let command = command().name(name);
     let args = argv(args, &command);
     let parsed = command
         .try_get_matches_from(args)
@@ -465,6 +478,7 @@ pub fn run(name: &'static str) -> ExitCode {
             return ExitCode::from(e.exit_code() as u8);
         }
     };
+    let mobile = matches!(cli.command, Action::Driver(_));
     let mcp = matches!(cli.command, Action::Mcp);
     match cli.command.execute() {
         Ok(_) if mcp => ExitCode::SUCCESS,
@@ -476,8 +490,30 @@ pub fn run(name: &'static str) -> ExitCode {
             } else {
                 // A failed diagnostic must not change the verification outcome.
                 let _ = report.print();
+                if mobile {
+                    let _ = writeln!(io::stderr().lock(), "{:#}", report.data);
+                }
             }
             ExitCode::from(u8::from(!report.ok))
+        }
+        Err(Error::Driver(e)) => {
+            let (status, payload) = driver::failure(&e);
+            if cli.json {
+                let _ = writeln!(io::stdout(), "{payload}");
+            } else {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "error: {}",
+                    e.to_string().escape_debug()
+                );
+                if let Some(hint) = e.hint {
+                    let _ = writeln!(io::stderr().lock(), "{}", hint.escape_debug());
+                }
+                if let Some(details) = payload.get("details") {
+                    let _ = writeln!(io::stderr().lock(), "{details:#}");
+                }
+            }
+            ExitCode::from(status)
         }
         Err(e) => error(cli.json && !mcp, "verification", &e.to_string()),
     }

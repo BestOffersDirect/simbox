@@ -8,16 +8,17 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use simbox_kernel::{
+pub use simbox_kernel::{
     MonotonicGen, RunId, SafeSegment, Sha256Digest,
+    lease::{Evidence, Observation},
+    provenance::{BackendKind, PolicyConfig, StepKind},
+};
+use simbox_kernel::{
     lease::{
-        Cooling, Evidence, Journal, LeaseError, LeaseFencingTable, LeaseGrant, LeaseOpError,
-        Observation, Released, SlotState,
+        Cooling, Journal, LeaseError, LeaseFencingTable, LeaseGrant, LeaseOpError, Released,
+        SlotState,
     },
-    provenance::{
-        BackendKind, HardwareProvenance, NodeCapabilities, PolicyConfig, RouteError, StepKind,
-        route_step,
-    },
+    provenance::{HardwareProvenance, NodeCapabilities, RouteError, route_step},
 };
 use thiserror::Error;
 
@@ -25,6 +26,8 @@ pub use crate::cow::{CopyMode, CopyStats, CopyStrategy};
 use crate::{WorldSnapshot, WorldStore};
 
 pub mod android;
+mod leased;
+pub use leased::RestoreLease;
 pub mod mac_native;
 pub mod x86sim;
 
@@ -225,6 +228,10 @@ pub struct DeviceRecord {
     pub state: String, // "running" | "frozen" | "stopped" | "offline" | "unauthorized"
     pub runtime: Option<String>,
     pub ownership_unconfirmed: bool,
+    /// The authoritative inventory contained another conflicting identity claim,
+    /// including claims filtered out before a usable device row was returned.
+    #[serde(default)]
+    pub identity_ambiguous: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -290,7 +297,7 @@ pub struct RestoreRequest {
     pub timeout: Duration,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsReport {
     pub requested: BTreeMap<String, String>,
@@ -352,6 +359,12 @@ pub struct TeardownOutcome {
 pub trait WorldDriver: Send + Sync {
     fn backend(&self) -> BackendKind;
     fn node_id(&self) -> &SafeSegment;
+
+    /// Explain missing prerequisites for a directly targeted device operation.
+    /// General step routing still reports MissingCapability for an empty inventory.
+    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+        Ok(())
+    }
 
     /// Lazy host & tool probe. Never panics; missing tools return `DriverReadiness::Offline`
     /// or `Unsupported` with `node.ready == false`.
@@ -438,10 +451,17 @@ pub struct DriverRegistry {
 
 impl DriverRegistry {
     pub fn default_local() -> Self {
+        Self::local_at(crate::world::home())
+    }
+
+    /// Pin the same root the caller uses for the lease journal and world store.
+    pub fn local_at(home: Option<PathBuf>) -> Self {
         Self {
             drivers: vec![
                 Box::new(mac_native::MacNativeDriver::new_default()),
-                Box::new(x86sim::X86SimDriver::new_default()),
+                Box::new(x86sim::X86SimDriver::with_config(
+                    x86sim::X86SimConfig::host_at(home),
+                )),
                 Box::new(android::AndroidDriver::new_default()),
             ],
         }
@@ -465,6 +485,32 @@ impl DriverRegistry {
             }
         }
         Ok(Self { drivers })
+    }
+
+    /// Narrow the candidate set before probing. Never substitute another backend.
+    pub fn only(mut self, backend: BackendKind) -> Self {
+        self.drivers.retain(|driver| driver.backend() == backend);
+        self
+    }
+
+    pub fn route_device(
+        &self,
+        policy: &PolicyConfig,
+        deadline: Instant,
+    ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
+        let [driver] = self.drivers.as_slice() else {
+            return Err(DriverError::new(
+                DriverErrorCode::MissingCapability,
+                "device operations require one registered backend",
+            ));
+        };
+        match self.route(StepKind::Verify, policy, deadline) {
+            Err(e) if e.code == DriverErrorCode::MissingCapability => {
+                driver.check_tools(deadline)?;
+                Err(e)
+            }
+            result => result,
+        }
     }
 
     pub fn probe_all(&self, deadline: Instant) -> Vec<CapabilityReport> {
@@ -657,6 +703,38 @@ pub enum TeardownLeaseError {
     Uncertain(DriverError),
 }
 
+/// Only active and cooling grants enter recovery on reopen. Preserve the
+/// phase separately from the cause (all three can report LeaseFenced).
+#[derive(Debug, Error)]
+enum DiscardedGrant {
+    #[error("lease left active or cooling, reopen and reconcile before retrying")]
+    Abandoned(#[source] Option<Box<dyn std::error::Error + Send + Sync>>),
+    #[error("lease released before cooling began")]
+    Released(#[source] Option<Box<dyn std::error::Error + Send + Sync>>),
+}
+
+impl TeardownLeaseError {
+    pub fn into_one_shot_error(self) -> DriverError {
+        match self {
+            Self::RetainedActive { mut error, .. } | Self::RetainedCooling { mut error, .. } => {
+                error.source = Some(Box::new(DiscardedGrant::Abandoned(error.source.take())));
+                error
+            }
+            Self::RetainedReleased { mut error, .. } => {
+                if error.code == DriverErrorCode::LeaseFenced {
+                    error.hint = Some(
+                        "The lease was released. Address the refusal before retrying teardown."
+                            .into(),
+                    );
+                }
+                error.source = Some(Box::new(DiscardedGrant::Released(error.source.take())));
+                error
+            }
+            Self::Uncertain(error) => error,
+        }
+    }
+}
+
 impl<J: Journal> LeaseCoordinator<J> {
     pub fn new(binding: SlotBinding, table: LeaseFencingTable<J>) -> Self {
         Self {
@@ -728,6 +806,18 @@ impl<J: Journal> LeaseCoordinator<J> {
         owner: RunId,
         deadline: Instant,
     ) -> DriverResult<LeaseGrant> {
+        let evidence = self.lease_evidence(driver, selector, deadline)?;
+        self.lock_table()?
+            .acquire(owner, &evidence)
+            .map_err(|e| map_lease_err(&e))
+    }
+
+    fn lease_evidence(
+        &self,
+        driver: &dyn WorldDriver,
+        selector: &DeviceSelector,
+        deadline: Instant,
+    ) -> DriverResult<Evidence> {
         self.verify_binding(driver, selector)?;
         let (slot, revision) = {
             let guard = self.lock_table()?;
@@ -739,28 +829,25 @@ impl<J: Journal> LeaseCoordinator<J> {
         if evidence.slot != slot || evidence.revision != revision {
             return Err(map_lease_err(&LeaseError::Unconfirmed));
         }
-        let mut guard = self.lock_table()?;
-        guard
-            .acquire(owner, &evidence)
-            .map_err(|e| map_lease_err(&e))
+        Ok(evidence)
     }
 
     /// Scoped leased mutation dispatch: keeps `&LeaseGrant` borrowed across verification
     /// and execution, verifying slot↔(driver, device) binding AND `LeaseFencingTable::check`
     /// under the writer lock immediately before invoking `op`.
-    pub fn run_leased<T>(
+    fn run_leased<T>(
         &self,
         driver: &dyn WorldDriver,
         grant: &LeaseGrant,
         selector: &DeviceSelector,
-        op: impl FnOnce(&dyn WorldDriver, &DeviceIdentity) -> DriverResult<T>,
+        op: impl FnOnce(&dyn WorldDriver) -> DriverResult<T>,
     ) -> DriverResult<T> {
         self.verify_binding(driver, selector)?;
         {
             let guard = self.lock_table()?;
             guard.check(grant).map_err(|e| map_lease_err(&e))?;
         }
-        op(driver, &self.binding.device)
+        op(driver)
     }
 
     /// Verifies slot↔(driver, device) binding BEFORE transitioning `Active -> Released -> Cooling`.
@@ -1027,16 +1114,7 @@ impl<J: Journal> LeaseCoordinator<J> {
         selector: &DeviceSelector,
         deadline: Instant,
     ) -> DriverResult<()> {
-        self.verify_binding(driver, selector)?;
-        let (slot, revision) = {
-            let guard = self.lock_table()?;
-            let snap = guard.snapshot().map_err(|e| map_lease_err(&e))?;
-            (snap.slot.clone(), snap.revision)
-        };
-        let evidence = driver.observe_lease_state(selector, &slot, revision, deadline)?;
-        if evidence.slot != slot || evidence.revision != revision {
-            return Err(map_lease_err(&LeaseError::Unconfirmed));
-        }
+        let evidence = self.lease_evidence(driver, selector, deadline)?;
         let mut guard = self.lock_table()?;
         guard.reconcile(&evidence).map_err(|e| map_lease_err(&e))
     }
@@ -1068,6 +1146,22 @@ fn map_lease_err(err: &LeaseError) -> DriverError {
 }
 
 impl DriverError {
+    /// A caller must resolve this boundary before attempting another mutation.
+    pub fn requires_reconciliation(&self) -> bool {
+        if self.ownership_unconfirmed || self.code == DriverErrorCode::UnconfirmedEffect {
+            return true;
+        }
+        match self
+            .source
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<DiscardedGrant>())
+        {
+            Some(DiscardedGrant::Abandoned(_)) => true,
+            Some(DiscardedGrant::Released(_)) => false,
+            None => self.code == DriverErrorCode::LeaseFenced,
+        }
+    }
+
     pub fn new(code: DriverErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -1890,6 +1984,11 @@ mod container {
         }
         file.write_all(&bytes)?;
         file.sync_all()?;
+        // `cow::mkdir` deliberately leaves directory durability to the caller.
+        // Sync every nested directory bottom-up before publishing the stage so
+        // a crash cannot expose a tree whose intermediate parents were never
+        // committed.
+        cow::sync_tree(&stage.dir)?;
         stage.publish(name)?;
         Ok(stats)
     }
@@ -1965,6 +2064,7 @@ mod container {
         if escaped != manifest.escaped_paths.len() {
             return Err(violation("unexpected escaped path entries"));
         }
+        cow::sync_tree(&stage.dir)?;
         stage.publish(name)?;
         Ok((manifest, stats))
     }

@@ -482,3 +482,81 @@ fn native_cli_parser_edge_cases_match_documented_contract() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn mobile_subcommands_and_flags_match_the_reference() -> TestResult {
+    let docs = fs::read_to_string(repo_root()?.join("docs/commands.md"))?;
+    let section = docs
+        .split_once("### simbox driver\n")
+        .ok_or("missing driver section")?
+        .1
+        .split_once("\n### ")
+        .ok_or("missing section boundary")?
+        .0;
+    let help = Command::new(BIN).args(["help", "driver"]).output()?;
+    assert!(help.status.success());
+    let commands = std::str::from_utf8(&help.stdout)?
+        .split_once("Commands:\n")
+        .ok_or("missing driver operations")?
+        .1;
+    for line in commands.lines().take_while(|line| !line.is_empty()) {
+        let operation = line.split_whitespace().next().ok_or("empty command")?;
+        if operation == "help" {
+            continue;
+        }
+        assert!(
+            section.contains(&format!("simbox driver {operation}")),
+            "missing {operation}"
+        );
+        let help = Command::new(BIN)
+            .args(["help", "driver", operation])
+            .output()?;
+        assert!(help.status.success());
+        for flag in parse_clap_long_flags(std::str::from_utf8(&help.stdout)?) {
+            assert!(section.contains(&flag), "missing {operation} option {flag}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_documented_driver_example_parses_with_clap() -> TestResult {
+    let docs = fs::read_to_string(repo_root()?.join("docs/commands.md"))?;
+    let identity =
+        r#"{"kind":"android","avd_name":"pixel9","serial":"emulator-5554","transport_id":"1"}"#;
+    let digest = "a".repeat(64);
+    let mut operations = BTreeSet::new();
+    // Inline code can span lines (notably the restore command).
+    for example in docs
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| s.starts_with("simbox driver "))
+    {
+        let args = example.split_whitespace().map(|token| match token {
+            r#""$identity""# => identity,
+            r#""$digest""# => &digest,
+            other => other,
+        });
+        let parsed = simbox_cli::command()
+            .try_get_matches_from(args)
+            .map_err(|e| format!("invalid example `{example}`: {e}"))?;
+        let operation = parsed
+            .subcommand_matches("driver")
+            .and_then(clap::ArgMatches::subcommand_name)
+            .ok_or("missing driver operation")?;
+        operations.insert(operation.to_owned());
+    }
+    let command = simbox_cli::command();
+    let driver = command
+        .find_subcommand("driver")
+        .ok_or("missing driver command")?;
+    for operation in driver.get_subcommands() {
+        assert!(
+            operations.contains(operation.get_name()),
+            "missing example for {}",
+            operation.get_name()
+        );
+    }
+    Ok(())
+}

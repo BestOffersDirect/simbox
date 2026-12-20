@@ -25,6 +25,7 @@ NATIVE_VERBS: frozenset[str] = frozenset(
         "bisect",
         "shrink",
         "mcp",
+        "driver",
         "init-spec",
         "help",
     }
@@ -305,6 +306,31 @@ def build_native_parser() -> argparse.ArgumentParser:
     init_spec.add_argument("file", nargs="?", default="example.simspec")
 
     _add("mcp")
+    driver = _add("driver").add_subparsers(dest="operation", required=True)
+
+    def _driver(name: str) -> argparse.ArgumentParser:
+        return driver.add_parser(name, parents=[json_parent], allow_abbrev=False)
+
+    _driver("probe")
+    backends = ("android", "linux-x86sim", "mac-native")
+    route = _driver("route")
+    route.add_argument("step")
+    route.add_argument("--backend", choices=backends)
+    route.add_argument("--policy")
+    _driver("devices").add_argument("backend", choices=backends)
+    for operation in ("capture", "restore", "teardown", "reconcile"):
+        command = _driver(operation)
+        command.add_argument("--identity", required=True)
+        if operation != "reconcile":
+            command.add_argument("--policy")
+        if operation in {"capture", "restore"}:
+            command.add_argument("--bundle-id", required=True)
+        if operation == "capture":
+            command.add_argument("--epoch-ms", type=_parse_i64)
+            command.add_argument("--device-snapshot-tag")
+        if operation == "restore":
+            command.add_argument("--snapshot-digest", required=True)
+            command.add_argument("--strict-permissions", action="store_true")
 
     help_cmd = sub.add_parser("help", allow_abbrev=False)
     help_cmd.add_argument("topic", nargs="?", choices=sorted(NATIVE_HELP_TOPICS))

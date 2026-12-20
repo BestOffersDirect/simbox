@@ -428,14 +428,30 @@ fn unlocked_scan_fences_regrant_and_stale_mutation() {
     let grant = acquire(&c, &driver, "a");
     let stale = acquire(&coordinator(&driver, "a"), &driver, "a");
     assert_ne!(stale.generation(), grant.generation());
+    let root = tempfile::tempdir().unwrap();
+    let store = WorldStore::open(root.path()).unwrap();
+    let mut request = RestoreRequest {
+        selector: selector("a"),
+        bundle_id: BUNDLE.into(),
+        snapshot_digest: simbox_kernel::Sha256Digest::of(b"missing"),
+        strict_permissions: true,
+        quiesce_timeout: TIMEOUT,
+        timeout: TIMEOUT,
+    };
     assert_eq!(
-        c.run_leased::<()>(&driver, &stale, &selector("a"), |_, _| unreachable!())
+        c.restore_leased(&driver, &stale, &store, &request)
             .unwrap_err()
             .code,
         DriverErrorCode::LeaseFenced
     );
-    c.run_leased(&driver, &grant, &selector("a"), |_, _| Ok(()))
-        .unwrap();
+    request.selector = selector("b");
+    assert_eq!(
+        c.restore_leased(&driver, &grant, &store, &request)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::IdentityMismatch
+    );
+    c.release_leased(grant).unwrap();
 }
 
 #[test]
@@ -523,6 +539,113 @@ impl Journal for FailFirstBeginCoolLog {
         self.entries.push(entry.clone());
         Ok(())
     }
+}
+
+#[test]
+fn local_lease_survives_renames_after_release_and_during_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    for backend in [LinuxX86Sim, MacNative] {
+        let root = tempfile::tempdir()?;
+        let driver = Mock::new("local", backend);
+        let device = |name: &str| {
+            if backend == MacNative {
+                DeviceIdentity::CoreSimulator {
+                    device_name: id(name),
+                    udid: uuid.into(),
+                }
+            } else {
+                DeviceIdentity::X86Sim {
+                    device_name: id(name),
+                    uuid: uuid.into(),
+                    device_dir: Path::new("/devices").join(name),
+                }
+            }
+        };
+        let open = |dev| LeaseCoordinator::open_local(&root.path().join("leases"), &driver, dev);
+        let owner = RunId::new("owner")?;
+        let old = device("before");
+        let renamed = device("after");
+        let initial = open(&old)?;
+        let grant = initial.acquire_leased(&driver, &old.selector(), owner.clone(), deadline())?;
+        initial.release_leased(grant)?;
+        let released = initial.snapshot()?;
+        drop(initial);
+
+        let next = open(&renamed)?;
+        assert_eq!(next.snapshot()?, released);
+        assert!(matches!(
+            next.acquire_leased(&driver, &old.selector(), owner.clone(), deadline()),
+            Err(e) if e.code == DriverErrorCode::IdentityMismatch
+        ));
+        let grant = next.acquire_leased(&driver, &renamed.selector(), owner.clone(), deadline())?;
+        assert!(grant.generation() > released.generation);
+        drop(next);
+
+        // The writer disappeared with a live grant, then the device was renamed again.
+        let current = device("latest");
+        let recovery = open(&current)?;
+        assert!(matches!(
+            recovery.snapshot()?.state,
+            SlotState::Recovering(_)
+        ));
+        assert!(matches!(
+            recovery.acquire_leased(&driver, &current.selector(), owner.clone(), deadline()),
+            Err(e) if e.code == DriverErrorCode::LeaseFenced
+        ));
+        assert!(
+            recovery
+                .reconcile_recovering(&driver, &current.selector(), deadline())
+                .is_err()
+        );
+        *driver.observation.lock().unwrap() = Observation::AllEffectsCleared;
+        recovery.reconcile_recovering(&driver, &current.selector(), deadline())?;
+        *driver.observation.lock().unwrap() = Observation::RunningAndUnfrozen;
+        let fresh = recovery.acquire_leased(&driver, &current.selector(), owner, deadline())?;
+        assert!(fresh.generation() > grant.generation());
+        recovery.release_leased(fresh)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn released_begin_cool_refusal_needs_no_one_shot_reconciliation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let driver = Mock::new("local", LinuxX86Sim);
+    let coordinator = LeaseCoordinator::new(
+        SlotBinding {
+            node_id: driver.node_id().clone(),
+            backend: driver.backend(),
+            device: selector("a").expected_identity.unwrap(),
+        },
+        LeaseFencingTable::open(id("a"), FailFirstBeginCoolLog::default())?,
+    );
+    let acquire = || {
+        coordinator.acquire_leased(
+            &driver,
+            &selector("a"),
+            RunId::new("owner").unwrap(),
+            deadline(),
+        )
+    };
+    let failure = coordinator
+        .cool_and_teardown(&driver, acquire()?, &teardown("a"))
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        TeardownLeaseError::RetainedReleased { .. }
+    ));
+    let error = failure.into_one_shot_error();
+    assert_eq!(error.code, DriverErrorCode::LeaseFenced);
+    assert!(!error.ownership_unconfirmed && !error.requires_reconciliation());
+    assert!(!error.hint.unwrap().contains("reconcile"));
+    assert_eq!(driver.calls(), 0);
+    assert!(matches!(
+        coordinator.snapshot()?.state,
+        SlotState::Released(_)
+    ));
+    coordinator.release_leased(acquire()?)?;
+    Ok(())
 }
 
 #[test]
@@ -930,19 +1053,19 @@ fn leased_capture_fork_restore_preserves_wal_and_escaped_names() {
     let store = WorldStore::open_with_copy_mode(root.join("store"), CopyMode::ForceCopy).unwrap();
     let sel = selector("a");
     let capture = c
-        .run_leased(driver, &grant, &sel, |d, _| {
-            d.capture(
-                &store,
-                &CaptureRequest {
-                    selector: sel.clone(),
-                    bundle_id: BUNDLE.into(),
-                    epoch_ms: 5,
-                    device_snapshot_tag: None,
-                    quiesce_timeout: TIMEOUT,
-                    timeout: TIMEOUT,
-                },
-            )
-        })
+        .capture_leased(
+            driver,
+            &grant,
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.into(),
+                epoch_ms: 5,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
         .unwrap();
     assert_eq!(capture.excluded_paths, ["Documents/keychain-2.db-wal"]);
     let fork = store
@@ -958,19 +1081,19 @@ fn leased_capture_fork_restore_preserves_wal_and_escaped_names() {
         .snap_fork_with_metadata(&fork, 5, capture.snapshot.unwrap().manifest.metadata)
         .unwrap();
     let restored = c
-        .run_leased(driver, &grant, &sel, |d, _| {
-            d.restore(
-                &store,
-                &RestoreRequest {
-                    selector: sel.clone(),
-                    bundle_id: BUNDLE.into(),
-                    snapshot_digest: child.digest.parse().unwrap(),
-                    strict_permissions: true,
-                    quiesce_timeout: TIMEOUT,
-                    timeout: TIMEOUT,
-                },
-            )
-        })
+        .restore_leased(
+            driver,
+            &grant,
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.into(),
+                snapshot_digest: child.digest.parse().unwrap(),
+                strict_permissions: true,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
         .unwrap();
     for stats in [capture.copy_stats, fork.copy_stats, restored.copy_stats] {
         assert_eq!(stats.strategy(), Some(CopyStrategy::Copy));
@@ -1169,4 +1292,66 @@ fn mismatched_or_malformed_selectors_never_acquire() {
         );
         assert_eq!(c.snapshot().unwrap().state, SlotState::Idle);
     }
+}
+
+#[test]
+fn one_shot_teardown_reconciles_only_abandoned_active_and_cooling_grants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut table = LeaseFencingTable::open(id("phone"), Log::default())?;
+    let owner = RunId::new("test")?;
+    let acquire = |table: &mut LeaseFencingTable<Log>| {
+        let snapshot = table.snapshot()?;
+        let evidence = Evidence {
+            slot: snapshot.slot.clone(),
+            revision: snapshot.revision,
+            observation: Observation::RunningAndUnfrozen,
+        };
+        table.acquire(owner.clone(), &evidence)
+    };
+    let refusal = || DriverError {
+        hint: Some("check identity".into()),
+        source: Some(Box::new(std::io::Error::other("inventory"))),
+        ..DriverError::new(DriverErrorCode::IdentityMismatch, "refused")
+    };
+    let check = |failure: TeardownLeaseError, expected| {
+        let error = failure.into_one_shot_error();
+        assert_eq!(error.requires_reconciliation(), expected);
+        assert!(!error.ownership_unconfirmed);
+        assert_eq!(error.code, DriverErrorCode::IdentityMismatch);
+        assert_eq!(error.message, "refused");
+        assert_eq!(error.hint.as_deref(), Some("check identity"));
+        let mut cause = error.source.as_deref().map(|e| e as &dyn std::error::Error);
+        while let Some(next) = cause.and_then(|e| e.source()) {
+            cause = Some(next);
+        }
+        assert_eq!(cause.map(ToString::to_string).as_deref(), Some("inventory"));
+    };
+    check(
+        TeardownLeaseError::RetainedActive {
+            grant: acquire(&mut table)?,
+            error: refusal(),
+        },
+        true,
+    );
+    let mut table = LeaseFencingTable::open(id("phone"), Log::default())?;
+    let grant = acquire(&mut table)?;
+    let released = table.release(grant).map_err(|_| "release")?;
+    check(
+        TeardownLeaseError::RetainedReleased {
+            grant: released,
+            error: refusal(),
+        },
+        false,
+    );
+    let grant = acquire(&mut table)?;
+    let released = table.release(grant).map_err(|_| "release")?;
+    let cooling = table.begin_cool(released).map_err(|_| "cool")?;
+    check(
+        TeardownLeaseError::RetainedCooling {
+            grant: cooling,
+            error: refusal(),
+        },
+        true,
+    );
+    Ok(())
 }

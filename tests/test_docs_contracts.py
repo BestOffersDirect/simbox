@@ -341,8 +341,12 @@ class TestDocsContracts:
         assert rust_verbs == set(NATIVE_VERBS)
         assert rust_verify_flags == set(NATIVE_VERIFY_FLAGS)
 
+        native_help = build_parser().format_help().split("Native verification", 1)[1]
+        for verb in rust_verbs:
+            assert re.search(rf"\b{re.escape(verb)}\b", native_help)
+        assert "verify --world" in native_help
         mcp_tools = extract_mcp_tool_names_from_rust()
-        assert len(mcp_tools) == len(set(mcp_tools)) == 13
+        assert len(mcp_tools) == len(set(mcp_tools)) == 19
 
         commands_md = (REPO_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
         mcp_section = re.search(
@@ -428,6 +432,35 @@ class TestDocsContracts:
         assert prompts[README_PATH.name] == prompts[getting_started.name], (
             "Agent setup prompt in README.md and docs/getting-started.md must stay in sync"
         )
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["probe"],
+            ["route", "build", "--backend", "linux-x86sim"],
+            ["devices", "android"],
+            ["capture", "--identity", "{}", "--bundle-id", "com.example.app"],
+            [
+                "restore",
+                "--identity",
+                "{}",
+                "--bundle-id",
+                "com.example.app",
+                "--snapshot-digest",
+                "a" * 64,
+            ],
+            ["teardown", "--identity", "{}"],
+            ["reconcile", "--identity", "{}"],
+        ],
+    )
+    def test_driver_operation_accepts_trailing_json_once(self, args: list[str]) -> None:
+        parser = build_native_parser()
+        parsed = parse_simbox_argv(["driver", *args, "--json"], native_parser=parser)
+        assert parsed.operation == args[0] and parsed.json is True
+        for invalid in (["--json", "--json"], ["--js"]):
+            with pytest.raises(SystemExit) as exc:
+                parse_simbox_argv(["driver", *args, *invalid], native_parser=parser)
+            assert exc.value.code == 2
 
     def test_native_cli_parser_enforces_required_flags_and_boundaries(self) -> None:
         parsed_chaos = parse_simbox_argv(
