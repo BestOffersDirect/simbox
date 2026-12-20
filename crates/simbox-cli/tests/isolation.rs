@@ -7,6 +7,52 @@ const BIN: &str = env!("CARGO_BIN_EXE_simbox");
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn snapshot_errors_identify_the_failed_operation() -> Test {
+    let root = tempfile::tempdir()?;
+    let run = |args: &[&str], failure: Option<&str>| -> Result<Value, Box<dyn std::error::Error>> {
+        let out = Command::new(BIN)
+            .current_dir(root.path())
+            .env("SIMBOX_HOME", "state")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        if let Some(operation) = failure {
+            assert_eq!(out.status.code(), Some(2), "{report}");
+            assert_eq!(report["ok"], false);
+            let message = report["error"].as_str().ok_or("missing error")?;
+            assert!(message.contains(operation), "{message}");
+        } else {
+            assert!(out.status.success(), "{report}");
+        }
+        Ok(report)
+    };
+    let input = root.path().join("input");
+    let store = root.path().join("state/worlds");
+    let snap = ["snap", "input"];
+    run(&snap, Some("resolve snapshot source"))?;
+    assert!(!store.exists());
+
+    fs::create_dir(&input)?;
+    fs::create_dir(root.path().join("state"))?;
+    fs::write(&store, "keep")?;
+    run(&snap, Some("open world store"))?;
+    assert_eq!(fs::read_to_string(&store)?, "keep");
+    fs::remove_file(&store)?;
+
+    let link = input.join("link");
+    symlink("../outside", &link)?;
+    run(&snap, Some("capture snapshot"))?;
+    fs::remove_file(link)?;
+    let receipt = run(&snap, None)?;
+    let digest = receipt["digest"].as_str().ok_or("missing digest")?;
+    let fork = ["fork", digest, "--label", "retry"];
+    run(&fork, None)?;
+    run(&fork, Some("fork snapshot"))?;
+    Ok(())
+}
+
+#[test]
 fn pwd_points_to_each_private_copy() -> Test {
     let temp = tempfile::tempdir()?;
     let caller = temp.path();

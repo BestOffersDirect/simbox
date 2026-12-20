@@ -22,6 +22,8 @@ pub enum Error {
     Invalid(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("cannot {0}: {1}")]
+    World(&'static str, #[source] std::io::Error),
     #[error("SQLite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("JSON: {0}")]

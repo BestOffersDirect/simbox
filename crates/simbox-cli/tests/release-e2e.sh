@@ -24,8 +24,29 @@ os.environ["SIMBOX_HOME"] = str(root / "scratch")
 os.environ["LC_ALL"] = "C"
 
 
+def diagnose_snapshot():
+    # Separate store setup and directory capture from file-copy failures.
+    # Never retry publication into a store with an uncertain outcome.
+    store = root / "scratch" / "worlds"
+    paths = (store.parent, store, store / "snapshots", store / "forks")
+    print("Snapshot directories present:", [p.name for p in paths if p.is_dir()], file=sys.stderr)
+    with tempfile.TemporaryDirectory(dir=root) as probe:
+        empty = Path(probe) / "empty"
+        empty.mkdir()
+        result = subprocess.run(
+            [binary, "snap", empty, "--json"], capture_output=True, timeout=10,
+            env={**os.environ, "SIMBOX_HOME": str(Path(probe) / "store")},
+        )
+        print("Empty snapshot control:", result.returncode, result.stdout, file=sys.stderr)
+
+
 def cli(*args, status=0):
     run = subprocess.run([binary, *args, "--json"], capture_output=True, timeout=60)
+    if run.returncode != status and args[0] == "snap":
+        try:
+            diagnose_snapshot()
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print("Snapshot diagnostics failed:", error, file=sys.stderr)
     assert run.returncode == status, (args, run.returncode, run.stdout, run.stderr)
     return json.loads(run.stdout)
 

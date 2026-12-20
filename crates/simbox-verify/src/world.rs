@@ -1,4 +1,4 @@
-use crate::{Result, invalid};
+use crate::{Error, Result, invalid};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
@@ -101,7 +101,7 @@ pub(crate) fn outside_world(root: &Path, parent: &Path) -> Result<()> {
                     return Err(invalid("unresolved parent traversal in SIMBOX_HOME"));
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(Error::World("resolve storage ancestor", e)),
         }
     }
     Err(invalid("cannot resolve SIMBOX_HOME"))

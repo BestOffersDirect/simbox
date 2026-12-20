@@ -1,7 +1,7 @@
 //! A persistent store for snapshots and a per-client HTTP proxy with logical time.
 //! No runtime or filesystem effects until a world operation is requested.
 use crate::{
-    Result, invalid, runner,
+    Error, Result, invalid, runner,
     world::{home, outside_world},
 };
 use serde::Serialize;
@@ -18,6 +18,10 @@ fn store_path() -> Result<PathBuf> {
     Ok(home.join("worlds"))
 }
 
+fn open_store(root: &Path) -> Result<WorldStore> {
+    WorldStore::open(root).map_err(|e| Error::World("open world store", e))
+}
+
 #[derive(Serialize)]
 pub struct Snapshot {
     pub digest: String,
@@ -27,12 +31,16 @@ pub struct Snapshot {
 
 pub fn snap(world: &Path, epoch_ms: i64) -> Result<Snapshot> {
     let root = store_path()?;
-    let input = world.canonicalize()?;
+    let input = world
+        .canonicalize()
+        .map_err(|e| Error::World("resolve snapshot source", e))?;
     outside_world(&input, &root)?;
     if !input.is_dir() {
         return Err(invalid("select a directory outside the snapshot store"));
     }
-    let snapshot = WorldStore::open(root)?.snap_dir(world, epoch_ms)?;
+    let snapshot = open_store(&root)?
+        .snap_dir(world, epoch_ms)
+        .map_err(|e| Error::World("capture snapshot", e))?;
     Ok(Snapshot {
         digest: snapshot.digest,
         epoch_ms,
@@ -48,7 +56,9 @@ pub struct Fork {
 }
 
 pub fn fork(digest: &str, label: &str) -> Result<Fork> {
-    let handle = WorldStore::open(store_path()?)?.fork_world(digest, label)?;
+    let handle = open_store(&store_path()?)?
+        .fork_world(digest, label)
+        .map_err(|e| Error::World("fork snapshot", e))?;
     Ok(Fork {
         path: handle.path().into(),
         parent_digest: handle.parent_digest,
