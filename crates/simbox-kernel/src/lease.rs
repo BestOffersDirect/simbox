@@ -142,6 +142,7 @@ impl<P> LeaseGrant<P> {
 /// Inventory is obtained outside the lock against a specific revision. A
 /// readiness wait, partial scan or surviving freeze record alone is Unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Observation {
     RunningAndUnfrozen,
     AllEffectsCleared,
@@ -458,3 +459,8 @@ mod proofs {
         }
     }
 }
+
+// Keep synthetic grants and snapshots inside the lease privacy boundary.
+#[cfg(any(test, kani))]
+#[path = "../proofs/lease_refinement.rs"]
+mod refinement;
