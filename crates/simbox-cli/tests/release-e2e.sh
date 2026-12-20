@@ -5,7 +5,7 @@ case "${1:-}" in
   /*) test -x "$1" ;;
   *) echo "Expected an absolute path to the installed simbox executable" >&2; exit 2 ;;
 esac
-exec python3 -I - "$1" <<'PY'
+exec python3 -I - "$1" "${BASH_SOURCE[0]}" <<'PY'
 import hashlib
 import json
 import os
@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 binary = sys.argv[1]
+repo = Path(sys.argv[2]).resolve().parents[3]
 tmp = tempfile.TemporaryDirectory(prefix="simbox release ")
 root = Path(tmp.name).resolve()
 os.chdir(root)
@@ -497,6 +498,26 @@ starter = cli("init-spec")
 assert cli("verify", "--world", starter["world"], "--spec", starter["spec"])["passed"]
 assert not cli("init-spec", status=2)["ok"]
 print("SQLite migration caught pending expense 42, fixed receipt verified, 12 → 3 steps, all 13 MCP tools passed")
+
+# Run the checked-in app from outside the checkout with the exact executable
+# under test. v2-smoke invokes us for both the standalone and the upgraded CLI.
+example = repo / "examples" / "offline-expense"
+subprocess.run([sys.executable, "-E", "-s", "-B", example / "check.py", binary],
+               check=True, timeout=300)
+
+# At packaging time the standalone artifact and its wheel share target/native.
+# Reproduce in a second environment that has never contained the legacy CLI.
+artifacts = repo / "target" / "native"
+if Path(binary).parent.resolve() == artifacts:
+    wheel, = artifacts.glob("simbox-*.whl")
+    fresh = root / "fresh"
+    subprocess.run([sys.executable, "-I", "-m", "venv", fresh], check=True, timeout=60)
+    python = fresh / "bin" / "python"
+    subprocess.run([python, "-I", "-m", "pip", "--isolated", "install", "--no-index",
+                    "--no-deps", wheel], check=True, timeout=60)
+    subprocess.run([python, "-E", "-s", "-B", example / "demo.py", fresh / "bin" / "simbox"],
+                   check=True, timeout=240)
+    print("Offline expense replay passed on a fresh wheel install")
 os.chdir("/")
 tmp.cleanup()
 PY
