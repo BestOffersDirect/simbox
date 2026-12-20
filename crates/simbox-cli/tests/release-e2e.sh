@@ -159,16 +159,19 @@ upload.write_text(r"""
 import json, os, socket, sqlite3, subprocess, sys
 from pathlib import Path
 from threading import Thread
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 
 world = Path.cwd()
 binary, mode = sys.argv[1:3]
-replaying = mode != "client" and len(sys.argv) > 3
+replaying = mode == "broken" and len(sys.argv) > 3
 events = json.load(sys.stdin) if replaying else ["drop_after_commit", "upload", "retry"]
 
 def post(endpoint, *, expect_continue=False, media=b"application/json"):
     host, port = endpoint.rsplit(":", 1)
-    with socket.create_connection((host,int(port)), timeout=3) as conn:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+        conn.settimeout(3)
+        conn.connect((host, int(port)))
         headers = (b'POST /refunds HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
                    b'Content-Type: ' + media + b'\r\nIdempotency-Key: refund-42\r\n'
                    b'Content-Length: 13\r\n')
@@ -215,6 +218,35 @@ if mode == "client":
     sys.exit(0)
 
 
+if mode == "probe":
+    if "literal" in sys.argv:
+        assert sys.argv[3:] == ["literal", "--count", "9", "--method=PATCH"]
+    post(os.environ["SIMBOX_PROXY"])
+    sys.exit(0)
+
+
+def option_trial(upstream):
+    client = ["--cmd", sys.executable, "-I", __file__, binary, "probe"]
+    options = ["--upstream", upstream, "--seed=91", "--epoch-ms", "42",
+               "--fault=drop_after_commit"]
+    def run(args, expected):
+        result = subprocess.run([binary, "--json", "chaos", *args], capture_output=True, timeout=10)
+        assert result.returncode == expected, (args, result.stdout, result.stderr)
+        return json.loads(result.stdout)
+    # One POST is insufficient for two drops, regardless of argument order.
+    for flags, drops in [(["--count", "2"], 1), (["--method=PUT"], 0),
+                         (["--path-prefix", "/cart"], 0)]:
+        before = run([*options, *flags, *client], 1)
+        after = run([*options, *client, *flags], 1)
+        assert before == after and after["drops"] == drops and after["exit_code"] == 0
+    literal = [*client, "literal", "--cmd=--count", "--cmd=9", "--cmd=--method=PATCH"]
+    ok = run([*literal, *options], 0)
+    assert ok["passed"] and ok["drops"] == 1 and ok["seed"] == 91
+    expect_fired(ok["events"])
+    assert not run(["--upstream", upstream, *client, "--fault", "invalid"], 2)["ok"]
+    assert count() == 7
+
+
 def rpc(proc, ident, method, **params):
     message = dict(jsonrpc="2.0",method=method,params=params)
     if ident is not None:
@@ -259,6 +291,7 @@ def agent_trial(server, upstream):
 
 class Refunds(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 3
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = self.headers["Idempotency-Key"]
@@ -283,7 +316,9 @@ class Refunds(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-with HTTPServer(("127.0.0.1", 0), Refunds) as server:
+# HTTPServer.server_bind calls getfqdn even for numeric loopback addresses.
+# The handler needs only a TCP listener. Keep DNS out of every replay.
+with TCPServer(("127.0.0.1", 0), Refunds) as server:
     server.db = world / "refunds.db"
     server.wire = world / "wire.jsonl"
     server.wire.touch()
@@ -294,7 +329,9 @@ with HTTPServer(("127.0.0.1", 0), Refunds) as server:
     thread.start()
     try:
         upstream = "%s:%d" % server.server_address
-        if mode == "mcp":
+        if mode == "options":
+            option_trial(upstream)
+        elif mode == "mcp":
             agent_trial(server, upstream)
         elif "upload" in events:
             where = events.index("upload")
@@ -316,12 +353,14 @@ if replaying:
     result = subprocess.run([binary, "verify", "--spec", sys.argv[3], "--spec-sha256",
                              sys.argv[4], "--world", ".", "--json"], timeout=5)
     sys.exit(result.returncode)
-assert count() == (2 if mode == "broken" else 1)
+if mode != "options":
+    assert count() == (2 if mode == "broken" else 1)
 """)
 upload_cmd = [sys.executable, "-I", str(upload), binary]
-agent_dir = root / "agent"
-agent_dir.mkdir()
-subprocess.run([*upload_cmd, "mcp"], cwd=agent_dir, timeout=15, check=True)
+for scenario in ("mcp", "options"):
+    scenario_dir = root / scenario
+    scenario_dir.mkdir()
+    subprocess.run([*upload_cmd, scenario], cwd=scenario_dir, timeout=15, check=True)
 compare = ["equiv", "--from", fork_dir, "--spec", refund_spec, "--spec-sha256", sha(refund_spec),
            "--seed", "91", "--old", *upload_cmd, "legacy", "--new", *upload_cmd]
 duplicate = cli(*compare, "broken", status=1)

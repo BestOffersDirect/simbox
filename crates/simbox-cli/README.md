@@ -29,6 +29,8 @@ The chaos client runs in the current directory. Have it send HTTP/1.1 requests t
 
 Disable `Expect: 100-continue` on the client. The proxy closes requests with `Expect` before contacting the backend. For offline replay, use JSON, URL-encoded forms or plain text. The proxy forwards opaque bodies live but refuses to match them during replay, leaving the next recorded exchange available.
 
+You can put fault options before or after the client command. For example, `--cmd client --count 2` asks the proxy to drop two responses. To send those arguments to the client instead, write `--cmd client --cmd=--count --cmd=2`.
+
 ## Compare a rewrite
 
 ```sh

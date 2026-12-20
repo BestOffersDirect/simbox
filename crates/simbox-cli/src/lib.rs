@@ -371,29 +371,39 @@ impl Action {
 
 // Expand command groups into repeated --old=VALUE etc. before clap parses.
 // Child flags remain literal argv, without invoking a shell or splitting strings.
-fn argv(args: Vec<OsString>) -> Vec<OsString> {
+fn argv(args: Vec<OsString>, command: &clap::Command) -> Vec<OsString> {
+    // Use the declared chaos options as boundaries even after --cmd. A
+    // missing boundary can silently weaken a fault rule. Other verbs may
+    // legitimately pass the same flags to their child commands.
+    let mut boundaries = vec![
+        "old",
+        "new",
+        "cmd",
+        "json",
+        "from",
+        "seed",
+        "spec",
+        "spec-sha256",
+        "trace",
+        "retries",
+    ];
+    let verb = args.iter().skip(1).find(|arg| *arg != "--json");
+    if verb.is_some_and(|arg| arg == "chaos")
+        && let Some(chaos) = command.find_subcommand("chaos")
+    {
+        boundaries.extend(chaos.get_arguments().filter_map(clap::Arg::get_long));
+    }
     let mut out = Vec::new();
     let mut iter = args.into_iter().peekable();
     while let Some(arg) = iter.next() {
         if matches!(arg.to_str(), Some("--old" | "--new" | "--cmd")) {
             let mut empty = true;
             while let Some(next) = iter.peek() {
-                let option = next.to_str().and_then(|s| s.split('=').next());
-                if matches!(
-                    option,
-                    Some(
-                        "--old"
-                            | "--new"
-                            | "--cmd"
-                            | "--json"
-                            | "--from"
-                            | "--seed"
-                            | "--spec"
-                            | "--spec-sha256"
-                            | "--trace"
-                            | "--retries"
-                    )
-                ) {
+                let option = next
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("--"))
+                    .and_then(|s| s.split('=').next());
+                if option.is_some_and(|name| boundaries.contains(&name)) {
                     break;
                 }
                 let mut item = arg.clone();
@@ -431,9 +441,10 @@ pub fn run(name: &'static str) -> ExitCode {
         args.push("--help".into());
     }
     let json = args.iter().any(|a| a == "--json");
-    let parsed = Cli::command()
-        .name(name)
-        .try_get_matches_from(argv(args))
+    let command = Cli::command().name(name);
+    let args = argv(args, &command);
+    let parsed = command
+        .try_get_matches_from(args)
         .and_then(|m| Cli::from_arg_matches(&m));
     let cli = match parsed {
         Ok(c) => c,

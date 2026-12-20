@@ -198,3 +198,30 @@ fn chaos_fails_when_the_requested_drop_never_fires() -> Result<(), Box<dyn std::
     assert_eq!(result["passed"], false);
     Ok(())
 }
+
+#[test]
+fn chaos_options_stay_literal_in_other_command_groups() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let world = root.path().join("world");
+    std::fs::create_dir(&world)?;
+    let out = Command::new(BIN)
+        .env("SIMBOX_HOME", root.path().join("state"))
+        .args(["equiv", "--from"])
+        .arg(world)
+        .args([
+            "--old", "true", "--new", "python3", "-I", "-c",
+            "import sys; assert sys.argv[1:] == ['--count', '2', '--epoch-ms=42', '--method', 'PUT']",
+            "--count", "2", "--epoch-ms=42", "--method", "PUT", "--json",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?["equivalent"],
+        true
+    );
+    Ok(())
+}
