@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -36,10 +36,6 @@ use simbox_world::{
 #[path = "common/android_quick_boot.rs"]
 mod quick_boot;
 use quick_boot::*;
-
-// A fork in another test can inherit a journal lock until exec, even with
-// CLOEXEC. Keep subprocess launches outside immediate drop/reopen sequences.
-static JOURNAL_REOPEN: RwLock<()> = RwLock::new(());
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BUNDLE: &str = "com.example.demo";
@@ -1682,9 +1678,13 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     assert!(avd_dir.join("snapshots/qb1/ram.bin").is_file());
 }
 
+// On Linux, a concurrent fork can inherit a script writer until exec,
+// causing ETXTBSY when the other test tries to execute that script.
+static FAKE_TOOL_EXEC: Mutex<()> = Mutex::new(());
+
 #[test]
 fn quick_boot_fake_adb_hashes_only_between_authenticated_stop_and_start() {
-    let _launch = JOURNAL_REOPEN.write().unwrap();
+    let _exec = FAKE_TOOL_EXEC.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let mut config = pixel_config(&root);
@@ -1918,7 +1918,6 @@ fn quick_boot_stalled_resume_times_out_and_fences_reopened_journal() {
 }
 
 fn check_resume_failure(corrupt: bool, reply: Option<&'static str>, expected: DriverErrorCode) {
-    let _reopen = JOURNAL_REOPEN.read().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     let driver = driver.with_quick_boot_resume_timeout(Duration::from_millis(300));
@@ -2248,7 +2247,6 @@ fn refused_quick_boot_console_allows_clean_lease_release_before_load() {
 
 #[test]
 fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
-    let _reopen = JOURNAL_REOPEN.read().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     fs::create_dir_all(tmp.path().join("guest/files")).unwrap();
@@ -2492,7 +2490,7 @@ fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots(
 
 #[test]
 fn real_default_tool_runner_preserves_run_as_broken_pipe_diagnostics() {
-    let _launch = JOURNAL_REOPEN.write().unwrap();
+    let _exec = FAKE_TOOL_EXEC.lock().unwrap_or_else(|e| e.into_inner());
     // Exercise Stage 1's real DefaultToolRunner with a fake `adb` shell script that
     // closes stdin immediately and exits non-zero during `exec-in` (triggering real EPIPE)
     // while streaming a large (>256 KiB) tar payload from a real WorldStore snapshot!
@@ -2854,7 +2852,6 @@ impl Journal for FlakyJournal {
 #[test]
 fn reconnect_cannot_bypass_an_unreconciled_android_lease() -> Result<(), Box<dyn std::error::Error>>
 {
-    let _reopen = JOURNAL_REOPEN.read().unwrap();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("driver-leases");
     let serial = "emulator-5554";
@@ -4001,7 +3998,6 @@ fn missing_console_token_is_reported_during_inventory_and_bound_handshake() {
 
 #[test]
 fn android_lease_contention_is_clean_and_released_reconcile_is_idempotent() {
-    let _guard = JOURNAL_REOPEN.read().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     let (listener, selector) = bind_pixel(&state);
