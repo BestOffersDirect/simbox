@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import io
+import json
 import logging
 import shutil
 import subprocess
@@ -27,6 +29,36 @@ from simbox.errors import (
 from simbox.logging_setup import configure_logging, resolve_log_level, should_use_color
 
 _REAL_SHUTIL_WHICH = shutil.which
+
+
+@pytest.mark.parametrize("path", [["dev", "pod", "install"], ["build", "swift", "build"]])
+def test_help_never_dispatches_remainder(
+    path: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with patch("simbox.cli.app._handle_command") as dispatch:
+        with pytest.raises(SystemExit) as error:
+            main(["help", *path])
+        assert error.value.code == 2
+        assert "unknown help topic" in capsys.readouterr().err
+        assert main(["-v", "help", "dev", "pod"]) == 0
+        assert "usage: simbox dev pod" in capsys.readouterr().out
+        dispatch.assert_not_called()
+
+
+def test_command_help_flush_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("sys.stdout", encoding="utf-8") as output:
+        output.flush.side_effect = OSError(errno.ENOSPC, "No space left on device")
+        assert main(["help", "status"]) == ExitCode.GENERAL_ERROR
+    assert capsys.readouterr().err.splitlines() == [
+        "error: cannot write to stdout: [Errno 28] No space left on device"
+    ]
+
+
+def test_python_only_simspec_guidance(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["verify", "--spec=sample.simspec", "--json"]) == ExitCode.USAGE_ERROR
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"]
+    assert "simbox-v2 verify --spec FILE.simspec --world WORLD" in result["error"]
 
 
 class TestLoggingAndColor:
@@ -83,7 +115,27 @@ class TestShellCompletions:
         assert rc == 0
         out = capsys.readouterr().out
         assert "simbox" in out
-        for expected in ("doctor", "vm", "iphone", "native", "turbo", "dev", "completion"):
+        assert ("-l 'world'" if shell == "fish" else "--world") in out
+        for expected in (
+            "snap",
+            "fork",
+            "recover-staging",
+            "chaos",
+            "diff",
+            "equiv",
+            "shrink",
+            "bisect",
+            "driver",
+            "init-spec",
+            "mcp",
+            "doctor",
+            "vm",
+            "iphone",
+            "native",
+            "turbo",
+            "dev",
+            "completion",
+        ):
             assert expected in out
 
     def test_bash_completion_structure_is_deterministic_without_host_shell(self) -> None:

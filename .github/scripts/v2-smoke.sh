@@ -79,7 +79,14 @@ if [[ "$compat" == true ]]; then
   check_legacy "$version"
   "$bin/simbox" --help | grep -F 'Native verification'
   "$bin/simbox" driver probe --help >/dev/null
-  for verb in snap fork chaos diff equiv verify bisect shrink init-spec mcp driver; do
+  "$bin/simbox" help dev pod | grep -F 'simbox dev pod'
+  if "$bin/simbox" help dev pod install 2>help-error; then exit 1; fi
+  grep -F 'unknown help topic' help-error
+  "$bin/simbox" help status | grep -F 'simbox status'
+  "$bin/simbox" help --help | grep -F 'recover-staging'
+  "$bin/simbox" --help | grep -F '2 for usage or execution errors'
+  "$bin/simbox" verify --help | grep -F -- '--world'
+  for verb in snap fork recover-staging chaos diff equiv verify bisect shrink init-spec mcp driver; do
     "$bin/simbox" "$verb" --help >/dev/null
   done
   for exe in "$out/simbox-$target" "$bin/simbox"; do

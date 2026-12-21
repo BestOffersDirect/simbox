@@ -69,7 +69,7 @@ _APPLE_NOTICE = (
 
 _CLI_EPILOG = f"""\
 Native verification (v2 platform wheels or simbox-v2)
-  init-spec, snap, fork, chaos, diff, equiv, verify --world, shrink, bisect
+  init-spec, snap, fork, recover-staging, chaos, diff, equiv, verify --world, shrink, bisect
   mcp     Serve local tools over stdio.
   driver  Probe, route, capture, restore and stop mobile devices.
 Run 'simbox help' for native commands or 'simbox help verify' for .simspec flags.
@@ -80,7 +80,9 @@ Run 'simbox <command> --help' for details on any command.
 
 {_APPLE_NOTICE}
 
-Exit codes: 0=ok, 1=error, 2=usage. Set SIMBOX_STRUCTURED_EXIT_CODES=1 for
+Exit codes: 0=success. Native commands use 1 for differences, failed checks,
+uncertain results or required reconciliation, and 2 for usage or execution errors.
+Python commands use 1=error, 2=usage. Set SIMBOX_STRUCTURED_EXIT_CODES=1 for
 3=host not ready, 4=missing engine, 5=guest or simulator error."""
 
 COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -432,6 +434,23 @@ def _stdout_error(exc: OSError) -> int:
     return int(ExitCode.GENERAL_ERROR)
 
 
+def _show_command_help(parser: argparse.ArgumentParser, path: Sequence[str]) -> None:
+    """Walk only registered commands. Never parse a help topic as executable argv."""
+    for name in path:
+        child = next(
+            (
+                action.choices[name]
+                for action in parser._actions
+                if isinstance(action, argparse._SubParsersAction) and name in action.choices
+            ),
+            None,
+        )
+        if child is None:
+            parser.error(f"unknown help topic {name!r} for {parser.prog}")
+        parser = child
+    parser.print_help()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -450,7 +469,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser = build_parser()
         token = _JSON_USAGE_ERRORS.set(pre_json)
         try:
+            verb = next((i for i, arg in enumerate(raw_argv) if not arg.startswith("-")), None)
+            if verb is not None and raw_argv[verb] == "help":
+                parser.parse_args(raw_argv[:verb])
+                _show_command_help(parser, raw_argv[verb + 1 :])
+                try:
+                    sys.stdout.flush()
+                except OSError as exc:
+                    return _stdout_error(exc)
+                return int(ExitCode.OK)
             args = parser.parse_args(raw_argv)
+            if args.command == "verify" and args.spec and args.spec.endswith(".simspec"):
+                parser.error(
+                    "Native .simspec verification requires --world. Use "
+                    "simbox-v2 verify --spec FILE.simspec --world WORLD."
+                )
         except _CliUsageError as exc:
             print_json({"ok": False, "error": exc.message, "type": "UsageError"})
             sys.stdout.flush()

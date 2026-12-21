@@ -19,7 +19,8 @@ mod compat {
     fn native(verb: &str, args: &[OsString]) -> bool {
         matches!(
             verb,
-            "snap"
+            "recover-staging"
+                | "snap"
                 | "fork"
                 | "chaos"
                 | "diff"
@@ -31,7 +32,15 @@ mod compat {
                 | "init-spec"
                 | "help"
         ) || (verb == "verify"
-            && args.iter().any(|v| {
+            && args.iter().enumerate().any(|(i, v)| {
+                let spec = if v == "--spec" {
+                    args.get(i + 1).and_then(|a| a.to_str())
+                } else {
+                    v.to_str().and_then(|a| a.strip_prefix("--spec="))
+                };
+                if spec.is_some_and(|s| s.ends_with(".simspec")) {
+                    return true;
+                }
                 matches!(
                     v.to_string_lossy().split('=').next(),
                     Some("--world" | "--spec-sha256" | "--before")
@@ -45,11 +54,22 @@ mod compat {
         let args = env::args_os().skip(1).collect::<Vec<_>>();
         let verb = args
             .iter()
-            .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
-        if let Some(arg) = verb
-            && native(arg.to_str()?, &args)
-        {
-            return None;
+            .position(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
+        if let Some(i) = verb {
+            let name = args[i].to_str()?;
+            // Forward Python help intact. Appending --help to a command
+            // can turn it into a child argument of an argparse REMAINDER.
+            let path = &args[i + 1..];
+            let python_help = name == "help"
+                && path
+                    .first()
+                    .and_then(|arg| arg.to_str())
+                    .is_some_and(|topic| {
+                        !topic.starts_with('-') && topic != "verify" && !native(topic, path)
+                    });
+            if !python_help && native(name, &args) {
+                return None;
+            }
         }
         let exe = match env::current_exe().and_then(|p| p.canonicalize()) {
             Ok(p) => p,
