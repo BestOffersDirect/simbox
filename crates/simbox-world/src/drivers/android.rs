@@ -55,6 +55,7 @@ const MAX_APK_CENTRAL_DIR_BYTES: usize = 8 * 1024 * 1024;
 const MAX_APK_XML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_APK_INFLATE_RATIO: u64 = 200;
 const MAX_SCAN_ENTRIES: usize = 1024;
+const MAX_QUICK_BOOT_CHAIN: usize = 16;
 const QUICK_BOOT_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_AUTH_TOKEN_BYTES: usize = 4096;
 const MAX_CONSOLE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -420,7 +421,21 @@ struct RawAdbDevice {
     transport_id: Option<String>,
 }
 
+const CONSOLE_AUTH_REQUIRED: &str = "console_auth_required";
+
 impl AdbInventory {
+    fn require_console_access(&self, expected: Option<&ExpectedAndroid>) -> DriverResult<()> {
+        if let Some(id) = expected
+            && self
+                .unresolved
+                .iter()
+                .any(|row| row.serial == id.serial && row.state == CONSOLE_AUTH_REQUIRED)
+        {
+            return Err(missing_console_token(&id.serial));
+        }
+        Ok(())
+    }
+
     fn require_transport(&self, expected: Option<&ExpectedAndroid>) -> DriverResult<()> {
         if self.unresolved.iter().any(|d| {
             d.state == "device"
@@ -487,6 +502,31 @@ fn parse_adb_devices_output(stdout: &str) -> DriverResult<Vec<RawAdbDevice>> {
         });
     }
     Ok(devices)
+}
+
+impl DeviceRecord {
+    /// Only check a selected row. An unresolved console has a placeholder
+    /// AVD name, so this diagnostic precedes full identity comparison.
+    pub fn check_console_access(&self) -> DriverResult<()> {
+        if let DeviceIdentity::Android { serial, .. } = &self.identity
+            && self.state == CONSOLE_AUTH_REQUIRED
+        {
+            return Err(missing_console_token(serial));
+        }
+        Ok(())
+    }
+}
+
+fn missing_console_token(serial: &str) -> DriverError {
+    err(
+        DriverErrorCode::MissingCapability,
+        format!(
+            "cannot authenticate emulator console for '{serial}': .emulator_console_auth_token is missing or unreadable"
+        ),
+        Some(
+            "Ensure the emulator and adb use the same home and a readable ~/.emulator_console_auth_token.",
+        ),
+    )
 }
 
 fn parse_avd_name_output(stdout: &str) -> Option<SafeSegment> {
@@ -716,8 +756,14 @@ struct MountedImage<'a> {
     size: Option<u64>,
 }
 
-fn snapshot_images(mut bytes: &[u8]) -> Option<BTreeMap<u64, MountedImage<'_>>> {
+struct SnapshotMetadata<'a> {
+    images: BTreeMap<u64, MountedImage<'a>>,
+    parent: Option<SafeSegment>,
+}
+
+fn snapshot_images(mut bytes: &[u8]) -> Option<SnapshotMetadata<'_>> {
     let mut images = BTreeMap::new();
+    let mut parent = None;
     let mut seen = BTreeSet::new();
     while !bytes.is_empty() {
         let key = proto_varint(&mut bytes)?;
@@ -756,11 +802,10 @@ fn snapshot_images(mut bytes: &[u8]) -> Option<BTreeMap<u64, MountedImage<'_>>> 
                     _ => return None,
                 }
             }
-            (13, 2) => {
-                // parent
-                if !proto_bytes(&mut bytes)?.is_empty() {
-                    return None;
-                }
+            (13, 2) if parent.is_none() => {
+                // AOSP records the previously loaded tag, even for a new
+                // full snapshot. It cannot name a path or a numeric QEMU ID.
+                parent = Some(std::str::from_utf8(proto_bytes(&mut bytes)?).ok()?);
             }
             (1 | 2 | 7..=11 | 16 | 20 | 21, 0) => {
                 proto_varint(&mut bytes)?;
@@ -771,7 +816,12 @@ fn snapshot_images(mut bytes: &[u8]) -> Option<BTreeMap<u64, MountedImage<'_>>> 
             _ => return None,
         }
     }
-    Some(images)
+    let parent = match parent {
+        None | Some("") => None,
+        Some(tag) if tag.bytes().all(|b| b.is_ascii_digit()) => return None,
+        Some(tag) => Some(SafeSegment::new(tag).ok()?),
+    };
+    Some(SnapshotMetadata { images, parent })
 }
 
 // Treat metadata paths only as assertions about already opened files. Never
@@ -799,8 +849,9 @@ fn verify_image_references(
     snapshot: &Path,
     mut pairs: BTreeSet<PathBuf>,
     pinned: &BTreeMap<PathBuf, u64>,
-) -> DriverResult<()> {
-    let images = snapshot_images(pb).ok_or_else(unsupported_checkpoint)?;
+) -> DriverResult<Option<SafeSegment>> {
+    let SnapshotMetadata { images, parent } =
+        snapshot_images(pb).ok_or_else(unsupported_checkpoint)?;
     if !(images.contains_key(&1) || images.contains_key(&2))
         || ![3, 6, 7].into_iter().all(|id| images.contains_key(&id))
     {
@@ -837,6 +888,18 @@ fn verify_image_references(
         }
     }
     if !pairs.is_empty() {
+        return Err(unsupported_checkpoint());
+    }
+    Ok(parent)
+}
+
+fn insert_payload(
+    payloads: &mut BTreeMap<SafeRelPath, Sha256Digest>,
+    path: String,
+    digest: Sha256Digest,
+) -> DriverResult<()> {
+    let key = SafeRelPath::new(path).map_err(|_| violation("unsafe Quick Boot payload path"))?;
+    if payloads.insert(key, digest).is_some() {
         return Err(unsupported_checkpoint());
     }
     Ok(())
@@ -910,6 +973,36 @@ impl Drop for PrivateTempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+// Remove only the directory reserved before save. Never follow a
+// symlink or descend into a mount if the emulator left partial payloads.
+fn remove_snapshot_dir(
+    parent: &File,
+    name: &OsStr,
+    dir: &File,
+    depth: usize,
+    deadline: Instant,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, unlinkat};
+    if depth > 128 || Instant::now() >= deadline {
+        return Err(io::Error::other("snapshot cleanup limit reached"));
+    }
+    cow::ensure_owned(parent, name, dir)?;
+    for child in cow::names(dir)? {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if cow::kind(dir, &child)? == FileType::Directory {
+            let nested = cow::tree_subdir(dir, &child)?;
+            remove_snapshot_dir(dir, &child, &nested, depth + 1, deadline)?;
+        } else {
+            unlinkat(dir, &child, AtFlags::empty())?;
+        }
+    }
+    cow::ensure_owned(parent, name, dir)?;
+    unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    Ok(())
 }
 
 /// Exclusive advisory `flock` guard for an AVD checkpoint slot.
@@ -1337,33 +1430,44 @@ impl AndroidDriver {
                 q_timeout,
                 DEFAULT_STDIO_LIMIT,
             );
-            match name_out {
-                Ok(res) if res.status_code == Some(0) && !res.stdout_truncated => {
-                    if let Some(avd_name) =
-                        parse_avd_name_output(&String::from_utf8_lossy(&res.stdout))
-                    {
-                        inv.resolved.push(ResolvedEmulator {
-                            avd_name,
-                            serial: dev.serial,
-                            transport_id: transport_id.clone(),
-                            state: "running".to_owned(),
-                        });
-                    } else {
-                        inv.unresolved.push(UnresolvedEmulator {
-                            serial: dev.serial,
-                            transport_id: dev.transport_id,
-                            state: "offline".to_owned(),
-                        });
-                    }
-                }
-                _ => {
-                    inv.unresolved.push(UnresolvedEmulator {
+            let mut state = "offline";
+            if let Ok(out) = name_out {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if out.status_code == Some(0)
+                    && !out.stdout_truncated
+                    && let Some(avd_name) = parse_avd_name_output(&stdout)
+                {
+                    inv.resolved.push(ResolvedEmulator {
+                        avd_name,
                         serial: dev.serial,
-                        transport_id: dev.transport_id,
-                        state: "offline".to_owned(),
+                        transport_id: transport_id.clone(),
+                        state: "running".to_owned(),
                     });
+                    continue;
+                }
+                // adb emu strips the first two OK replies. Without auth,
+                // that can consume the name itself, leaving empty stdout.
+                let auth_error =
+                    [&stdout, &String::from_utf8_lossy(&out.stderr)]
+                        .iter()
+                        .any(|text| {
+                            let text = text.to_ascii_lowercase();
+                            text.contains("authentication required")
+                                || text.contains("authentication token")
+                                || text.contains("auth_token")
+                                || text.contains("ko: unknown command")
+                        });
+                if (auth_error || (out.status_code == Some(0) && stdout.trim().is_empty()))
+                    && self.read_console_auth_token().is_none()
+                {
+                    state = CONSOLE_AUTH_REQUIRED;
                 }
             }
+            inv.unresolved.push(UnresolvedEmulator {
+                serial: dev.serial,
+                transport_id: dev.transport_id,
+                state: state.to_owned(),
+            });
         }
         if !inv.resolved.is_empty() {
             self.verify_transports(adb, &inv.resolved, deadline)?;
@@ -1379,6 +1483,7 @@ impl AndroidDriver {
     ) -> DriverResult<ResolvedEmulator> {
         let expected = validate_selector_identity(selector)?;
         let inv = self.scan_adb_inventory(adb, deadline)?;
+        inv.require_console_access(expected.as_ref())?;
         inv.require_transport(expected.as_ref())?;
         if let Some(exp) = expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
@@ -1836,13 +1941,7 @@ impl AndroidDriver {
             .any(|l| l.to_ascii_lowercase().contains("authentication required"))
         {
             let Some(token) = self.read_console_auth_token() else {
-                return Err(err(
-                    DriverErrorCode::CommandFailed,
-                    format!(
-                        "emulator console for '{serial}' requires authentication, but ~/.emulator_console_auth_token was missing or unreadable"
-                    ),
-                    Some("Ensure ~/.emulator_console_auth_token is readable by the current user."),
-                ));
+                return Err(missing_console_token(serial));
             };
             send_console_line(reader.get_mut(), &format!("auth {token}"), deadline)?;
             let (_, auth_status) = read_console_response(&mut reader, deadline);
@@ -2084,8 +2183,101 @@ impl AndroidDriver {
         }
         let qb_image_sha256 = Sha256Digest::from_bytes(hasher.finalize().into());
 
-        let snap_dir = avd_dir.join("snapshots").join(tag.as_str());
-        let root = cow::directory(&snap_dir, false).map_err(|_| {
+        // Pin the common backing files once, then require a complete,
+        // independently verifiable checkpoint for every tag in the chain.
+        let mut disks = Vec::with_capacity(pairs.len());
+        for path in &pairs {
+            let name = path.file_name().ok_or_else(unsupported_checkpoint)?;
+            let base = cow::regular(&avd, name)?;
+            let before = base.metadata()?;
+            let backing = checkpoint_digest(base.try_clone()?, deadline, false)?;
+            pinned.insert(path.clone(), before.len());
+            disks.push((path, base, before, backing));
+        }
+
+        let mut payloads = BTreeMap::new();
+        let mut chain = Vec::new();
+        let mut next = Some(tag.clone());
+        let mut count = 0;
+        while let Some(current) = next {
+            if chain.len() >= MAX_QUICK_BOOT_CHAIN || chain.iter().any(|(seen, _)| seen == &current)
+            {
+                return Err(unsupported_checkpoint());
+            }
+            let snap_dir = avd_dir.join("snapshots").join(current.as_str());
+            let mut files = pinned.clone();
+            let prefix = if current == *tag {
+                String::new()
+            } else {
+                format!("parents/{current}/")
+            };
+            let metadata = Self::snapshot_payloads(
+                &snap_dir,
+                &prefix,
+                &mut files,
+                &mut payloads,
+                &mut count,
+                deadline,
+            )?;
+            next =
+                verify_image_references(&metadata, &image.path, &snap_dir, pairs.clone(), &files)?;
+            chain.push((current, prefix));
+        }
+
+        // Finish all long RAM hashes before reading any live overlay. Keep
+        // every saved root open until the last overlay has been hashed.
+        let mut retained = Vec::new();
+        for (current, prefix) in &chain {
+            for (path, base, before, backing) in &disks {
+                let pair = qcow2::PinnedPair::pin(
+                    &avd,
+                    path,
+                    base.try_clone()?,
+                    before.clone(),
+                    current,
+                    deadline,
+                )?;
+                let name = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .ok_or_else(unsupported_checkpoint)?;
+                if current == tag {
+                    insert_payload(&mut payloads, format!("avd/{name}"), *backing)?;
+                }
+                insert_payload(
+                    &mut payloads,
+                    format!("{prefix}avd/{}", pair.overlay_name),
+                    pair.digest,
+                )?;
+                retained.push((current, pair));
+            }
+        }
+
+        let mut agg = Sha256::new();
+        for (path, digest) in &payloads {
+            agg.update(path.as_str().as_bytes());
+            agg.update(b":");
+            agg.update(digest.to_string().as_bytes());
+            agg.update(b"\n");
+        }
+        qcow2::verify_pairs(&avd, &mut retained, deadline)?;
+        Ok(QuickBootPin {
+            qb_tag: tag.clone(),
+            qb_image_sha256,
+            qb_payload_sha256: Sha256Digest::from_bytes(agg.finalize().into()),
+            payloads,
+        })
+    }
+
+    fn snapshot_payloads(
+        snap_dir: &Path,
+        prefix: &str,
+        pinned: &mut BTreeMap<PathBuf, u64>,
+        payloads: &mut BTreeMap<SafeRelPath, Sha256Digest>,
+        count: &mut usize,
+        deadline: Instant,
+    ) -> DriverResult<Vec<u8>> {
+        let root = cow::directory(snap_dir, false).map_err(|_| {
             err(
                 DriverErrorCode::CapabilityUnsupported,
                 format!(
@@ -2095,9 +2287,7 @@ impl AndroidDriver {
                 Some("Ensure the AVD stores Quick Boot checkpoint files locally without symlinks."),
             )
         })?;
-        let mut payloads = BTreeMap::new();
         let mut pending = vec![String::new()];
-        let mut count = 0usize;
         let mut metadata = Vec::new();
         let mut has_ram = false;
 
@@ -2109,8 +2299,8 @@ impl AndroidDriver {
                 cow::descend(&root, Path::new(&rel))?
             };
             for child in cow::names(&dir)? {
-                count += 1;
-                if count > MAX_SIMSTATE_FILES {
+                *count += 1;
+                if *count > MAX_SIMSTATE_FILES {
                     return Err(err(
                         DriverErrorCode::ContainerViolation,
                         "Quick Boot snapshot directory exceeds file count limit",
@@ -2124,6 +2314,11 @@ impl AndroidDriver {
                         None,
                     )
                 })?;
+                // Only the driver may introduce an ancestor's manifest
+                // prefix. A child file must never impersonate its parent.
+                if rel.is_empty() && leaf == "parents" && prefix.is_empty() {
+                    return Err(unsupported_checkpoint());
+                }
                 let next_rel = if rel.is_empty() {
                     leaf.to_owned()
                 } else {
@@ -2140,13 +2335,6 @@ impl AndroidDriver {
                                 None,
                             ));
                         }
-                        let safe = SafeRelPath::new(&next_rel).map_err(|_| {
-                            err(
-                                DriverErrorCode::ContainerViolation,
-                                format!("unsafe path in Quick Boot snapshot: '{next_rel}'"),
-                                None,
-                            )
-                        })?;
                         if leaf.ends_with(".qcow2") {
                             return Err(unsupported_checkpoint());
                         }
@@ -2164,7 +2352,7 @@ impl AndroidDriver {
                             }
                             checkpoint_digest(file, deadline, leaf.ends_with(".img"))?
                         };
-                        payloads.insert(safe, digest);
+                        insert_payload(payloads, format!("{prefix}{next_rel}"), digest)?;
                     }
                     _ => {
                         return Err(err(
@@ -2182,51 +2370,7 @@ impl AndroidDriver {
         if !has_ram {
             return Err(unsupported_checkpoint());
         }
-        // Finish the potentially long whole-file hashes before reading any
-        // live overlay. Keep the backing descriptors open through verification.
-        let mut disks = Vec::with_capacity(pairs.len());
-        for path in &pairs {
-            let name = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .ok_or_else(unsupported_checkpoint)?;
-            let base = cow::regular(&avd, name.as_ref())?;
-            let before = base.metadata()?;
-            let backing = checkpoint_digest(base.try_clone()?, deadline, false)?;
-            disks.push((path, name, base, before, backing));
-        }
-        let mut retained = Vec::with_capacity(disks.len());
-        for (path, name, base, before, backing) in disks {
-            pinned.insert(path.clone(), before.len());
-            let pair = qcow2::PinnedPair::pin(&avd, path, base, before, tag, deadline)?;
-            // Reserve a distinct logical namespace for AVD-level payloads.
-            for (file, digest) in [(name, backing), (pair.overlay_name.as_str(), pair.digest)] {
-                let key = SafeRelPath::new(format!("avd/{file}"))
-                    .map_err(|_| unsupported_checkpoint())?;
-                if payloads.insert(key, digest).is_some() {
-                    return Err(unsupported_checkpoint());
-                }
-            }
-            retained.push(pair);
-        }
-        verify_image_references(&metadata, &image.path, &snap_dir, pairs, &pinned)?;
-        remaining_budget(deadline, Duration::MAX)?;
-
-        let mut agg = Sha256::new();
-        for (path, digest) in &payloads {
-            agg.update(path.as_str().as_bytes());
-            agg.update(b":");
-            agg.update(digest.to_string().as_bytes());
-            agg.update(b"\n");
-        }
-        let bytes: [u8; 32] = agg.finalize().into();
-        qcow2::verify_pairs(&avd, &mut retained, tag, deadline)?;
-        Ok(QuickBootPin {
-            qb_tag: tag.clone(),
-            qb_image_sha256,
-            qb_payload_sha256: Sha256Digest::from_bytes(bytes),
-            payloads,
-        })
+        Ok(metadata)
     }
 
     fn capture_mode_a(
@@ -2388,7 +2532,7 @@ impl AndroidDriver {
             deadline,
         )?;
 
-        self.checkpoint_image(&avd_dir)?;
+        let (_, avd, _) = self.checkpoint_image(&avd_dir)?;
         // adb emu can ignore -t and select a different emulator. Keep one
         // authenticated connection for every console command in this capture.
         let mut console = self
@@ -2403,7 +2547,20 @@ impl AndroidDriver {
         )
         .map_err(Self::before_quick_boot_effect)?;
         let existing = parse_snapshot_list_tags(&list.join("\n"));
-        if existing.contains(tag.as_str()) {
+        let snapshots_name = OsStr::new("snapshots");
+        let snapshots = match cow::tree_subdir(&avd, snapshots_name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => cow::mkdir(&avd, snapshots_name)?,
+            result => result?,
+        };
+        let name = OsStr::new(tag.as_str());
+        // The console can omit damaged checkpoints. Even a dangling link
+        // must prevent save and must never authorize rollback.
+        let occupied = match cow::kind(&snapshots, name) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if occupied || existing.contains(tag.as_str()) {
             return Err(err(
                 DriverErrorCode::InvalidInput,
                 format!("Quick Boot snapshot tag '{tag}' already exists; refusing to overwrite"),
@@ -2418,18 +2575,98 @@ impl AndroidDriver {
         // original socket. Never reconnect to a replacement on this port.
         self.verify_transports(adb, std::slice::from_ref(dev), deadline)
             .map_err(Self::before_quick_boot_effect)?;
-        Self::quick_boot_command(
-            &mut console,
-            dev,
-            &format!("avd snapshot save {tag}"),
-            deadline.min(Instant::now() + Duration::from_secs(120)),
-            DriverErrorCode::CommandFailed,
-        )?;
-        let pin = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
-            self.quick_boot_pin(&avd_dir, &tag, deadline)
-        })?;
-        drop(console);
+        cow::ensure_owned(&avd, snapshots_name, &snapshots)?;
+        // AOSP Saver uses mkdir-if-needed. Publish a private, already open
+        // directory with NOREPLACE so save cannot confer ownership of a
+        // foreign entry that appeared while the console was processing it.
+        let mut reservation = cow::Stage::new(&snapshots)?;
+        reservation.publish(name)?;
+        let check_owner = || -> io::Result<()> {
+            let current = cow::directory(&avd_dir, false)?;
+            cow::ensure_owned(&current, snapshots_name, &snapshots)?;
+            cow::ensure_owned(&snapshots, name, &reservation.dir)
+        };
+        let saved = check_owner().map_err(DriverError::from).and_then(|()| {
+            Self::quick_boot_command(
+                &mut console,
+                dev,
+                &format!("avd snapshot save {tag}"),
+                deadline.min(Instant::now() + Duration::from_secs(120)),
+                DriverErrorCode::CommandFailed,
+            )
+        });
+        let acknowledged = saved.is_ok();
+        let result = saved.and_then(|_| {
+            check_owner()?;
+            let pin = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
+                self.quick_boot_pin(&avd_dir, &tag, deadline)
+            })?;
+            check_owner()?;
+            self.publish_quick_boot(store, req, dev, pin)
+        });
+        result.map_err(|mut error| {
+            // WorldStore has already installed the manifest. A peer can
+            // have accepted its pin before the directory sync failed.
+            if let Some(sync_error) = error
+                .source
+                .as_deref()
+                .and_then(|e| e.downcast_ref::<io::Error>())
+                .and_then(io::Error::get_ref)
+                .and_then(|e| e.downcast_ref::<cow::DurabilityUnconfirmed>())
+            {
+                error.code = DriverErrorCode::UnconfirmedEffect;
+                error.ownership_unconfirmed = true;
+                error.message = format!(
+                    "Quick Boot checkpoint '{tag}' preserved for reconciliation: {sync_error}"
+                );
+                return error;
+            }
+            // A refusal can still leave a partial save. A replaced or
+            // missing reservation never authorizes a name-based delete.
+            let cleanup = check_owner().and_then(|()| {
+                if !acknowledged && cow::names(&reservation.dir)?.is_empty() {
+                    return reservation.cleanup_published();
+                }
+                let delete = Self::quick_boot_command(
+                    &mut console,
+                    dev,
+                    &format!("avd snapshot delete {tag}"),
+                    Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
+                    DriverErrorCode::CommandFailed,
+                );
+                match cow::kind(&snapshots, name) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                    Ok(_) => {
+                        check_owner()?;
+                        remove_snapshot_dir(
+                            &snapshots,
+                            name,
+                            &reservation.dir,
+                            0,
+                            Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
+                        )?;
+                    }
+                }
+                delete.map(|_| ()).map_err(io::Error::other)
+            });
+            if let Err(reason) = cleanup {
+                error.ownership_unconfirmed = true;
+                error.message.push_str(&format!(
+                    ". Quick Boot cleanup for '{tag}' unconfirmed: {reason}"
+                ));
+            }
+            error
+        })
+    }
 
+    fn publish_quick_boot(
+        &self,
+        store: &WorldStore,
+        req: &CaptureRequest,
+        dev: &ResolvedEmulator,
+        pin: QuickBootPin,
+    ) -> DriverResult<CaptureOutcome> {
         let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-qb")?;
         let empty_src = work.path().join("empty");
         let stage_dir = work.path().join("staged");
@@ -3374,7 +3611,7 @@ impl WorldDriver for AndroidDriver {
                     .to_owned(),
                 "Android Keystore / Keychain hardware-backed credentials are excluded from app-container captures."
                     .to_owned(),
-                "Quick Boot requires local RAM and raw tag-local disks or paired AVD disks with a verifiable internal snapshot. External backing files and parent snapshots are unsupported."
+                "Quick Boot requires local RAM and raw tag-local disks or paired AVD disks with a verifiable internal snapshot. Parent snapshots must be complete and local (up to 16 tags). External backing files are unsupported."
                     .to_owned(),
             ],
             warnings,
@@ -3437,6 +3674,7 @@ impl WorldDriver for AndroidDriver {
 
         // Pre-boot attachment snapshot.
         let pre_inv = self.scan_adb_inventory(&adb, deadline)?;
+        pre_inv.require_console_access(expected.as_ref())?;
         pre_inv.require_transport(expected.as_ref())?;
         let preexisting_serials: BTreeSet<(String, Option<String>)> = pre_inv
             .resolved
@@ -3876,6 +4114,7 @@ impl WorldDriver for AndroidDriver {
         let adb = self.require_adb()?;
         let inv = self.scan_adb_inventory(&adb, deadline)?;
 
+        inv.require_console_access(expected.as_ref())?;
         let target: Option<ResolvedEmulator> = if let Some(exp) = &expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 if found.avd_name != exp.avd_name {
@@ -4055,6 +4294,7 @@ impl WorldDriver for AndroidDriver {
         let adb = self.require_adb()?;
         let inv = self.scan_adb_inventory(&adb, deadline)?;
 
+        inv.require_console_access(expected.as_ref())?;
         let observation = if let Some(exp) = expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 let tid_ok = exp

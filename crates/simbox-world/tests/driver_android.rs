@@ -367,6 +367,7 @@ struct FakeAndroidState {
     debuggable_pkgs: BTreeSet<String>,
     guest_data_dir: Option<PathBuf>,
     snapshots: BTreeSet<String>,
+    name_reply: Option<(String, String)>,
     replace_during_name_query: bool,
     replace_after_force_stop: bool,
     avd_dir: Option<PathBuf>,
@@ -499,6 +500,11 @@ impl ToolRunner for FakeAndroidRunner {
                     ok_out(out)
                 }
                 ["-s", serial, "emu", "avd", "name"] => {
+                    if let Some((target, reply)) = &s.name_reply
+                        && target == serial
+                    {
+                        return ok_out(reply.clone());
+                    }
                     let replace = s.replace_during_name_query;
                     if let Some(d) = s.devices.iter_mut().find(|d| d.serial == *serial) {
                         if d.adb_state == "device" {
@@ -1454,6 +1460,17 @@ fn mode_a_restore_reconciled_rollback_and_ambiguous_triad_preservation() {
     );
 }
 
+// AOSP Saver populates the reserved directory in place.
+fn install_prepared_payload(avd: &Path, snap: &Path) {
+    let pending = avd.join("pending");
+    assert!(snap.is_dir());
+    for entry in fs::read_dir(&pending).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), snap.join(entry.file_name())).unwrap();
+    }
+    fs::remove_dir(pending).unwrap();
+}
+
 fn capture_console(
     listener: &TcpListener,
     state: &Arc<Mutex<FakeAndroidState>>,
@@ -1486,9 +1503,11 @@ fn capture_console(
             assert!(s.snapshots.insert(tag.clone()));
             s.avd_dir.clone().unwrap()
         };
-        let snap = avd.join("snapshots").join(tag);
-        fs::create_dir_all(&snap).unwrap();
-        if !snap.join("snapshot.pb").exists() {
+        let snap = avd.join("snapshots").join(&tag);
+        if avd.join("pending").exists() {
+            install_prepared_payload(&avd, &snap);
+        } else {
+            fs::create_dir_all(&snap).unwrap();
             let sdk = avd.ancestors().nth(2).unwrap().join("sdk").join(IMAGE_DIR);
             let disk = snap.join("userdata-qemu.img");
             fs::write(&disk, b"raw-disk-v1").unwrap();
@@ -1500,7 +1519,13 @@ fn capture_console(
             assert_eq!(commands.next().unwrap().unwrap(), command);
             stream.write_all(b"OK\n").unwrap();
         }
-        assert!(commands.next().is_none());
+        if let Some(line) = commands.next() {
+            assert_eq!(line.unwrap(), format!("avd snapshot delete {tag}"));
+            assert!(state.lock().unwrap().snapshots.remove(&tag));
+            // Leave files behind to exercise the driver's local fallback.
+            stream.write_all(b"OK\n").unwrap();
+            assert!(commands.next().is_none());
+        }
     })
 }
 
@@ -1516,6 +1541,12 @@ fn pin_capture(
         "emulator-{}",
         listener.local_addr().unwrap().port()
     ));
+    // Prebuilt payloads must appear at save time, never before preflight.
+    let avd = state.lock().unwrap().avd_dir.clone().unwrap();
+    let payload = avd.join("snapshots").join(tag);
+    if payload.exists() && !state.lock().unwrap().snapshots.contains(tag) {
+        fs::rename(payload, avd.join("pending")).unwrap();
+    }
     let server = capture_console(listener, state, tag);
     let result = driver.capture(store, &req);
     server.join().unwrap();
@@ -1579,6 +1610,8 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     let no_ram_err = pin_capture(&driver, &store, &state, &listener, "qb_no_ram").unwrap_err();
     assert_eq!(no_ram_err.code, DriverErrorCode::CapabilityUnsupported);
     assert!(!no_ram_err.requires_reconciliation());
+    assert!(!snap_only_pb.exists());
+    assert!(!state.lock().unwrap().snapshots.contains("qb_no_ram"));
 
     let snap_sym = avd_dir.join("snapshots/qb_symlink");
     fs::create_dir_all(&snap_sym).unwrap();
@@ -1588,6 +1621,9 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     let sym_err = pin_capture(&driver, &store, &state, &listener, "qb_symlink").unwrap_err();
     assert_eq!(sym_err.code, DriverErrorCode::ContainerViolation);
     assert!(!sym_err.requires_reconciliation());
+    assert!(!snap_sym.exists());
+    assert!(avd_dir.join("config.ini").is_file());
+    assert!(avd_dir.join("snapshots/qb1/ram.bin").is_file());
 }
 
 #[test]
@@ -1625,7 +1661,9 @@ esac
         config,
     );
     let store = WorldStore::open(root.join("store")).unwrap();
-    let overlay = paired_layout(&root).join("userdata-qemu.img.qcow2");
+    let avd = paired_layout(&root);
+    fs::rename(avd.join("snapshots/paired"), avd.join("pending")).unwrap();
+    let overlay = avd.join("userdata-qemu.img.qcow2");
     let saved = fs::read(&overlay).unwrap();
     // Leave a regular but unreadable-as-QCOW2 overlay whenever the VM runs.
     fs::write(&overlay, b"running").unwrap();
@@ -1648,6 +1686,7 @@ esac
                     "avd snapshot save paired"
                 );
                 assert!(adb.with_extension("stopped").exists());
+                install_prepared_payload(&avd, &avd.join("snapshots/paired"));
                 stream.write_all(b"OK: saved\r\nOK\r\n").unwrap();
             }
             assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
@@ -2047,7 +2086,12 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
     server.join().unwrap();
     assert_eq!(stopped.observation, Observation::AllEffectsCleared);
     assert_eq!(stopped.identity, Some(expected));
-    assert_eq!(coord.snapshot().unwrap().state, SlotState::Idle);
+    let idle = coord.snapshot().unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    coord
+        .reconcile_recovering(&driver, &teardown.selector, deadline())
+        .unwrap();
+    assert_eq!(coord.snapshot().unwrap(), idle);
     let adb = state.lock().unwrap();
     assert!(
         adb.recorded_cmds
@@ -3668,4 +3712,434 @@ fn mode_a_restores_maximum_payload_with_tar_framing() {
     restore.timeout = capture.timeout;
     driver.restore(&store, &restore).unwrap();
     assert_eq!(fs::metadata(file).unwrap().len(), MAX_SIMSTATE_DATA_BYTES);
+}
+
+#[test]
+fn quick_boot_capture_after_restore_pins_both_saved_disks_and_ram() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
+    let avd = paired_layout(tmp.path());
+    let parent = avd.join("snapshots/paired");
+    let child = avd.join("snapshots/second");
+    fs::write(parent.join("textures.bin"), b"parent textures").unwrap();
+    let first = pin_capture(&driver, &store, &state, &listener, "paired").unwrap();
+    let mut restore = restore_request(first.snapshot_digest);
+    restore.selector = selector;
+    let server = quick_boot_console(listener.try_clone().unwrap(), "paired", || "pixel9");
+    driver.restore(&store, &restore).unwrap();
+    server.join().unwrap();
+
+    // Mutate the guest's active cluster, then save a second internal
+    // snapshot with its own L1/L2 and data, preserving the first mapping.
+    let overlay = avd.join("userdata-qemu.img.qcow2");
+    let mut disk = fs::read(&overlay).unwrap();
+    disk[9 * CLUSTER..].fill(0xcd);
+    save_second_mapping(&mut disk);
+    fs::write(&overlay, &disk).unwrap();
+    fs::create_dir(&child).unwrap();
+    let mut pb = fs::read(parent.join("snapshot.pb")).unwrap();
+    pb.extend(b"\x6a\x06paired");
+    fs::write(child.join("snapshot.pb"), pb).unwrap();
+    fs::write(child.join("ram.bin"), b"mutated").unwrap();
+    let captured = pin_capture(&driver, &store, &state, &listener, "second").unwrap();
+    assert_ne!(first.snapshot_digest, captured.snapshot_digest);
+    restore.snapshot_digest = captured.snapshot_digest;
+    disk[9 * CLUSTER..10 * CLUSTER].fill(0xef);
+    fs::write(&overlay, &disk).unwrap();
+    let server = quick_boot_console(listener.try_clone().unwrap(), "second", || "pixel9");
+    driver.restore(&store, &restore).unwrap();
+    server.join().unwrap();
+
+    for at in [7 * CLUSTER, 12 * CLUSTER] {
+        disk[at] ^= 1;
+        fs::write(&overlay, &disk).unwrap();
+        assert_invalid_checkpoint(&driver, &store, &listener, &restore);
+        disk[at] ^= 1;
+    }
+    fs::write(&overlay, disk).unwrap();
+    let moved = child.join("parents/paired/textures.bin");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(parent.join("textures.bin"), &moved).unwrap();
+    assert_invalid_checkpoint(&driver, &store, &listener, &restore);
+    fs::rename(moved, parent.join("textures.bin")).unwrap();
+    fs::remove_dir_all(child.join("parents")).unwrap();
+    fs::write(parent.join("ram.bin"), b"bad").unwrap();
+    assert_invalid_checkpoint(&driver, &store, &listener, &restore);
+    fs::remove_dir_all(parent).unwrap();
+    assert_invalid_checkpoint(&driver, &store, &listener, &restore);
+    assert!(child.is_dir());
+}
+
+#[test]
+fn quick_boot_refuses_cyclic_parents_and_cleans_only_the_new_tag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, _) = bind_pixel(&state);
+    let avd = tmp.path().join("avds/pixel9.avd");
+    for (tag, parent) in [("one", "two"), ("two", "one")] {
+        let dir = avd.join("snapshots").join(tag);
+        fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("data.img");
+        fs::write(&disk, b"disk").unwrap();
+        let mut pb = snapshot_metadata(&tmp.path().join("sdk").join(IMAGE_DIR), &disk);
+        pb.extend([106, 3]);
+        pb.extend(parent.as_bytes());
+        fs::write(dir.join("snapshot.pb"), pb).unwrap();
+        fs::write(dir.join("ram.bin"), tag).unwrap();
+    }
+    let err = pin_capture(&driver, &store, &state, &listener, "two").unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported);
+    assert!(!err.requires_reconciliation());
+    assert!(!avd.join("snapshots/two").exists());
+    assert_eq!(fs::read(avd.join("snapshots/one/ram.bin")).unwrap(), b"one");
+    assert!(state.lock().unwrap().snapshots.is_empty());
+}
+
+#[test]
+fn quick_boot_failed_publication_deletes_the_new_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, _) = bind_pixel(&state);
+    let root = tmp.path().join("simbox-home/android");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("tmp"), b"block manifest staging").unwrap();
+    let error = pin_capture(&driver, &store, &state, &listener, "staging").unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::IoError);
+    assert!(
+        !tmp.path()
+            .join("avds/pixel9.avd/snapshots/staging")
+            .exists()
+    );
+    assert!(state.lock().unwrap().snapshots.is_empty());
+}
+
+#[test]
+fn quick_boot_rejects_unlisted_existing_directory_and_cleans_partial_saves() {
+    for case in [
+        "existing",
+        "disconnected",
+        "refused",
+        "resume-failed",
+        "replaced",
+        "console-cleaned",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (driver, state, store) = fixture(tmp.path());
+        let (listener, selector) = bind_pixel(&state);
+        let mut request = capture_request(Some("partial"));
+        request.selector = selector;
+        let tag = tmp.path().join("avds/pixel9.avd/snapshots/partial");
+        let payload = tag.join("ram.bin");
+        if case == "existing" {
+            fs::create_dir_all(&tag).unwrap();
+            fs::write(&payload, b"original").unwrap();
+        }
+        let snap = tag.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, mut commands) = accept_console(&listener);
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+            stream.write_all(b"pixel9\nOK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd snapshot list");
+            stream.write_all(b"OK\n").unwrap();
+            if case == "existing" {
+                assert!(commands.next().is_none());
+                return;
+            }
+            assert_eq!(
+                commands.next().unwrap().unwrap(),
+                "avd snapshot save partial"
+            );
+            assert!(snap.is_dir());
+            fs::write(snap.join("ram.bin"), b"partial").unwrap();
+            if case == "disconnected" {
+                return;
+            }
+            if case == "resume-failed" {
+                stream.write_all(b"OK\n").unwrap();
+                assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
+                stream.write_all(b"OK\n").unwrap();
+                assert_eq!(commands.next().unwrap().unwrap(), "avd start");
+            }
+            stream.write_all(b"KO: refused\n").unwrap();
+            assert_eq!(
+                commands.next().unwrap().unwrap(),
+                "avd snapshot delete partial"
+            );
+            if matches!(case, "replaced" | "console-cleaned") {
+                fs::remove_dir_all(&snap).unwrap();
+                if case == "replaced" {
+                    fs::create_dir(&snap).unwrap();
+                    fs::write(snap.join("ram.bin"), b"replacement").unwrap();
+                }
+                stream.write_all(b"OK\n").unwrap();
+            } else {
+                stream.write_all(b"KO: incomplete\n").unwrap();
+            }
+        });
+        let error = driver.capture(&store, &request).unwrap_err();
+        server.join().unwrap();
+        if case == "existing" {
+            assert_eq!(error.code, DriverErrorCode::InvalidInput);
+            assert_eq!(fs::read(payload).unwrap(), b"original");
+        } else if case == "replaced" {
+            assert_eq!(fs::read(payload).unwrap(), b"replacement");
+            assert!(error.requires_reconciliation());
+        } else {
+            assert!(!tag.exists(), "{case}");
+            assert_eq!(
+                error.requires_reconciliation(),
+                case != "console-cleaned",
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_console_token_is_reported_during_inventory_and_bound_handshake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
+    let check = |error: DriverError| {
+        assert_eq!(error.code, DriverErrorCode::MissingCapability);
+        assert!(error.message.contains(".emulator_console_auth_token"));
+        assert!(!error.ownership_unconfirmed);
+        assert!(!error.requires_reconciliation());
+    };
+    let serial = state.lock().unwrap().devices[0].serial.clone();
+    let mut request = capture_request(Some("auth"));
+    request.selector = selector;
+    for reply in [
+        "KO: unknown command, try 'help'\n",
+        "Authentication required\n",
+        "",
+    ] {
+        state.lock().unwrap().name_reply = Some((serial.clone(), reply.into()));
+        let devices = driver.list_devices(deadline()).unwrap();
+        assert_eq!(devices[0].state, "console_auth_required");
+        check(driver.capture(&store, &request).unwrap_err());
+        check(driver.teardown(&teardown_request(&serial)).unwrap_err());
+    }
+    state.lock().unwrap().name_reply = None;
+    let server = thread::spawn(move || {
+        let (mut stream, mut commands) = accept_console(&listener);
+        stream
+            .write_all(b"Android Console: Authentication required\r\nOK\r\n")
+            .unwrap();
+        assert!(commands.next().is_none());
+    });
+    check(driver.capture(&store, &request).unwrap_err());
+    server.join().unwrap();
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .recorded_cmds
+            .iter()
+            .flatten()
+            .any(|arg| arg == "force-stop")
+    );
+}
+
+#[test]
+fn android_lease_contention_is_clean_and_released_reconcile_is_idempotent() {
+    let _guard = JOURNAL_REOPEN.read().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
+    let root = tmp.path().join("leases");
+    let identity = selector.expected_identity.as_ref().unwrap();
+    let winner = LeaseCoordinator::open_local(&root, &driver, identity).unwrap();
+    let grant = winner
+        .acquire_leased(
+            &driver,
+            &selector,
+            RunId::new("winner").unwrap(),
+            deadline(),
+        )
+        .unwrap();
+    let prior = winner.snapshot().unwrap();
+    let calls = state.lock().unwrap().recorded_cmds.len();
+    let Err(busy) = LeaseCoordinator::open_local(&root, &driver, identity) else {
+        panic!("concurrent writer accepted");
+    };
+    assert_eq!(busy.code, DriverErrorCode::LeaseBusy);
+    assert_eq!(serde_json::to_string(&busy.code).unwrap(), "\"lease_busy\"");
+    assert!(!busy.ownership_unconfirmed);
+    assert!(!busy.requires_reconciliation());
+    assert_eq!(state.lock().unwrap().recorded_cmds.len(), calls);
+    assert_eq!(winner.snapshot().unwrap(), prior);
+    let mut request = capture_request(Some("winner"));
+    request.selector = selector.clone();
+    let server = capture_console(&listener, &state, "winner");
+    winner
+        .capture_leased(&driver, &grant, &store, &request)
+        .unwrap();
+    server.join().unwrap();
+    winner.release_leased(grant).unwrap();
+    drop(winner);
+    let reopened = LeaseCoordinator::open_local(&root, &driver, identity).unwrap();
+    let clean = reopened.snapshot().unwrap();
+    assert!(matches!(clean.state, SlotState::Released(_)));
+    reopened
+        .reconcile_recovering(&driver, &selector, deadline())
+        .unwrap();
+    assert_eq!(reopened.snapshot().unwrap(), clean);
+    let mut wrong = selector.clone();
+    wrong.name = seg("other");
+    assert_eq!(
+        reopened
+            .reconcile_recovering(&driver, &wrong, deadline())
+            .unwrap_err()
+            .code,
+        DriverErrorCode::IdentityMismatch
+    );
+}
+
+#[test]
+fn unauthenticated_peer_does_not_block_verified_capture_or_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        devices: vec![pixel_device("emulator-5554")],
+        avd_dir: Some(tmp.path().join("avds/pixel9.avd")),
+        ..Default::default()
+    });
+    let mut config = pixel_config(tmp.path());
+    config.console_shutdown_enabled = true;
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, config);
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let (listener, selector) = bind_pixel(&state);
+    let serial = state.lock().unwrap().devices[0].serial.clone();
+    let other = if serial == "emulator-5556" {
+        "emulator-5558"
+    } else {
+        "emulator-5556"
+    };
+    {
+        let mut adb = state.lock().unwrap();
+        adb.devices.insert(
+            0,
+            FakeDevice {
+                transport_id: Some("10".into()),
+                ..pixel_device(other)
+            },
+        );
+        adb.name_reply = Some((other.into(), "Authentication required\n".into()));
+    }
+    let devices = driver.list_devices(deadline()).unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[0].identity, selector.expected_identity.unwrap());
+    assert_eq!(devices[1].state, "console_auth_required");
+    assert!(devices[1].ownership_unconfirmed);
+    pin_capture(&driver, &store, &state, &listener, "verified").unwrap();
+    let killed = state.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, mut commands) = accept_console(&listener);
+        stream.write_all(b"OK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+        stream.write_all(b"pixel9\nOK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "kill");
+        killed.lock().unwrap().devices.retain(|d| d.serial == other);
+        stream.write_all(b"OK\n").unwrap();
+    });
+    let stopped = driver.teardown(&teardown_request(&serial)).unwrap();
+    server.join().unwrap();
+    assert_eq!(stopped.observation, Observation::AllEffectsCleared);
+    assert_eq!(state.lock().unwrap().devices[0].serial, other);
+}
+
+#[test]
+fn quick_boot_save_reply_cannot_grant_ownership_of_a_replacement() {
+    for (reply, replaced) in [("KO: refused\n", true), ("OK\n", true), ("OK\n", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (driver, state, store) = fixture(tmp.path());
+        let (listener, selector) = bind_pixel(&state);
+        let mut request = capture_request(Some("reserved"));
+        request.selector = selector;
+        let tag = tmp.path().join("avds/pixel9.avd/snapshots/reserved");
+        let snap = tag.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, mut commands) = accept_console(&listener);
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+            stream.write_all(b"pixel9\nOK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd snapshot list");
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(
+                commands.next().unwrap().unwrap(),
+                "avd snapshot save reserved"
+            );
+            fs::remove_dir(&snap).unwrap();
+            if replaced {
+                fs::create_dir(&snap).unwrap();
+                fs::write(snap.join("ram.bin"), b"foreign").unwrap();
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            assert!(
+                commands.next().is_none(),
+                "no pause or delete after ownership loss"
+            );
+        });
+        let error = driver.capture(&store, &request).unwrap_err();
+        server.join().unwrap();
+        assert!(error.ownership_unconfirmed && error.requires_reconciliation());
+        if replaced {
+            assert_eq!(fs::read(tag.join("ram.bin")).unwrap(), b"foreign");
+        } else {
+            assert!(!tag.exists());
+        }
+    }
+}
+
+#[test]
+fn quick_boot_accepts_sixteen_tags_and_rolls_back_only_the_seventeenth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
+    let snapshots = tmp.path().join("avds/pixel9.avd/snapshots");
+    let sdk = tmp.path().join("sdk").join(IMAGE_DIR);
+    let mut saved = Vec::new();
+    for i in 1..=17 {
+        let tag = format!("snap{i}");
+        let dir = snapshots.join(&tag);
+        fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("data.img");
+        fs::write(&disk, tag.as_bytes()).unwrap();
+        let mut pb = snapshot_metadata(&sdk, &disk);
+        if i > 1 {
+            let parent = format!("snap{}", i - 1);
+            pb.extend([106, parent.len() as u8]);
+            pb.extend(parent.as_bytes());
+        }
+        fs::write(dir.join("snapshot.pb"), &pb).unwrap();
+        fs::write(dir.join("ram.bin"), tag.as_bytes()).unwrap();
+        if i <= 16 {
+            saved.push((dir.clone(), tag.clone(), pb));
+        }
+        if i == 16 {
+            let cap = pin_capture(&driver, &store, &state, &listener, &tag).unwrap();
+            let mut req = restore_request(cap.snapshot_digest);
+            req.selector = selector.clone();
+            let server = quick_boot_console(listener.try_clone().unwrap(), "snap16", || "pixel9");
+            driver.restore(&store, &req).unwrap();
+            server.join().unwrap();
+        } else if i == 17 {
+            let error = pin_capture(&driver, &store, &state, &listener, &tag).unwrap_err();
+            assert_eq!(error.code, DriverErrorCode::CapabilityUnsupported);
+            assert!(!error.requires_reconciliation());
+            assert!(!dir.exists());
+        }
+    }
+    for (dir, tag, metadata) in saved {
+        assert_eq!(fs::read(dir.join("ram.bin")).unwrap(), tag.as_bytes());
+        assert_eq!(fs::read(dir.join("data.img")).unwrap(), tag.as_bytes());
+        assert_eq!(fs::read(dir.join("snapshot.pb")).unwrap(), metadata);
+    }
+    assert_eq!(
+        state.lock().unwrap().snapshots,
+        BTreeSet::from(["snap16".to_owned()])
+    );
 }
