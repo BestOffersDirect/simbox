@@ -19,6 +19,13 @@ use std::{
 const MAX_OUTPUT: usize = 64 * 1024;
 const LIMIT: Duration = Duration::from_secs(30);
 
+pub(crate) fn check_cancelled() -> Result<()> {
+    if simbox_world::cancellation::is_cancelled() {
+        return Err(Error::Command("request cancelled".into()));
+    }
+    Ok(())
+}
+
 fn program(args: &[String], cwd: &Path) -> Result<PathBuf> {
     let name = args
         .first()
@@ -132,6 +139,7 @@ fn execute(
             .stdin(File::open(input)?)
             .stdout(Stdio::piped());
     }
+    check_cancelled()?;
     let start = Instant::now();
     let mut group = Group(
         cmd.spawn()
@@ -142,6 +150,8 @@ fn execute(
     }
     let mut output = Vec::new();
     loop {
+        // Early return drops Group, killing the entire group and reaping the child.
+        check_cancelled()?;
         let status = group.0.try_wait()?;
         if let Some(out) = &mut group.0.stdout {
             drain(out, &mut output)?;
