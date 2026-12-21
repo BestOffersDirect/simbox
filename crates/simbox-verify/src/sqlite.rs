@@ -1,4 +1,7 @@
 //! A streaming merge join. SQLite sorts the keys; only two rows are held in Rust.
+mod ddl;
+mod objects;
+
 use crate::{
     Result,
     diff::Difference,
@@ -131,6 +134,8 @@ fn cell(v: ValueRef<'_>) -> Result<Value> {
 
 #[derive(Debug, Serialize, PartialEq)]
 struct Column {
+    ordinal: i32,
+    collation: Option<String>,
     name: String,
     datatype: String,
     required: bool,
@@ -139,13 +144,23 @@ struct Column {
     hidden: i32,
 }
 
-fn columns(c: &Connection, table: &str) -> Result<Vec<Column>> {
+fn columns(c: &Connection, table: &str, mode: Mode) -> Result<Vec<Column>> {
     Ok(c.prepare(
-        "SELECT name,type,\"notnull\",dflt_value,pk,hidden FROM pragma_table_xinfo(?) ORDER BY cid",
+        "SELECT name,type,\"notnull\",dflt_value,pk,hidden,cid FROM pragma_table_xinfo(?) ORDER BY cid",
     )?
     .query_map([table], |r| {
+        let name: String = r.get(0)?;
+        let collation = if mode == Mode::Exact {
+            c.column_metadata(Some("main"), table, name.as_str())?.1
+                .map(|s| s.to_str().map(str::to_ascii_uppercase))
+                .transpose()?
+        } else {
+            None
+        };
         Ok(Column {
-            name: r.get(0)?,
+            ordinal: r.get(6)?,
+            collation,
+            name,
             datatype: r.get::<_, String>(1)?.to_ascii_uppercase(),
             required: r.get(2)?,
             default: r.get(3)?,
@@ -252,7 +267,7 @@ fn table_diff(
         d.table = Some(table.into());
         d
     };
-    let (left, right) = (columns(a, table)?, columns(b, table)?);
+    let (left, right) = (columns(a, table, mode)?, columns(b, table, mode)?);
     if left.is_empty() {
         return Err(invalid(format!("missing baseline table {table}")));
     }
@@ -374,6 +389,7 @@ const MAX_CONSTRAINT_ENTRIES: usize = 16_384;
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct ForeignKey {
+    timing: ddl::Timing,
     table: String,
     columns: Vec<(String, Option<String>)>,
     on_update: String,
@@ -381,7 +397,12 @@ struct ForeignKey {
     r#match: String,
 }
 
-fn foreign_keys(c: &Connection, table: &str, budget: usize) -> Result<Vec<ForeignKey>> {
+fn foreign_keys(
+    c: &Connection,
+    table: &str,
+    budget: usize,
+    mut timing: Vec<ddl::Timing>,
+) -> Result<Vec<ForeignKey>> {
     // SQLite assigns ids by declaration order. Use them only to group the
     // ordered column pairs, then sort whole constraints, preserving duplicates.
     let mut stmt = c.prepare(
@@ -398,6 +419,11 @@ fn foreign_keys(c: &Connection, table: &str, budget: usize) -> Result<Vec<Foreig
         let key = match groups.entry(row.get::<_, i64>(0)?) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(ForeignKey {
+                // Bundled SQLite prepends each declaration to its FK list.
+                // PRAGMA id order therefore consumes DDL timing from the end.
+                timing: timing
+                    .pop()
+                    .ok_or_else(|| invalid("missing foreign key timing"))?,
                 table: row.get(1)?,
                 columns: Vec::new(),
                 on_update: row.get(4)?,
@@ -407,6 +433,9 @@ fn foreign_keys(c: &Connection, table: &str, budget: usize) -> Result<Vec<Foreig
         };
         // An omitted parent column list refers to its primary key.
         key.columns.push((row.get(2)?, row.get(3)?));
+    }
+    if !timing.is_empty() {
+        return Err(invalid("unmatched foreign key timing"));
     }
     let mut keys: Vec<_> = groups.into_values().collect();
     keys.sort_unstable();
@@ -419,7 +448,7 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
     let mut result = Vec::new();
     for sql in [
         "SELECT wr,strict FROM pragma_table_list WHERE schema='main' AND name=?",
-        "SELECT i.name,i.\"unique\",i.origin,i.partial,x.seqno,x.name,x.desc,x.coll FROM pragma_index_list(?) i JOIN pragma_index_xinfo(i.name) x WHERE x.key=1 ORDER BY i.name,x.seqno",
+        "SELECT i.name,i.\"unique\",i.origin,i.partial,x.seqno,x.name,x.desc,upper(x.coll) FROM pragma_index_list(?) i JOIN pragma_index_xinfo(i.name) x WHERE x.key=1 ORDER BY i.name,x.seqno",
     ] {
         let mut s = c.prepare(sql)?;
         let mut rows = s.query([table])?;
@@ -433,7 +462,12 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
             result.push(Value::Array(fields));
         }
     }
-    for key in foreign_keys(c, table, MAX_CONSTRAINT_ENTRIES - result.len())? {
+    let (checks, timing) = objects::table_constraints(c, table)?;
+    if result.len() + checks.len() > MAX_CONSTRAINT_ENTRIES {
+        return Err(invalid("too many index or constraint entries"));
+    }
+    result.extend(checks.into_iter().map(|hash| json!({"check_sha256": hash})));
+    for key in foreign_keys(c, table, MAX_CONSTRAINT_ENTRIES - result.len(), timing)? {
         result.push(serde_json::to_value(key)?);
     }
     Ok(Value::Array(result))
@@ -441,6 +475,11 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
 
 pub(crate) fn compare(name: &str, left: &Path, right: &Path) -> Result<Option<Difference>> {
     let (a, b) = (open(left)?, open(right)?);
+    // Reading the schema and pragma_table_list can resolve and cache view
+    // columns. Apply the comparison limit before either connection does so.
+    for db in [&a, &b] {
+        db.conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 100)?;
+    }
     let (x, y) = (tables(&a.conn)?, tables(&b.conn)?);
     // Prefer missing or changed application rows over sequence metadata.
     let sequence = x
@@ -472,6 +511,9 @@ pub(crate) fn compare(name: &str, left: &Path, right: &Path) -> Result<Option<Di
             d.table = Some(table.clone());
             return Ok(Some(d));
         }
+    }
+    if let Some(d) = objects::compare(name, &a.conn, &b.conn)? {
+        return Ok(Some(d));
     }
     let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
     let (before, after) = (version(&a.conn)?, version(&b.conn)?);
