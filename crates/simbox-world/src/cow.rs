@@ -19,8 +19,12 @@ use simbox_kernel::Sha256Digest;
 
 use crate::{invalid, open_files::OpenFiles};
 
+#[cfg(target_os = "linux")]
+mod mount;
+#[cfg(target_os = "linux")]
+pub(crate) use mount::mount_id;
 mod recovery;
-pub(crate) use recovery::recover;
+pub(crate) use recovery::{StageName, recover};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 const READ: OFlags = OFlags::RDONLY
@@ -124,7 +128,12 @@ impl std::error::Error for DurabilityUnconfirmed {
 }
 
 /// A directory was installed and its rollback could not be confirmed.
-/// Check the destination before retrying. It may contain a partial tree.
+/// `destination` is the requested label, even if rollback moved the directory.
+/// For a coordinated fork, retry [`crate::multi::MultiWorld::fork`] with a
+/// fresh deadline. Under the writer lock it reclaims inode-claimed scratch
+/// before publishing. If retraction itself failed, the label may still exist.
+/// Recovery never removes published labels. Do not delete one by name.
+/// For other tree clones, inspect the destination for a partial tree.
 #[derive(Debug)]
 pub struct RollbackUnconfirmed {
     pub destination: OsString,
@@ -229,9 +238,17 @@ pub(crate) fn subdir(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(fs::openat(dir, name, DIR, Mode::empty())?.into())
 }
 
+// Once a tree root is pinned, check every edge, including components reopened
+// during copy or recovery. This keeps every descendant on the root's mount.
+pub(crate) fn tree_subdir(parent: &File, name: &OsStr) -> io::Result<File> {
+    let child = subdir(parent, name)?;
+    same_mount(parent, &child)?;
+    Ok(child)
+}
+
 pub(crate) fn mkdir(dir: &File, name: &OsStr) -> io::Result<File> {
     fs::mkdirat(dir, name, Mode::RWXU)?;
-    subdir(dir, name).inspect_err(|_| {
+    tree_subdir(dir, name).inspect_err(|_| {
         let _ = fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
     })
 }
@@ -306,12 +323,40 @@ pub(crate) fn ensure_owned(parent: &File, name: &OsStr, file: &File) -> io::Resu
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn check_entry_mount(parent: &File, name: &OsStr) -> io::Result<()> {
+    if mount_id(parent, name)? != mount_id(parent, OsStr::new(""))? {
+        return Err(invalid("refusing to cross a mount boundary"));
+    }
+    Ok(())
+}
+
+pub(crate) fn same_mount(parent: &File, child: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let same = mount_id(parent, OsStr::new(""))? == mount_id(child, OsStr::new(""))?;
+    #[cfg(not(target_os = "linux"))]
+    let same = fs::fstat(parent)?.st_dev == fs::fstat(child)?.st_dev;
+    // Compare Darwin's full filesystem IDs on the pinned descriptors. Never
+    // fall back to the device number alone if either query fails.
+    #[cfg(target_os = "macos")]
+    let same = same && fs::fstatfs(parent)?.f_fsid == fs::fstatfs(child)?.f_fsid;
+    if !same {
+        return Err(invalid("refusing to cross a mount boundary"));
+    }
+    Ok(())
+}
+
+type CheckDeadline<'a> = &'a dyn Fn() -> io::Result<()>;
+const NO_DEADLINE: CheckDeadline<'static> = &|| Ok(());
+
 // A writable fork can outgrow the capture limits. Stream files in small batches,
 // rescanning after mutations since directory offsets can change on deletion.
-fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
+fn drain_files(dir: &File, check_deadline: CheckDeadline<'_>) -> io::Result<Option<OsString>> {
     loop {
+        check_deadline()?;
         let mut removed = 0;
         for entry in fs::Dir::read_from(dir)? {
+            check_deadline()?;
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if matches!(name, b"." | b"..") {
@@ -333,6 +378,48 @@ fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
     }
 }
 
+// Reopen an unreadable directory without ever following a user-controlled
+// symlink. The caller holds the private parent's writer fence during recovery.
+pub(crate) fn restore_access(
+    parent: &File,
+    name: &OsStr,
+    before: &fs::Stat,
+    mode: Mode,
+) -> io::Result<File> {
+    if FileType::from_raw_mode(before.st_mode) != FileType::Directory {
+        return Err(invalid("expected an inaccessible directory"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // O_PATH pins even a write-only directory. Follow only the kernel's
+        // link to that descriptor, never a link in the application tree.
+        use std::os::fd::AsRawFd;
+        let pinned = search(parent, name)?;
+        check_identity(&pinned, before)?;
+        same_mount(parent, &pinned)?;
+        let fds = crate::open_files::proc_fds()?;
+        fs::chmodat(&fds, pinned.as_raw_fd().to_string(), mode, AtFlags::empty())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    fs::chmodat(parent, name, mode, AtFlags::SYMLINK_NOFOLLOW)?;
+    checked_subdir(parent, name, before)
+}
+
+pub(crate) fn checked_subdir(parent: &File, name: &OsStr, before: &fs::Stat) -> io::Result<File> {
+    let child = tree_subdir(parent, name)?;
+    check_identity(&child, before)?;
+    ensure_owned(parent, name, &child)?;
+    Ok(child)
+}
+
+fn check_identity(child: &File, before: &fs::Stat) -> io::Result<()> {
+    let opened = fs::fstat(child)?;
+    if opened.st_dev != before.st_dev || opened.st_ino != before.st_ino {
+        return Err(invalid("directory replaced during open"));
+    }
+    Ok(())
+}
+
 fn cleanup_child(
     parent: &File,
     name: &OsStr,
@@ -348,49 +435,28 @@ fn cleanup_child(
             "refusing to clean a replaced directory or another filesystem",
         ));
     }
+    #[cfg(target_os = "linux")]
+    check_entry_mount(parent, name)?;
     let child = match subdir(parent, name) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            // O_PATH pins the directory without requiring read access. Only
-            // follow the kernel's link to our held descriptor, never a link
-            // in the application tree.
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::fd::AsRawFd;
-                let pinned: File =
-                    fs::openat(parent, name, DIR | OFlags::PATH, Mode::empty())?.into();
-                let meta = pinned.metadata()?;
-                if meta.dev() != device || meta.ino() != before.st_ino as u64 {
-                    return Err(invalid("cleanup directory replaced"));
-                }
-                let fds = crate::open_files::proc_fds()?;
-                fs::chmodat(
-                    &fds,
-                    pinned.as_raw_fd().to_string(),
-                    Mode::RWXU,
-                    AtFlags::empty(),
-                )?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            fs::chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
-            subdir(parent, name)?
+            restore_access(parent, name, &before, Mode::RWXU)?
         }
         result => result?,
     };
-    let meta = child.metadata()?;
-    if meta.dev() != device || meta.ino() != before.st_ino as u64 {
-        return Err(invalid("cleanup directory replaced"));
-    }
+    check_identity(&child, &before)?;
+    same_mount(parent, &child)?;
     child.set_permissions(Permissions::from_mode(0o700))?;
     Ok(child)
 }
 
-fn remove_contents(root: &File) -> io::Result<()> {
+fn remove_contents(root: &File, check_deadline: CheckDeadline<'_>) -> io::Result<()> {
     let device = root.metadata()?.dev();
     let mut dir = root.try_clone()?;
     let mut ancestors = Vec::new();
     dir.set_permissions(Permissions::from_mode(0o700))?;
     loop {
-        if let Some(name) = drain_files(&dir)? {
+        if let Some(name) = drain_files(&dir, check_deadline)? {
+            check_deadline()?;
             let child = cleanup_child(&dir, &name, device, None)?;
             ancestors.push((dir.metadata()?.ino(), name));
             dir = child;
@@ -401,11 +467,13 @@ fn remove_contents(root: &File) -> io::Result<()> {
         };
         // Avoid holding a descriptor per level. Check both sides of the link
         // before using a reopened parent, in case the child was moved.
+        check_deadline()?;
         let parent = subdir(&dir, OsStr::new(".."))?;
         let meta = parent.metadata()?;
         if meta.dev() != device || meta.ino() != inode {
             return Err(invalid("cleanup parent replaced"));
         }
+        same_mount(&dir, &parent)?;
         ensure_owned(&parent, &name, &dir)?;
         fs::unlinkat(&parent, &name, AtFlags::REMOVEDIR)?;
         dir = parent;
@@ -419,9 +487,13 @@ pub(crate) struct Stage {
     remove: bool,
 }
 
-enum Publication {
+enum Publication<'a> {
     Snapshot,
     Tree,
+    CoordinatedFork {
+        claim: OsString,
+        check_deadline: CheckDeadline<'a>,
+    },
 }
 
 impl Stage {
@@ -430,6 +502,10 @@ impl Stage {
     }
 
     fn create(parent: &File, name: OsString) -> io::Result<Self> {
+        // Drop needs both named and descriptor mount IDs. Probe both before
+        // allocating scratch, including for standalone clones without recovery.
+        #[cfg(target_os = "linux")]
+        check_entry_mount(parent, OsStr::new("."))?;
         let parent = parent.try_clone()?;
         let dir = mkdir(&parent, &name)?;
         Ok(Self {
@@ -438,6 +514,14 @@ impl Stage {
             dir,
             remove: true,
         })
+    }
+
+    // Coordinated cuts and forks reclaim scratch under the writer fence
+    // and deadline. Drop must never walk either tree.
+    pub(crate) fn coordinated(parent: &File) -> io::Result<Self> {
+        let mut stage = Self::claimed(parent)?;
+        stage.remove = false;
+        Ok(stage)
     }
 
     fn rename(&mut self, name: &OsStr) -> io::Result<()> {
@@ -449,21 +533,66 @@ impl Stage {
         Ok(())
     }
 
-    fn rollback(&mut self, error: io::Error) -> io::Result<()> {
-        match self.cleanup() {
+    fn rollback(
+        &mut self,
+        error: io::Error,
+        claim: Option<&OsStr>,
+        check_deadline: CheckDeadline<'_>,
+    ) -> io::Result<()> {
+        let destination = self.name.clone();
+        // Retract a coordinated fork under the writer lock even if the
+        // publication sync exhausted the deadline. Never start deleting at
+        // the public label or overwrite a replacement at either name.
+        let retract = match claim {
+            Some(name) => self.rename(name).and_then(|()| {
+                check_deadline()?;
+                self.parent.sync_all()
+            }),
+            None => Ok(()),
+        };
+        match retract.and_then(|()| self.cleanup_checked(check_deadline)) {
             Ok(()) => Err(error),
             Err(rollback) => Err(io::Error::other(RollbackUnconfirmed {
-                destination: self.name.clone(),
+                destination,
                 sync: error,
                 rollback,
             })),
         }
     }
 
+    // macOS 15 can require write access even within one parent. Deny both
+    // listing and traversal while granting that right on the pinned stage.
+    #[cfg(any(target_os = "macos", test))]
+    fn rename_write_only<E: From<io::Error>>(
+        &mut self,
+        name: &OsStr,
+        denied: io::Error,
+        verify: impl FnOnce(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mode = self.dir.metadata()?.permissions();
+        if mode.mode() & 0o200 != 0 {
+            return Err(denied.into());
+        }
+        let deferred = !self.remove;
+        ensure_owned(&self.parent, &self.name, &self.dir)?;
+        self.dir.set_permissions(Permissions::from_mode(0o200))?;
+        verify(&self.dir)?;
+        self.rename(name)?;
+        if let Err(e) = self.dir.set_permissions(mode) {
+            // A coordinated generation is committed by rename. Recovery
+            // will verify it and restore the seal under the writer lock.
+            if deferred {
+                return Err(unconfirmed(e).into());
+            }
+            return self.rollback(e, None, NO_DEADLINE).map_err(E::from);
+        }
+        Ok(())
+    }
+
     fn install<E: From<io::Error>>(
         &mut self,
         name: &OsStr,
-        publication: Publication,
+        publication: Publication<'_>,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
         verify: impl Fn(&File) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -473,20 +602,7 @@ impl Stage {
             Ok(()) => Ok(()),
             #[cfg(target_os = "macos")]
             Err(e) if e.raw_os_error() == Some(nix::libc::EACCES) => {
-                // macOS 15 can require write access to the directory being
-                // renamed, even within one parent. Deny both listing and
-                // traversal while granting that right on the pinned stage.
-                let mode = self.dir.metadata()?.permissions();
-                if mode.mode() & 0o200 != 0 {
-                    return Err(e.into());
-                }
-                ensure_owned(&self.parent, &self.name, &self.dir)?;
-                self.dir.set_permissions(Permissions::from_mode(0o200))?;
-                verify(&self.dir)?;
-                self.rename(name)?;
-                if let Err(e) = self.dir.set_permissions(mode) {
-                    return self.rollback(e).map_err(E::from);
-                }
+                self.rename_write_only(name, e, verify)?;
                 self.dir.sync_all()
             }
             Err(e) => return Err(e.into()),
@@ -497,7 +613,13 @@ impl Stage {
             // retract it, even if syncing the seal or parent failed.
             Err(e) => match publication {
                 Publication::Snapshot => Err(unconfirmed(e).into()),
-                Publication::Tree => self.rollback(e).map_err(E::from),
+                Publication::Tree => self.rollback(e, None, NO_DEADLINE).map_err(E::from),
+                Publication::CoordinatedFork {
+                    claim,
+                    check_deadline,
+                } => self
+                    .rollback(e, Some(&claim), check_deadline)
+                    .map_err(E::from),
             },
         }
     }
@@ -507,7 +629,16 @@ impl Stage {
         name: &OsStr,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.install(name, Publication::Snapshot, sync_parent, |_| Ok(()))
+        self.publish_snapshot_checked(name, sync_parent, |_| Ok(()))
+    }
+
+    pub(crate) fn publish_snapshot_checked(
+        &mut self,
+        name: &OsStr,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+        verify: impl Fn(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.install(name, Publication::Snapshot, sync_parent, verify)
     }
 
     pub fn publish(&mut self, name: &OsStr) -> io::Result<()> {
@@ -523,13 +654,53 @@ impl Stage {
         self.install(name, Publication::Tree, File::sync_all, verify)
     }
 
+    pub(crate) fn publish_coordinated_fork(
+        &mut self,
+        name: &OsStr,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+        verify: impl Fn(&File) -> io::Result<()>,
+        check_deadline: CheckDeadline<'_>,
+    ) -> io::Result<()> {
+        let publication = Publication::CoordinatedFork {
+            claim: self.name.clone(),
+            check_deadline,
+        };
+        self.install(name, publication, sync_parent, verify)
+    }
+
     pub fn cleanup(&mut self) -> io::Result<()> {
+        self.cleanup_checked(NO_DEADLINE)
+    }
+
+    fn cleanup_checked(&mut self, check_deadline: CheckDeadline<'_>) -> io::Result<()> {
+        check_deadline()?;
         ensure_owned(&self.parent, &self.name, &self.dir)?;
-        remove_contents(&self.dir)?;
+        self.remove_owned(check_deadline)?;
+        self.remove = false;
+        check_deadline()?;
+        self.parent.sync_all()
+    }
+
+    pub(crate) fn cleanup_published(&self) -> io::Result<()> {
+        // Only absence of the original label is idempotent. Never swallow
+        // NotFound from a traversal interrupted by another mutation.
+        match ensure_owned(&self.parent, &self.name, &self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(()) => self.remove_owned(NO_DEADLINE)?,
+        }
+        self.parent.sync_all()
+    }
+
+    fn remove_owned(&self, check_deadline: CheckDeadline<'_>) -> io::Result<()> {
+        same_mount(&self.parent, &self.dir)?;
+        #[cfg(target_os = "linux")]
+        check_entry_mount(&self.parent, &self.name)?;
+        remove_contents(&self.dir, check_deadline)?;
+        check_deadline()?;
         ensure_owned(&self.parent, &self.name, &self.dir)?;
         fs::unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR)?;
-        self.remove = false;
-        self.parent.sync_all()
+        Ok(())
     }
 }
 
@@ -719,7 +890,7 @@ pub(crate) fn descend(root: &File, relative: &Path) -> io::Result<File> {
         let Component::Normal(name) = part else {
             return Err(invalid("expected a relative path"));
         };
-        dir = subdir(&dir, name)?;
+        dir = tree_subdir(&dir, name)?;
     }
     Ok(dir)
 }
@@ -731,7 +902,7 @@ pub(crate) fn sync_tree(root: &File) -> io::Result<()> {
     fn sync_dir(dir: &File) -> io::Result<()> {
         for name in names(dir)? {
             if kind(dir, &name)? == FileType::Directory {
-                let child = subdir(dir, &name)?;
+                let child = tree_subdir(dir, &name)?;
                 sync_dir(&child)?;
             }
         }
@@ -792,7 +963,7 @@ fn clone_children(
             .ok_or_else(|| invalid("tree exceeds entry limit"))?;
         match kind(src, &name)? {
             FileType::Directory => {
-                let dir = subdir(src, &name)?;
+                let dir = tree_subdir(src, &name)?;
                 let child = mkdir(out, &name)?;
                 clone_children(&dir, &child, depth + 1, budget, protected, mode)?;
                 set_mode(&child, dir.metadata()?.mode())?;
@@ -811,6 +982,75 @@ fn clone_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn tree_subdir_rejects_a_different_filesystem() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = File::open(tmp.path())?;
+        std::fs::create_dir(tmp.path().join("child"))?;
+        let child = tree_subdir(&parent, "child".as_ref())?;
+        ensure_owned(&parent, "child".as_ref(), &child)?;
+
+        // procfs on Linux and devfs on Darwin are real unprivileged boundaries.
+        let root = File::open("/")?;
+        #[cfg(target_os = "linux")]
+        let name = OsStr::new("proc");
+        #[cfg(target_os = "macos")]
+        let name = OsStr::new("dev");
+        let mounted = subdir(&root, name)?;
+        assert_ne!(root.metadata()?.dev(), mounted.metadata()?.dev());
+        assert_eq!(
+            tree_subdir(&root, name).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unshared_files_restore_access_only_to_the_workers_pinned_directory() -> io::Result<()> {
+        use nix::sched::{CloneFlags, unshare};
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir()?;
+        let parent = File::open(tmp.path())?;
+        let name = OsStr::new("stage");
+        let stage = mkdir(&parent, name)?;
+        set_mode(&stage, 0o200)?;
+        let before = fs::fstat(&stage)?;
+        let unrelated = create_file(&parent, "unrelated".as_ref())?;
+        set_mode(&unrelated, 0o600)?;
+        let slot = unrelated.as_raw_fd();
+
+        let restored = std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> io::Result<()> {
+                    unshare(CloneFlags::CLONE_FILES)?;
+                    // Free only the worker's copy. Fill lower gaps left by parallel
+                    // tests so the next open in restore_access must reuse this slot.
+                    nix::unistd::close(slot)?;
+                    let mut lower = Vec::new();
+                    loop {
+                        let probe = parent.try_clone()?;
+                        if probe.as_raw_fd() == slot {
+                            break;
+                        }
+                        assert!(probe.as_raw_fd() < slot);
+                        lower.push(probe);
+                    }
+                    restore_access(&parent, name, &before, Mode::RWXU)?;
+                    Ok(())
+                })
+                .join()
+                .unwrap()
+        });
+
+        assert_eq!(unrelated.metadata()?.mode() & 0o777, 0o600);
+        restored?;
+        assert_eq!(stage.metadata()?.mode() & 0o777, 0o700);
+        Ok(())
+    }
 
     #[test]
     fn publishes_writable_and_sealed_directories_without_clobbering() {
@@ -834,6 +1074,44 @@ mod tests {
             ensure_owned(&parent, name, &installed).unwrap();
             stage.cleanup().unwrap();
         }
+    }
+
+    #[test]
+    fn write_only_retry_checks_the_fence_before_renaming() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = directory(tmp.path(), false)?;
+        let mut stage = Stage::coordinated(&parent)?;
+        set_mode(&stage.dir, 0o500)?;
+        let result = stage.rename_write_only::<io::Error>(
+            OsStr::new("generation"),
+            io::ErrorKind::PermissionDenied.into(),
+            |dir| {
+                assert_eq!(dir.metadata()?.mode() & 0o7777, 0o200);
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!tmp.path().join("generation").exists());
+        stage.cleanup()
+    }
+
+    #[test]
+    fn write_only_rename_fallback_restores_the_coordinated_seal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = directory(tmp.path(), false).unwrap();
+        let mut stage = Stage::coordinated(&parent).unwrap();
+        set_mode(&stage.dir, 0o500).unwrap();
+        let name = OsStr::new("generation");
+        stage
+            .rename_write_only::<io::Error>(
+                name,
+                io::ErrorKind::PermissionDenied.into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        ensure_owned(&parent, name, &stage.dir).unwrap();
+        assert_eq!(stage.dir.metadata().unwrap().mode() & 0o7777, 0o500);
+        stage.cleanup().unwrap();
     }
 
     #[test]
