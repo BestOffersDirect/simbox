@@ -1,5 +1,5 @@
 #![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -14,6 +14,7 @@ pub mod fault_proxy;
 mod faults;
 mod manifest;
 mod open_files;
+pub mod qemu_rr;
 pub mod world;
 
 pub use clock::VirtualClock;

@@ -460,13 +460,15 @@ impl Stage {
         }
     }
 
-    fn install(
+    fn install<E: From<io::Error>>(
         &mut self,
         name: &OsStr,
         publication: Publication,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
-    ) -> io::Result<()> {
+        verify: impl Fn(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
         self.dir.sync_all()?;
+        verify(&self.dir)?;
         let sync = match self.rename(name) {
             Ok(()) => Ok(()),
             #[cfg(target_os = "macos")]
@@ -476,25 +478,26 @@ impl Stage {
                 // traversal while granting that right on the pinned stage.
                 let mode = self.dir.metadata()?.permissions();
                 if mode.mode() & 0o200 != 0 {
-                    return Err(e);
+                    return Err(e.into());
                 }
                 ensure_owned(&self.parent, &self.name, &self.dir)?;
                 self.dir.set_permissions(Permissions::from_mode(0o200))?;
+                verify(&self.dir)?;
                 self.rename(name)?;
                 if let Err(e) = self.dir.set_permissions(mode) {
-                    return self.rollback(e);
+                    return self.rollback(e).map_err(E::from);
                 }
                 self.dir.sync_all()
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         match sync.and_then(|()| sync_parent(&self.parent)) {
             Ok(()) => Ok(()),
             // Another reader can already hold the sealed snapshot. Never
             // retract it, even if syncing the seal or parent failed.
             Err(e) => match publication {
-                Publication::Snapshot => Err(unconfirmed(e)),
-                Publication::Tree => self.rollback(e),
+                Publication::Snapshot => Err(unconfirmed(e).into()),
+                Publication::Tree => self.rollback(e).map_err(E::from),
             },
         }
     }
@@ -504,11 +507,20 @@ impl Stage {
         name: &OsStr,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.install(name, Publication::Snapshot, sync_parent)
+        self.install(name, Publication::Snapshot, sync_parent, |_| Ok(()))
     }
 
     pub fn publish(&mut self, name: &OsStr) -> io::Result<()> {
-        self.install(name, Publication::Tree, File::sync_all)
+        self.publish_checked(name, |_| Ok(()))
+    }
+
+    /// Recheck staged inputs after the directory sync, just before each rename.
+    pub fn publish_checked<E: From<io::Error>>(
+        &mut self,
+        name: &OsStr,
+        verify: impl Fn(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.install(name, Publication::Tree, File::sync_all, verify)
     }
 
     pub fn cleanup(&mut self) -> io::Result<()> {
@@ -557,19 +569,34 @@ pub(crate) fn clone_into(
     name: &OsStr,
     mode: CopyMode,
 ) -> io::Result<(File, CloneMethod)> {
+    clone_into_with(src, dest, name, mode == CopyMode::Auto, |src, out, size| {
+        copy_bytes_known(src, size, out)
+    })
+}
+
+pub(crate) fn clone_into_with(
+    src: &File,
+    dest: &File,
+    name: &OsStr,
+    accelerate: bool,
+    copy: impl FnOnce(&File, &mut File, u64) -> io::Result<()>,
+) -> io::Result<(File, CloneMethod)> {
     #[cfg(target_os = "macos")]
-    if mode == CopyMode::Auto
-        && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok()
-    {
+    if accelerate && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok() {
         return Ok((regular(dest, name)?, CloneMethod::Reflink));
     }
-    let out = create_file(dest, name)?;
+    let mut out = create_file(dest, name)?;
     #[cfg(target_os = "linux")]
-    if mode == CopyMode::Auto && fs::ioctl_ficlone(&out, src).is_ok() {
+    if accelerate && fs::ioctl_ficlone(&out, src).is_ok() {
         return Ok((out, CloneMethod::Reflink));
     }
+    let size = src.metadata()?.len();
+    ensure_space(dest, size)?;
     out.set_len(0)?;
-    copy_bytes(src, dest, &out)?;
+    copy(src, &mut out, size)?;
+    if src.metadata()?.len() != size {
+        return Err(invalid("source changed while copying"));
+    }
     Ok((out, CloneMethod::Copy))
 }
 
@@ -584,12 +611,22 @@ fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 // A File-to-File io::copy can use copy_file_range, which can itself
 // reflink. Explicit reads and writes exercise the full allocation path.
-pub(crate) fn copy_bytes(src: &File, dest: &File, mut out: impl Write) -> io::Result<()> {
-    let size = src.metadata()?.len();
+fn ensure_space(dest: &File, size: u64) -> io::Result<()> {
     let space = fs::fstatvfs(dest)?;
     if size > space.f_bavail.saturating_mul(space.f_frsize) {
         return Err(io::ErrorKind::StorageFull.into());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn copy_bytes(src: &File, dest: &File, out: impl Write) -> io::Result<()> {
+    let size = src.metadata()?.len();
+    ensure_space(dest, size)?;
+    copy_bytes_known(src, size, out)
+}
+
+pub(crate) fn copy_bytes_known(src: &File, size: u64, mut out: impl Write) -> io::Result<()> {
     let mut reader = src.take(size);
     let mut buf = [0; 64 * 1024];
     while reader.limit() > 0 {
@@ -824,10 +861,15 @@ mod tests {
         set_mode(&entry, 0o400).unwrap();
         set_mode(&stage.dir, 0o500).unwrap();
         let error = stage
-            .install(name, Publication::Tree, |_| {
-                assert!(tmp.path().join(name).exists());
-                Err(io::ErrorKind::StorageFull.into())
-            })
+            .install(
+                name,
+                Publication::Tree,
+                |_| {
+                    assert!(tmp.path().join(name).exists());
+                    Err(io::ErrorKind::StorageFull.into())
+                },
+                |_| Ok::<_, io::Error>(()),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(names(&parent).unwrap().is_empty());
@@ -840,11 +882,16 @@ mod tests {
         let mut stage = Stage::new(&parent).unwrap();
         let name = OsStr::new("fork");
         let error = stage
-            .install(name, Publication::Tree, |dir| {
-                fs::renameat(dir, name, dir, "moved")?;
-                mkdir(dir, name)?;
-                Err(io::ErrorKind::StorageFull.into())
-            })
+            .install(
+                name,
+                Publication::Tree,
+                |dir| {
+                    fs::renameat(dir, name, dir, "moved")?;
+                    mkdir(dir, name)?;
+                    Err(io::ErrorKind::StorageFull.into())
+                },
+                |_| Ok::<_, io::Error>(()),
+            )
             .unwrap_err();
         let failure = error
             .get_ref()
