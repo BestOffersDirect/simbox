@@ -880,6 +880,31 @@ fn check_bind_mounts(base: &Path) {
     );
     assert_eq!(next.manifest.generation, Gen::new(2));
 
+    // Binding an ancestor of the store and enrolling a live fork through that
+    // alias must be rejected before pausing participants.
+    let alias = base.join("alias");
+    fs::create_dir(&alias).unwrap();
+    bind(&base.join("home"), &alias);
+    let aliased_fork = alias.join("expenses/forks/work/client");
+    struct PauseRecorder<'a>(&'a Cell<bool>);
+    impl Driver for PauseRecorder<'_> {
+        fn pause(&self, _: &File, _: Instant) -> io::Result<Option<Box<dyn Pause + '_>>> {
+            self.0.set(true);
+            Ok(None)
+        }
+    }
+    let paused = Cell::new(false);
+    let recorder = PauseRecorder(&paused);
+    let mut aliased = enrolled(&paths);
+    aliased[0].root = &aliased_fork;
+    aliased[1].driver = Some(&recorder);
+    let error = store
+        .snapshot(request(2), &aliased, deadline())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!paused.get());
+    unmount(&alias);
+
     bind(&outside, &target);
     for mode in [0o500, 0o000] {
         fs::set_permissions(&outside, fs::Permissions::from_mode(mode)).unwrap();
@@ -893,4 +918,129 @@ fn check_bind_mounts(base: &Path) {
     assert_eq!(fs::read(keep).unwrap(), b"untouched");
     unmount(&target);
     fork.cleanup().unwrap();
+}
+
+#[test]
+fn live_fork_churn_perms_and_depth_do_not_break_snapshots() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    let store = world(base);
+    let cut = committed(
+        store
+            .snapshot(request(0), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    let fork = store
+        .fork(Gen::new(1), &cut, "live".parse().unwrap(), deadline())
+        .unwrap();
+
+    // Unreadable directory and >258-deep directory inside a live fork.
+    let locked = fork.path().join("client/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut cur = rustix::fs::open(
+        fork.path().join("backend"),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    for i in 0..260 {
+        let name = format!("d{i}");
+        rustix::fs::mkdirat(&cur, &name, rustix::fs::Mode::RWXU).unwrap();
+        cur = rustix::fs::openat(
+            &cur,
+            &name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+    }
+    drop(cur);
+    let _gen2 = committed(
+        store
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&locked).unwrap();
+
+    // Concurrent file/directory churn inside the live fork.
+    let churn_dir = fork.path().join("client/churn");
+    fs::create_dir(&churn_dir).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let mut i = 0usize;
+        while !stop_worker.load(Ordering::Relaxed) {
+            let d = churn_dir.join(format!("d-{}", i % 16));
+            let _ = fs::create_dir(&d);
+            let f = d.join("tmp");
+            let _ = fs::write(&f, b"x");
+            let _ = fs::remove_file(&f);
+            let _ = fs::remove_dir(&d);
+            i += 1;
+        }
+    });
+    for generation in 2..12u64 {
+        let _ = committed(
+            store
+                .snapshot(request(generation), &enrolled(&paths), deadline())
+                .unwrap(),
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    fork.cleanup().unwrap();
+}
+
+#[test]
+fn duplicate_operation_id_across_generations_is_rejected() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    let store = world(base);
+    let first = Request {
+        expected: Gen::new(0),
+        operation: "op-unique".parse().unwrap(),
+        epoch_ms: 12345,
+        seed: SEED,
+    };
+    let _ = committed(
+        store
+            .snapshot(first, &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    let dup = Request {
+        expected: Gen::new(1),
+        operation: "op-unique".parse().unwrap(),
+        epoch_ms: 12346,
+        seed: SEED,
+    };
+    let err = store
+        .snapshot(dup, &enrolled(&paths), deadline())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("duplicate operation"), "{err}");
+    assert_eq!(store.generation(deadline()).unwrap(), Gen::new(1));
+
+    let fresh = Request {
+        expected: Gen::new(1),
+        operation: "op-next".parse().unwrap(),
+        epoch_ms: 12347,
+        seed: SEED,
+    };
+    let s2 = committed(
+        store
+            .snapshot(fresh, &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    assert_eq!(s2.manifest.generation, Gen::new(2));
 }

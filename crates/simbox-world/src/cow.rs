@@ -22,9 +22,9 @@ use crate::{invalid, open_files::OpenFiles};
 #[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
-pub(crate) use mount::mount_id;
+pub(crate) use mount::{check_disjoint_mounts, check_no_submounts, mount_id};
 mod recovery;
-pub(crate) use recovery::{StageName, recover};
+pub(crate) use recovery::{StageName, recover, recover_dir_checked};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 const READ: OFlags = OFlags::RDONLY
@@ -290,8 +290,17 @@ pub(crate) fn set_mode(file: &File, mode: u32) -> io::Result<()> {
 }
 
 pub(crate) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    names_checked(dir, NO_DEADLINE)
+}
+
+pub(crate) fn names_checked(
+    dir: &File,
+    check_deadline: CheckDeadline<'_>,
+) -> io::Result<Vec<OsString>> {
+    check_deadline()?;
     let mut names = Vec::new();
     for entry in fs::Dir::read_from(dir)? {
+        check_deadline()?;
         let entry = entry?;
         let name = entry.file_name().to_bytes();
         if name != b"." && name != b".." {
@@ -346,8 +355,8 @@ pub(crate) fn same_mount(parent: &File, child: &File) -> io::Result<()> {
     Ok(())
 }
 
-type CheckDeadline<'a> = &'a dyn Fn() -> io::Result<()>;
-const NO_DEADLINE: CheckDeadline<'static> = &|| Ok(());
+pub(crate) type CheckDeadline<'a> = &'a dyn Fn() -> io::Result<()>;
+pub(crate) const NO_DEADLINE: CheckDeadline<'static> = &|| Ok(());
 
 // A writable fork can outgrow the capture limits. Stream files in small batches,
 // rescanning after mutations since directory offsets can change on deletion.
@@ -970,8 +979,12 @@ fn clone_children(
             }
             FileType::RegularFile => {
                 let file = open_source(src, &name, protected)?;
+                let meta = file.metadata()?;
+                if meta.nlink() > 1 {
+                    return Err(invalid("hard link in tree"));
+                }
                 let (child, _) = clone_into(&file, out, &name, mode)?;
-                set_mode(&child, file.metadata()?.mode())?;
+                set_mode(&child, meta.mode())?;
             }
             _ => return Err(invalid("symlink or special file in tree")),
         }
