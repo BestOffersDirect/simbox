@@ -269,8 +269,35 @@ struct Snapshot {
     vm_size: u64,
 }
 
+// QEMU recomputes COPIED on snapshot load and delete. Only allocated
+// entries in either table can carry this hint.
+fn clear_copied(table: &mut [u8]) -> DriverResult<()> {
+    for mapping in table.as_chunks_mut::<8>().0 {
+        let value = u64::from_be_bytes(*mapping);
+        if value & COPIED != 0 {
+            if value & OFFSET == 0 {
+                return Err(invalid());
+            }
+            *mapping = (value & !COPIED).to_be_bytes();
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum L1Digest {
+    Normalized,
+    Legacy,
+}
+
 impl Snapshot {
-    fn hash(&self, r: &Reader<'_>, h: &Header, hash: &mut Sha256) -> DriverResult<()> {
+    fn hash(
+        &self,
+        r: &Reader<'_>,
+        h: &Header,
+        hash: &mut Sha256,
+        mode: L1Digest,
+    ) -> DriverResult<()> {
         h.check_cluster(self.l1)?;
         let coverage = h.cluster * (h.cluster / 8);
         // VM state may occupy mappings beyond the guest disk (Android stores
@@ -294,6 +321,9 @@ impl Snapshot {
         for at in (0..bytes).step_by(l1.len()) {
             let n = (bytes - at).min(h.cluster) as usize;
             r.read(self.l1 + at, &mut l1[..n])?;
+            if mode == L1Digest::Normalized {
+                clear_copied(&mut l1[..n])?;
+            }
             hash.update(&l1[..n]);
             for &entry in l1[..n].as_chunks::<8>().0 {
                 let pointer = u64::from_be_bytes(entry);
@@ -303,17 +333,7 @@ impl Snapshot {
                 let off = pointer & !COPIED;
                 h.check_cluster(off)?;
                 r.read(off, &mut l2)?;
-                // QEMU recomputes COPIED from refcounts on snapshot delete
-                // and goto. Only allocated L2 entries can carry that hint.
-                for mapping in l2.as_chunks_mut::<8>().0 {
-                    let value = u64::from_be_bytes(*mapping);
-                    if value & COPIED != 0 {
-                        if value & OFFSET == 0 {
-                            return Err(invalid());
-                        }
-                        *mapping = (value & !COPIED).to_be_bytes();
-                    }
-                }
+                clear_copied(&mut l2)?;
                 hash.update(&l2);
                 for &mapping in l2.as_chunks::<8>().0 {
                     let value = u64::from_be_bytes(mapping);
@@ -351,6 +371,7 @@ impl PinnedPair {
         base: File,
         base_meta: Metadata,
         tag: &SafeSegment,
+        mode: L1Digest,
         deadline: Instant,
     ) -> DriverResult<Self> {
         let name = path
@@ -361,7 +382,7 @@ impl PinnedPair {
         let overlay = cow::regular(avd, overlay_name.as_ref())?;
         let backing = Reader::new(&base, deadline)?;
         let (digest, overlay_meta) = stable_digest(&overlay, deadline, |reader| {
-            snapshot_digest(reader, &backing, path, tag)
+            snapshot_digest(reader, &backing, path, tag, mode)
         })?;
         Ok(Self {
             path: path.to_owned(),
@@ -402,6 +423,7 @@ fn changed(file: &File, before: &Metadata) -> DriverResult<bool> {
 pub(super) fn verify_pairs(
     avd: &File,
     pairs: &mut [(&SafeSegment, PinnedPair)],
+    mode: L1Digest,
     deadline: Instant,
 ) -> DriverResult<()> {
     for pass in 0..=MAX_PIN_PASSES {
@@ -422,7 +444,7 @@ pub(super) fn verify_pairs(
         for (tag, pair) in dirty {
             let backing = Reader::new(&pair.base, deadline)?;
             let overlay = Reader::new(&pair.overlay, deadline)?;
-            if snapshot_digest(&overlay, &backing, &pair.path, tag)? != pair.digest {
+            if snapshot_digest(&overlay, &backing, &pair.path, tag, mode)? != pair.digest {
                 return Err(invalid());
             }
             // A write during this read must trigger another pass too.
@@ -466,6 +488,7 @@ fn snapshot_digest(
     backing: &Reader<'_>,
     path: &Path,
     tag: &SafeSegment,
+    mode: L1Digest,
 ) -> DriverResult<Sha256Digest> {
     let h = r.header(Some(path))?;
     let mut magic = [0; 4];
@@ -494,7 +517,7 @@ fn snapshot_digest(
         BackingFormat::Raw => 0,
         BackingFormat::Qcow2 => 1,
     }]);
-    snapshot.hash(r, &h, &mut hash)?;
+    snapshot.hash(r, &h, &mut hash, mode)?;
     #[cfg(test)]
     super::quick_boot_tests::after_saved_read(tag, path);
     Ok(Sha256Digest::from_bytes(hash.finalize().into()))
@@ -503,6 +526,54 @@ fn snapshot_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_digest(pointer: u64, payload: u8) -> DriverResult<Sha256Digest> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = file.as_file();
+        file.set_len(5 * 512)?;
+        file.write_all_at(&pointer.to_be_bytes(), 512)?;
+        // Identical L2 tables isolate the L1 offset's contribution to the digest.
+        for offset in [1024, 1536] {
+            file.write_all_at(&2048u64.to_be_bytes(), offset)?;
+        }
+        file.write_all_at(&[payload], 2048)?;
+        let reader = Reader::new(file, Instant::now() + Duration::from_secs(5))?;
+        let header = Header {
+            version: 3,
+            cluster: 512,
+            size: 512,
+            backing: None,
+            count: 1,
+            table: 0,
+        };
+        let snapshot = Snapshot {
+            l1: 512,
+            entries: 1,
+            size: 512,
+            vm_size: 0,
+        };
+        let mut hash = Sha256::new();
+        snapshot.hash(&reader, &header, &mut hash, L1Digest::Normalized)?;
+        Ok(Sha256Digest::from_bytes(hash.finalize().into()))
+    }
+
+    #[test]
+    fn l1_copied_hint_does_not_change_saved_digest() {
+        assert_eq!(
+            saved_digest(COPIED | 1024, 42).unwrap(),
+            saved_digest(1024, 42).unwrap()
+        );
+    }
+
+    #[test]
+    fn l1_offsets_and_payload_remain_pinned() {
+        let saved = saved_digest(1024, 42).unwrap();
+        assert_ne!(saved, saved_digest(1536, 42).unwrap());
+        assert_ne!(saved, saved_digest(1024, 43).unwrap());
+        for invalid in [COPIED, COPIED | 1024 | (1 << 62), 1025] {
+            assert!(saved_digest(invalid, 42).is_err());
+        }
+    }
 
     #[test]
     fn live_growth_requires_a_stable_read_even_when_digests_match() {
