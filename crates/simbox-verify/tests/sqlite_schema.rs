@@ -436,3 +436,95 @@ fn expression_depth_is_bounded_before_table_list_resolves_views() -> Test {
     assert!(err.to_string().contains("maximum depth 100"), "{err}");
     Ok(())
 }
+
+#[test]
+fn empty_tables_keep_index_formulas_generated_values_and_conflict_targets() -> Test {
+    for (schema, left, right) in [
+        ("t(k,a); CREATE INDEX i ON t(k) WHERE ?", "a>0", "a>10"),
+        (
+            "t(name); CREATE INDEX i ON t(?)",
+            "lower(name)",
+            "upper(name)",
+        ),
+        ("t(v); CREATE UNIQUE INDEX i ON t(?)", "abs(v)", "-v"),
+        ("t(a,b INT GENERATED ALWAYS AS (?) STORED)", "a*2", "a*3"),
+        ("t(a,b AS (?) VIRTUAL)", "a*2", "a*3"),
+        (
+            "t(x ?)",
+            "NULL ON CONFLICT IGNORE NOT NULL",
+            "NULL NOT NULL ON CONFLICT IGNORE",
+        ),
+        ("t(a,b AS (a || '?'))", "Ab", "ab"),
+        ("t(a,b AS (a || x'?'))", "AB", "CD"),
+        ("t(a); CREATE INDEX i ON t(lower(a) ?)", "ASC", "DESC"),
+        ("t(a UNIQUE ON CONFLICT ?)", "IGNORE", "ABORT"),
+        ("t(a,b,UNIQUE(a,b) ON CONFLICT ?)", "IGNORE", "ABORT"),
+        (
+            "t(?)",
+            "a UNIQUE ON CONFLICT IGNORE,b UNIQUE",
+            "a UNIQUE,b UNIQUE ON CONFLICT IGNORE",
+        ),
+        (
+            "t(a,b,?)",
+            "UNIQUE(a) ON CONFLICT IGNORE, UNIQUE(b)",
+            "UNIQUE(a), UNIQUE(b) ON CONFLICT IGNORE",
+        ),
+        ("t(a); CREATE INDEX i ON t(a) WHERE a='?'", "x  y", "x y"),
+    ] {
+        let make = |part| database(&format!("CREATE TABLE {}", schema.replace('?', part)));
+        let (a, b) = (make(left)?, make(right)?);
+        let direct = diff(a.path(), b.path())?;
+        let d = direct.first_difference.ok_or("lost SQLite constraint")?;
+        assert_eq!(d.kind, "table_constraints_changed", "{schema}");
+        assert_ne!(d.expected, d.actual);
+        let executed = execute(&a, &b)?;
+        assert_eq!(executed.first_difference, Some(d));
+        assert_eq!(executed.failure_id, direct.failure_id);
+    }
+    Ok(())
+}
+
+#[test]
+fn expression_formatting_and_quoted_identifiers_keep_the_same_schema() -> Test {
+    let sql = "CREATE TABLE t(a INT UNIQUE ON CONFLICT IGNORE,
+               b INT GENERATED ALWAYS AS (abs(a*2)) STORED);
+               CREATE INDEX i ON t(lower(b) COLLATE nocase) WHERE a > 0";
+    let original = database(sql)?;
+    let formatted = database(
+        r#"create table [t] ("a" int unique on /* ignore */ conflict ignore,
+               b int as (ABS( [a] * 2 )) stored);
+               create index "i" on t (LOWER( [B] ) COLLATE NOCASE ASC) -- WHERE a < 0
+               where `a`>0"#,
+    )?;
+    for same in [database(sql)?, formatted] {
+        assert!(diff(original.path(), same.path())?.equivalent);
+    }
+    Ok(())
+}
+
+#[test]
+fn equivalent_constraints_and_expression_spellings_compare_equal() -> Test {
+    for (left, right) in [
+        (
+            "a UNIQUE ON CONFLICT IGNORE,b",
+            "a,b,UNIQUE(A) ON CONFLICT IGNORE",
+        ),
+        (
+            "a INT PRIMARY KEY ON CONFLICT REPLACE",
+            "a INT,PRIMARY KEY([a]) ON CONFLICT REPLACE",
+        ),
+        ("a UNIQUE", "a UNIQUE ON CONFLICT ABORT"),
+        ("a NOT NULL", "a NOT NULL ON CONFLICT IGNORE NOT NULL"),
+        ("a", "a NULL ON CONFLICT IGNORE"),
+        ("a,CHECK(a>0)", "a,CHECK(a>0) ON CONFLICT IGNORE"),
+        ("a,b AS (a*2)", "a,b AS (A*2)"),
+        ("a,b AS (a*2)", r#"a,b AS ("A"*2)"#),
+    ] {
+        let make = |body: &str| database(&format!("CREATE TABLE t({body})"));
+        assert!(
+            diff(make(left)?.path(), make(right)?.path())?.equivalent,
+            "{left} vs {right}"
+        );
+    }
+    Ok(())
+}
