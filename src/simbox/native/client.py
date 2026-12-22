@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import errno
 import inspect
@@ -15,9 +16,10 @@ import signal
 import stat
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -205,7 +207,17 @@ class NativeSimulatorClient:
         *,
         timeout: float = DEFAULT_X86SIM_TIMEOUT,
         allowed_returncodes: frozenset[int] = frozenset({0}),
+        on_stderr_chunk: Callable[[bytes], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        if on_stderr_chunk is not None:
+            return _run_x86sim(
+                self.binary,
+                args,
+                timeout=timeout,
+                env_overrides=self._env_overrides,
+                allowed_returncodes=allowed_returncodes,
+                on_stderr_chunk=on_stderr_chunk,
+            )
         return _run_x86sim(
             self.binary,
             args,
@@ -346,6 +358,7 @@ class NativeSimulatorClient:
         min_free_gb: float | None = None,
         platform_hint: str | None = None,
         timeout: float = DEFAULT_X86SIM_FETCH_TIMEOUT,
+        stream_progress: bool = False,
     ) -> Path:
         clean_build = _validate_build_id(build)
         clean_timeout = _validate_timeout(timeout)
@@ -396,7 +409,30 @@ class NativeSimulatorClient:
             raise IphoneBridgeError(
                 f"Failed to prepare x86sim data directory {data_dir}: {exc}"
             ) from exc
-        proc = self._run(["runtime", "fetch", clean_build], timeout=clean_timeout)
+        if stream_progress:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+            def _mirror_stderr(chunk: bytes) -> None:
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    with contextlib.suppress(OSError):
+                        sys.stderr.write(text)
+                        sys.stderr.flush()
+
+            try:
+                proc = self._run(
+                    ["runtime", "fetch", clean_build],
+                    timeout=clean_timeout,
+                    on_stderr_chunk=_mirror_stderr,
+                )
+            finally:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    with contextlib.suppress(OSError):
+                        sys.stderr.write(tail)
+                        sys.stderr.flush()
+        else:
+            proc = self._run(["runtime", "fetch", clean_build], timeout=clean_timeout)
         last_line = next(
             (line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()),
             "",
