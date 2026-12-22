@@ -221,6 +221,7 @@ Print the list of native verification commands.
 - `-v`, `--verbose`: Increase log verbosity (-v for INFO, -vv for DEBUG).
 - `-q`, `--quiet`: Suppress non-error log messages.
 - `--debug`: Enable DEBUG logging output on stderr.
+- `--json`: Output JSON, the same as --json after the command.
 
 ## Command groups
 

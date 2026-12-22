@@ -21,6 +21,23 @@ if TYPE_CHECKING:
 
 DISK_CONTROLLER_CHOICES: tuple[str, ...] = ("ahci", "nvme", "virtio")
 
+# Verbs the native v2 frontend handles before Python sees argv. A Python-only
+# install has no parser for them, so help, completion and usage errors name
+# them from this one list.
+NATIVE_VERBS: tuple[str, ...] = (
+    "snap",
+    "fork",
+    "recover-staging",
+    "chaos",
+    "diff",
+    "equiv",
+    "shrink",
+    "bisect",
+    "mcp",
+    "driver",
+    "init-spec",
+)
+
 LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "BenchmarkReport": ("simbox.benchmark", "BenchmarkReport"),
     "run_vm_benchmark": ("simbox.benchmark", "run_vm_benchmark"),

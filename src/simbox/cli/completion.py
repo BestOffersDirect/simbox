@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 from typing import Any
 
+from simbox.cli.common import NATIVE_VERBS
 from simbox.errors import SimboxError
 
 SUPPORTED_SHELLS: tuple[str, ...] = ("bash", "zsh", "fish")
@@ -57,19 +58,7 @@ def _extract_command_tree(
             positional_choices.append(tuple(str(c) for c in action.choices))
 
     if not path and parser.prog == "simbox":
-        for verb in (
-            "snap",
-            "fork",
-            "recover-staging",
-            "chaos",
-            "diff",
-            "equiv",
-            "shrink",
-            "bisect",
-            "mcp",
-            "driver",
-            "init-spec",
-        ):
+        for verb in NATIVE_VERBS:
             subcommands.append(
                 _CommandNode((verb,), "Native verification", (), ("--help", "--json"), (), ())
             )
