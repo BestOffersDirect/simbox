@@ -34,3 +34,7 @@ simbox-verify.workspace = true
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+# mimalloc v3.3.0–3.3.2 can segfault with threads (microsoft/mimalloc#1287).
+mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
