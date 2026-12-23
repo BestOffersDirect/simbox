@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 
 from simbox import quickstart
 from simbox.cli import main
+from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.doctor import CheckResult, DoctorReport, HostInfo, Severity, format_doctor_report
 from simbox.errors import HostCheckError, SimboxError, SubprocessError
 from simbox.native import (
@@ -26,6 +28,7 @@ from simbox.paths import SimboxPaths
 from simbox.quickstart import SetupOptions, StepState, inspect_setup, run_setup, select_device
 
 PARTS = "Apple's simulator parts"
+SUPPORTED = UPSTREAM_COMPAT_BASELINES["x86sim"].verified_version
 
 
 def _device(name: str, model: str = "iPhone 18 Pro", state: str = "off") -> X86SimDevice:
@@ -53,6 +56,7 @@ class FakeMachine:
     """A stand-in for the host: the fake clients and installers below read and change it."""
 
     engine: bool = True
+    version: str | None = SUPPORTED  # as the engine itself reports it
     parts: bool = True
     hinge_model: bool = False
     runtimes: set[str] = field(default_factory=lambda: {"24B8117"})
@@ -63,8 +67,12 @@ class FakeMachine:
     serve_error: str | None = None
     serve_output: str | None = None
     calls: list[str] = field(default_factory=list)
+    while_downloading: Callable[[], None] = lambda: None
 
     # NativeSimulatorClient
+    def engine_version(self) -> str | None:
+        return self.version
+
     def status(self, *, no_aot: bool = False) -> X86SimReadiness:
         checks = [X86SimCheckItem(f"Runtime {b}", "ok", f"{b}, AOT") for b in sorted(self.runtimes)]
         if not self.parts:
@@ -172,9 +180,12 @@ class FakeMachine:
 def machine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeMachine:
     fake = FakeMachine()
 
-    def _install(paths: SimboxPaths, *, tag: str | None = None) -> None:
+    def _install(paths: SimboxPaths, *, tag: str | None = None, **hooks: Any) -> None:
+        fake.while_downloading()
+        hooks["before_activate"]()
         fake.calls.append(f"engine {tag}")
         fake.engine = True
+        fake.version = (tag or SUPPORTED).removeprefix("v")
 
     def _extract(source: Path, **_kwargs: Any) -> dict[str, Any]:
         fake.calls.append(f"extract {source.name}")
@@ -189,7 +200,7 @@ def machine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeMachine:
     monkeypatch.setattr(
         quickstart,
         "get_x86sim_status",
-        lambda _p: X86SimInstallStatus(fake.engine, Path("/x/x86sim"), version="0.12.9"),
+        lambda _p: X86SimInstallStatus(fake.engine, Path("/x/x86sim"), version=None),
     )
     monkeypatch.setattr("simbox.cli.NativeSimulatorClient", lambda **_k: fake, raising=False)
     monkeypatch.setattr("simbox.cli.NativeTurboClient", lambda **_k: fake, raising=False)
@@ -390,6 +401,155 @@ class TestSetup:
         )
         assert main(["setup", "--yes"]) == 1
         assert "Use a VM." in capsys.readouterr().out
+
+    @pytest.mark.parametrize("old", ["0.12.9", None])
+    def test_older_engine_is_replaced_before_anything_it_complains_about(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        old: str | None,
+    ) -> None:
+        # The old engine says the host is not good enough; the new one does not.
+        machine.version, machine.host_fail = old, True
+        real_install = quickstart.install_x86sim
+
+        def _install(paths: SimboxPaths, **kwargs: Any) -> Any:
+            real_install(paths, **kwargs)
+            machine.host_fail = False
+
+        monkeypatch.setattr(quickstart, "install_x86sim", _install)
+        machine.devices = [_device("mine")]
+        assert main(["setup", "--dry-run"]) == 0
+        assert f"but Simbox needs v{SUPPORTED}" in capsys.readouterr().out
+        assert main(["setup", "--yes"]) == 0
+        assert machine.calls == ["engine None"]
+
+    @pytest.mark.parametrize("change", ["simulator started", "newer engine", "same engine"])
+    def test_a_change_during_the_download_stops_the_replacement(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str], change: str
+    ) -> None:
+        machine.version, machine.devices = "0.12.9", [_device("mine")]
+
+        def _meanwhile() -> None:
+            if change != "newer engine":
+                machine.devices = [replace(machine.devices[0], state="running")]
+            if change != "simulator started":
+                machine.version = "99.0.0" if change == "newer engine" else SUPPORTED
+
+        machine.while_downloading = _meanwhile
+        assert main(["setup", "--yes"]) == 1
+        shown = "".join(capsys.readouterr())
+        expected = {"simulator started": "native stop mine", "newer engine": "v99.0.0"}
+        assert expected.get(change, "Run the command again") in shown
+        assert machine.calls == []
+
+    @pytest.mark.parametrize("version", ["", "\x1b[32m0.20.0\x1b[0m"])
+    def test_unreadable_version_is_replaced_only_when_the_user_pins_one(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        version: str,
+    ) -> None:
+        machine.version = version
+        assert main(["setup", "--yes"]) == 1
+        out = capsys.readouterr().out
+        assert "whose version Simbox cannot read" in out
+        assert "simbox engine install --backend x86sim" in out
+        assert "SIMBOX_X86SIM_TAG" not in out
+        assert machine.calls == []
+        assert main(["status", "--json"]) == 0
+
+        monkeypatch.setenv("SIMBOX_X86SIM_TAG", SUPPORTED)
+        assert main(["setup", "--yes"]) == 0
+        assert machine.calls[0] == f"engine {SUPPORTED}"
+
+    @pytest.mark.parametrize("version", ["99.0.0", "0.18.0+local.1"])
+    def test_newer_engine_is_never_replaced_or_used_silently(
+        self,
+        version: str,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        machine.version = version
+        machine.dev_ready = True
+        machine.devices = [_device("mine")]
+        assert main(["run", "--yes"]) == 1
+        out = capsys.readouterr().out
+        assert "simbox engine install --backend x86sim" in out
+        assert f"export SIMBOX_X86SIM_TAG=v{version}" in out
+        assert machine.calls == []
+        # status must not send the user back to the command that just refused.
+        assert main(["status"]) == 0
+        assert "Next: simbox setup" not in capsys.readouterr().out
+
+        # Following the second suggestion works, for status as well as run.
+        monkeypatch.setenv("SIMBOX_X86SIM_TAG", f"v{version}")
+        assert main(["status"]) == 0
+        assert "Next: simbox start mine" in capsys.readouterr().out
+        assert main(["run", "--yes"]) == 0
+        assert "run . mine start=True" in machine.calls
+
+    def test_pinned_release_is_installed_over_the_supported_one(
+        self, machine: FakeMachine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SIMBOX_X86SIM_TAG", "v0.17.0")
+        assert main(["setup", "--yes"]) == 0
+        assert machine.calls[0] == "engine v0.17.0"
+
+    def test_wrong_engine_chosen_by_environment_is_left_to_the_user(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("SIMBOX_X86SIM_BIN", "/x/x86sim")
+        machine.version = "0.12.9"
+        assert main(["setup", "--yes"]) == 1
+        assert "Unset it to let Simbox install" in capsys.readouterr().out
+        assert machine.calls == []
+
+    def test_missing_engine_chosen_by_environment_is_not_answered_with_an_install(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("SIMBOX_X86SIM_BIN", "/missing/x86sim")
+        machine.engine = False
+        assert main(["setup", "--yes"]) == 1
+        assert "unset SIMBOX_X86SIM_BIN" in capsys.readouterr().out
+        assert machine.calls == []
+
+    @pytest.mark.parametrize("version", ["0.12.9", "99.0.0"])
+    @pytest.mark.parametrize("state", ["running", "starting", "unresponsive"])
+    def test_engine_is_not_replaced_under_a_running_simulator(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str], version: str, state: str
+    ) -> None:
+        machine.version = version
+        machine.devices = [_device("mine", state=state), _device("other")]
+        assert main(["setup", "--yes"]) == 1
+        out = capsys.readouterr().out
+        assert "simbox native stop mine" in out
+        assert "stop other" not in out
+        assert machine.calls == []
+
+    def test_simulator_started_during_the_question_still_protects_the_engine(
+        self, machine: FakeMachine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        machine.version = "0.12.9"
+        machine.devices = [_device("mine")]
+
+        def _confirm() -> bool:
+            machine.devices = [_device("mine", state="running")]
+            return True
+
+        monkeypatch.setattr("simbox.cli.everyday._confirm", _confirm)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        assert main(["setup"]) == 1
+        assert machine.calls == []
 
 
 class TestDeviceSelection:

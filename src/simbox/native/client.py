@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -135,6 +136,8 @@ from simbox.paths import SimboxPaths
 
 logger = logging.getLogger("simbox.native")
 
+_ENGINE_VERSION_RE = re.compile(r"^x86Sim (\S+)", re.MULTILINE)
+
 _has_control_chars = has_control_chars
 _safe_int_repr = safe_int_repr
 _strict_json_loads = strict_json_loads
@@ -225,6 +228,15 @@ class NativeSimulatorClient:
             env_overrides=self._env_overrides,
             allowed_returncodes=allowed_returncodes,
         )
+
+    def engine_version(self, *, timeout: float = DEFAULT_X86SIM_TIMEOUT) -> str | None:
+        """Return the release x86sim says it is: None if too old to say, "" if unreadable."""
+        # Exit 2 is "unknown command": 0.12.x has no --version.
+        proc = self._run(["--version"], timeout=timeout, allowed_returncodes=frozenset({0, 2}))
+        if proc.returncode == 2:
+            return None
+        match = _ENGINE_VERSION_RE.search(proc.stdout)
+        return match.group(1) if match is not None else ""
 
     def status(self, *, no_aot: bool = False, timeout: float = 45.0) -> X86SimReadiness:
         return probe_x86sim_readiness(
