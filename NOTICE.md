@@ -15,8 +15,9 @@ solely for nominative identification of compatibility targets.
 
 ## No Apple Software Distributed
 
-This repository contains **only original Python CLI and orchestration code**.
-It does **not** include, mirror, bundle, or distribute:
+**Simbox does not distribute Apple software.** This applies to the source
+repository, packages, container images, releases and CI artifacts. They do
+**not** include, mirror, bundle, or distribute:
 
 - macOS, iOS, iPadOS, watchOS, tvOS, or visionOS operating systems or disk images;
 - Xcode, Apple SDKs, Simulator runtimes, IPSWs, `SimulatorHID`,
@@ -104,6 +105,20 @@ Apple’s compliance questions promptly and accurately (§3.1). If you
 already used a questionable workflow, pause distribution and ask your team
 account holder, [Apple Developer Support](https://developer.apple.com/contact/)
 or qualified counsel about your specific circumstances.
+
+**Simbox's Mac and Linux signing routes are experimental.** Simbox makes no
+claim that Apple has reviewed or approved either one.
+
+- **Mac:** signing runs on your own authorized Mac, for example with
+  `simbox physical-ios export`, `simbox build --step sign` or
+  `simbox interop xtool run sign`.
+- **Linux:** signing does not use a Mac. **Warning: all signing on Linux goes
+  against the advice above to use an authorized Mac. You do it at your own
+  risk.** This covers every Simbox command that signs on Linux, for example
+  `simbox dev device deploy`, `simbox dev ship`, `simbox dev flutter ship`,
+  `simbox dev flutter build --install` and `simbox dev nosdk ship`. The risks
+  to your app, certificates and developer account are listed under
+  [What could happen to an app or team?](#what-could-happen-to-an-app-or-team)
 
 This summary is informational, not legal advice. Your agreements, any
 separate permissions and applicable law govern.
