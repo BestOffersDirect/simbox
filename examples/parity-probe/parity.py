@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import math
 import os
 import re
+import secrets
+import shutil
+import signal
 import stat
+import subprocess
 import sys
+import tempfile
+import time
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
@@ -17,7 +24,13 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+PACKAGE = "org.example.simboxparity"
+ACTIVITY = f"{PACKAGE}/.Probe"
+# The device's main user. Each user has a separate copy of the app's files.
+MAIN_USER = ("--user", "0")
+
 MAX_BYTES = 16 * 1024 * 1024
+BLOCK = 65536
 MAX_LINE = 4096
 MAX_SAMPLES = 50_000
 MAX_EVENTS = 50
@@ -70,7 +83,10 @@ FIELDS = {
 GRAVITY_TOLERANCE = 0.05
 RATE_TOLERANCE = 0.25
 NOISE_RATIO = 5.0
-MOVING = 0.5
+# From one phone: untouched on a table 0.027 and 0.0028, touched during the step 0.30 and 0.19.
+MOVING = {"accelerometer": 0.1, "gyroscope": 0.025}
+# Steady turning adds no noise. In rad/s, well above what a gyroscope at rest may show.
+TURNING = 0.1
 MIN_SAMPLES = 50
 MIN_SECONDS = 5.0
 
@@ -394,6 +410,17 @@ def _within(one: float, two: float, tolerance: float) -> str:
     return MATCHED if abs(one - two) <= tolerance * abs(one) else DIFFERED
 
 
+def _moved(motion: Motion) -> bool:
+    """Either sensor can show that the device was not left alone."""
+    for sensor, limit in MOVING.items():
+        found = _measure(motion.readings[sensor])
+        if isinstance(found, Stats) and (
+            found.noise > limit or (sensor == "gyroscope" and found.average > TURNING)
+        ):
+            return True
+    return False
+
+
 def _speed(rate: float) -> str:
     return f"{rate:.0f} a second" if rate >= 10 else f"{rate:.2g} a second"
 
@@ -439,9 +466,9 @@ def _compare_sensor(sensor: str, device: Motion | None, simulator: Motion | None
     result = _within(one.rate, two.rate, RATE_TOLERANCE)
     asked = f"the app asked for {ASKED_RATE}; systems may send more" if result == DIFFERED else None
     yield Row("close", rate, result, speed, _speed(two.rate), asked)
-    movement = _measure(device.readings["accelerometer"])
-    if isinstance(movement, Stats) and movement.noise > MOVING:
-        yield from untested(others, "the real device was moving; put it on a table and try again")
+    if _moved(device):
+        note = "the real device moved; leave it flat on a table and record again"
+        yield from untested(others, note)
         return
     if sensor == "accelerometer":
         result = _within(one.average, two.average, GRAVITY_TOLERANCE)
@@ -550,9 +577,236 @@ def compare_command(args: argparse.Namespace) -> int:
     return 0
 
 
+# Android devices
+
+
+@contextlib.contextmanager
+def _ctrl_c_waits() -> Iterator[list[bool]]:
+    """Holds Ctrl-C back until the end, so that it cannot leave a started program running.
+
+    The list it gives is no longer empty once Ctrl-C was pressed.
+    """
+    pressed: list[bool] = []
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        yield pressed
+        return
+    signal.signal(signal.SIGINT, lambda *_: pressed.append(True))
+    try:
+        yield pressed
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        if pressed:
+            raise KeyboardInterrupt
+
+
+class Android:
+    def __init__(self, serial: str) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", serial):
+            raise ParityError("that is not a device serial; `adb devices` lists them")
+        self.serial = serial
+        home = os.environ.get("ANDROID_HOME")
+        found = shutil.which("adb") or (home and shutil.which(f"{home}/platform-tools/adb"))
+        if not found:
+            raise ParityError("adb is missing; install Android platform-tools or set ANDROID_HOME")
+        self.program = found
+        code, output, errors = self._adb("get-state")
+        if code or output.strip() != b"device":
+            raise ParityError(self._advice(_first_line(errors or output)))
+        code, output, errors = self._adb("shell", "-T", "am", "get-current-user")
+        user = _first_line(output)
+        if code or not user.isdecimal():
+            raise ParityError(self._advice(_first_line(errors or output)))
+        if user != "0":
+            raise ParityError(
+                "another user is on the device's screen, and this tool only reads the main "
+                "user's recordings; switch to the main user, then try again"
+            )
+
+    def _advice(self, problem: str) -> str:
+        if "unauthorized" in problem:
+            return "unlock the phone and allow USB debugging for this computer, then try again"
+        if "not found" in problem:
+            return f"{self.serial} is not connected; `adb devices` lists what is"
+        return f"the device is not ready: {problem or 'no reason given'}"
+
+    def _adb(self, *args: str, timeout: float = 30) -> tuple[int, bytes, bytes]:
+        # Files instead of pipes: a leftover child of adb cannot keep this waiting.
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            with _ctrl_c_waits() as pressed:
+                try:
+                    process = subprocess.Popen(
+                        [self.program, "-s", self.serial, *args],
+                        stdin=subprocess.DEVNULL,
+                        stdout=output,
+                        stderr=errors,
+                        env={**os.environ, "LC_ALL": "C"},
+                    )
+                except OSError as error:
+                    raise ParityError(f"adb could not start: {error.strerror}") from None
+                deadline = time.monotonic() + timeout
+                try:
+                    code = None
+                    while code is None and not pressed:
+                        if time.monotonic() >= deadline:
+                            raise ParityError(f"adb did not answer within {timeout:.0f} seconds")
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            code = process.wait(timeout=0.02)
+                        for file, limit in ((output, MAX_BYTES + BLOCK), (errors, BLOCK)):
+                            if os.fstat(file.fileno()).st_size > limit:
+                                raise ParityError(
+                                    "adb sent far more than expected, so it was stopped"
+                                )
+                finally:
+                    process.kill()
+                    process.wait()
+            output.seek(0)
+            errors.seek(0)
+            return code, output.read(MAX_BYTES + 1), errors.read(MAX_LINE)
+
+    def install(self, app: Path) -> None:
+        if not app.is_file():
+            raise ParityError(f"{app} is missing; run examples/parity-probe/android/build.sh first")
+        code, output, errors = self._adb("install", "-r", str(app.resolve()), timeout=180)
+        if code == 0:
+            return
+        if b"INSTALL_FAILED_UPDATE_INCOMPATIBLE" in errors + output:
+            raise ParityError(
+                "the probe on this device was signed by another computer; "
+                "remove the Simbox parity app from the device, then install again"
+            )
+        raise ParityError(f"the app did not install: {_first_line(errors or output)}")
+
+    def shell(self, *args: str, timeout: float = 30) -> bytes:
+        code, output, errors = self._adb("shell", "-T", *args, timeout=timeout)
+        if code:
+            raise ParityError(_first_line(errors or output) or "the device refused a command")
+        return output
+
+    def open_app(self, *extra: str) -> None:
+        command = ("shell", "-T", "am", "start", *MAIN_USER, "-W", "-n", ACTIVITY, *extra)
+        code, output, errors = self._adb(*command)
+        # am reports some failures only in its text, on either stream.
+        text = errors + b"\n" + output
+        if code == 0 and not re.search(rb"^Error", text, re.MULTILINE):
+            return
+        if b"does not exist" in text:
+            raise ParityError("the app did not open; install it first with `parity.py install`")
+        # The first line only repeats the request, so look for one that names a problem.
+        found = re.search(rb"^.*(?:error|exception|fail).*", text, re.I | re.M)
+        problem = _first_line(found[0] if found else errors)
+        raise ParityError(
+            f"the app did not open ({problem or 'the device gave no reason'}); "
+            "wait until the device has finished starting, then try again"
+        )
+
+    def fetch(self, name: str, timeout: float = 30) -> bytes:
+        # dd stops just past the size limit. Android 8.0 has no `head -c`.
+        size = (f"bs={BLOCK}", f"count={MAX_BYTES // BLOCK + 1}")
+        file = f"files/{name}"
+        try:
+            command = ("run-as", PACKAGE, *MAIN_USER, "dd", f"if={file}", *size)
+            return self.shell(*command, timeout=timeout)
+        except ParityError as error:
+            if f"{file}: No such file" in str(error):
+                raise ParityError("the app has not saved a recording yet") from None
+            raise
+
+    def record(self, wait: float = 40, pause: float = 2) -> bytes:
+        token = secrets.token_hex(16)
+        self.shell("am", "force-stop", *MAIN_USER, PACKAGE)
+        self.open_app("--es", "auto", token)
+        time.sleep(pause)
+        self.shell("input", "keyevent", "KEYCODE_HOME")
+        time.sleep(pause)
+        self.open_app()
+        problem = "no recording yet"
+        deadline = time.monotonic() + wait
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                data = self.fetch("auto.jsonl", timeout=min(left, 30))
+                if parse(data).id == token:
+                    return data
+            except ParityError as error:
+                problem = str(error)
+            time.sleep(max(0, min(pause, deadline - time.monotonic())))
+        raise ParityError(
+            "the recording did not finish; unlock the device, keep its screen on "
+            f"and do not touch it, then try again ({problem})"
+        )
+
+
+def _first_line(data: bytes) -> str:
+    line = data[:MAX_LINE].decode(errors="replace").strip().partition("\n")[0]
+    return "".join(letter for letter in line if letter.isprintable())[:MAX_TEXT]
+
+
+def _check_free(path: Path) -> None:
+    if os.path.lexists(path):
+        raise ParityError(f"{path} already exists; choose another name")
+    if not path.parent.is_dir():
+        raise ParityError(f"{path.parent} is not a folder")
+
+
+def publish(data: bytes, path: Path) -> None:
+    """Writes the whole file or nothing, and never replaces an existing one."""
+    partial = f".parity-{secrets.token_hex(8)}"
+    try:
+        # Every step uses this one opened folder, even if its path is changed meanwhile.
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+            try:
+                with open(os.open(partial, flags, 0o600, dir_fd=folder), "wb") as file:
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                    os.link(partial, path.name, src_dir_fd=folder, dst_dir_fd=folder)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(partial, dir_fd=folder)
+        finally:
+            os.close(folder)
+    except FileExistsError:
+        raise ParityError(f"{path} already exists; choose another name") from None
+    except OSError as error:
+        raise ParityError(f"{path} could not be saved: {error.strerror}") from None
+
+
+def install_command(args: argparse.Namespace) -> int:
+    Android(args.serial).install(args.app)
+    sys.stdout.write("Installed.\n")
+    return 0
+
+
+def record_command(args: argparse.Namespace) -> int:
+    _check_free(args.output)
+    device = Android(args.serial)
+    data = device.record() if args.command == "run" else device.fetch("recording.jsonl")
+    recording = parse(data)
+    publish(data, args.output)
+    source = "real device" if recording.source == "phone" else "simulator"
+    sys.stdout.write(f"Saved {_printable(args.output)} from {recording.model} ({source}).\n")
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
+    home = os.environ.get("SIMBOX_HOME") or Path.home() / ".local/share/simbox"
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+
+    install = commands.add_parser("install", help="put the probe app on an Android device")
+    install.add_argument(
+        "app", type=Path, nargs="?", default=home / Path("parity-probe/ParityProbe.apk")
+    )
+    install.set_defaults(action=install_command)
+
+    run = commands.add_parser("run", help="run the automatic checks and save the recording")
+    save = commands.add_parser("save", help="save a recording made by hand in the app")
+    for command in (run, save):
+        command.add_argument("output", type=Path)
+        command.set_defaults(action=record_command)
+    for command in (install, run, save):
+        command.add_argument("--serial", required=True, help="which device, from `adb devices`")
 
     comparison = commands.add_parser("compare", help="compare a real device with a simulator")
     comparison.add_argument("one", type=Path)
@@ -571,13 +825,18 @@ def _printable(text: object) -> str:
 
 
 def main(arguments: list[str] | None = None) -> int:
-    """Exit 0 when nothing tested differed, 1 when something did, 2 when it could not run."""
+    """Exit 0 when nothing tested differed, 1 when something did, 2 when it could not run.
+
+    Stopping it with Ctrl-C exits 130.
+    """
     # A crash while printing would exit 1, which means that something differed.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
-    args = _parser().parse_args(arguments)
     try:
+        args = _parser().parse_args(arguments)
         return int(args.action(args))
+    except KeyboardInterrupt:
+        return 130
     except (ParityError, OSError) as error:
         sys.stderr.write(f"parity: {_printable(error)}\n")
         return 2
