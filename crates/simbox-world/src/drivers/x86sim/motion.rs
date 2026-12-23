@@ -277,7 +277,13 @@ impl X86SimDriver {
         let freeze_scan = scan_freeze_journal_locked(&self.freeze_dir(), deadline)?;
         let phone = self.resolve_target_device(&inventory, &req.selector, &freeze_scan)?;
         let folder = phone.phone_arg()?;
-        let command = format!("{} --phone '{folder}'", binary.display());
+        let entry = if is_appimage(&binary) { " x86sim" } else { "" };
+        let unpack = if self.unpacks_appimage.load(Ordering::Relaxed) {
+            "APPIMAGE_EXTRACT_AND_RUN=1 "
+        } else {
+            ""
+        };
+        let command = format!("{unpack}{}{entry} --phone '{folder}'", binary.display());
         let unusable = |now: &str, next: &str| {
             failed(
                 format!("{} is {now}", phone.device_name),
