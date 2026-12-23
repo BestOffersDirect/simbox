@@ -782,6 +782,7 @@ fn test_config(tmp: &Path) -> AndroidDriverConfig {
         kvm_override: Some(true),
         gpu_override: Some(None),
         console_auth_token_paths: Some(vec![]),
+        assume_remote_adb: false,
         console_shutdown_enabled: false,
         launch_via_tool_runner: true,
         poll_interval: Duration::from_millis(1),
@@ -1007,6 +1008,56 @@ fn probe_reports_android_capabilities_filters_abis_and_refuses_apple_steps() {
         .err()
         .unwrap();
     assert_eq!(err.code, DriverErrorCode::ProvenanceRefused);
+}
+
+#[test]
+fn probe_offers_only_verify_when_a_running_emulator_is_all_there_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    for has_emulator in [true, false] {
+        let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+            has_adb: true,
+            has_emulator,
+            devices: vec![FakeDevice {
+                serial: "emulator-5554".into(),
+                avd: "pixel".into(),
+                transport_id: Some("1".into()),
+                adb_state: "device".into(),
+                boot_completed: true,
+            }],
+            ..Default::default()
+        });
+        let driver =
+            AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+        let report = driver.probe(deadline());
+        assert_eq!(report.readiness, DriverReadiness::Degraded);
+        assert!(report.node.ready);
+        assert_eq!(report.node.supported_steps, vec![Verify]);
+
+        // Neither one that does not answer nor a broken adb can be used, and the report says which.
+        let refused = |reason: &str| {
+            let report = driver.probe(deadline());
+            assert_eq!(report.readiness, DriverReadiness::Degraded);
+            assert!(!report.node.ready, "{report:?}");
+            assert!(report.node.supported_steps.is_empty());
+            assert!(
+                report.warnings.iter().any(|w| w.contains(reason)),
+                "{report:?}"
+            );
+        };
+        state.lock().unwrap().devices[0].adb_state = "offline".into();
+        refused("starting or not responding");
+        driver.check_tools(deadline()).unwrap();
+        state.lock().unwrap().fail_inventory = true;
+        refused("adb devices -l failed");
+        assert_eq!(driver.check_tools(deadline()).is_err(), !has_emulator);
+        state.lock().unwrap().fail_inventory = false;
+
+        // A phone on a cable is not an emulator.
+        state.lock().unwrap().devices[0].serial = "R5CT000000".into();
+        let report = driver.probe(deadline());
+        assert!(!report.node.ready, "{report:?}");
+        assert!(report.node.supported_steps.is_empty());
+    }
 }
 
 // ============================================================================
@@ -2556,6 +2607,7 @@ exit 0
         kvm_override: Some(true),
         gpu_override: Some(None),
         console_auth_token_paths: Some(vec![]),
+        assume_remote_adb: false,
         console_shutdown_enabled: false,
         launch_via_tool_runner: true,
         poll_interval: Duration::from_millis(1),
@@ -3533,7 +3585,8 @@ fn avd_inventory_requires_matching_abi_and_complete_boot_files() {
     ] {
         fs::write(&config, invalid).unwrap();
         let report = driver.probe(deadline());
-        assert!(!report.node.ready);
+        // The emulator that already runs can be used, but none can be started.
+        assert_eq!(report.node.supported_steps, vec![Verify]);
         assert!(
             !report
                 .supported_runtimes
@@ -3552,7 +3605,8 @@ fn avd_inventory_requires_matching_abi_and_complete_boot_files() {
         fs::remove_file(&file).unwrap();
         write_boot_files(&sdk);
     }
-    assert!(driver.probe(deadline()).node.ready);
+    let report = driver.probe(deadline());
+    assert!(report.node.supported_steps.contains(&Boot));
 }
 
 #[test]

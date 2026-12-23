@@ -29,6 +29,8 @@ pub mod android;
 mod leased;
 pub use leased::RestoreLease;
 pub mod mac_native;
+mod motion;
+pub use motion::{Motion, Platform, PlayOutcome, PlayRequest, Reading, Sensor};
 pub mod x86sim;
 
 /// Stable machine-readable error codes emitted in CLI `--json` and MCP responses.
@@ -404,6 +406,15 @@ pub trait WorldDriver: Send + Sync {
         self.restore(store, req).map(|outcome| (outcome, None))
     }
 
+    /// Play recorded movement into the device's virtual sensors, then put back
+    /// the values they had before.
+    fn play(&self, _req: &PlayRequest) -> DriverResult<PlayOutcome> {
+        Err(DriverError::new(
+            DriverErrorCode::CapabilityUnsupported,
+            "this driver cannot play recorded movement",
+        ))
+    }
+
     /// Identity-safe stop, freeze, or disposable destroy, returning kernel `Observation`.
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome>;
 
@@ -517,6 +528,31 @@ impl DriverRegistry {
             ));
         };
         self.route_checked(StepKind::Verify, policy, deadline)
+    }
+
+    /// Recovery only looks at what still runs, so it must also work on a computer
+    /// that can use an Android emulator but not start one.
+    pub fn route_recovery(
+        &self,
+        policy: &PolicyConfig,
+        deadline: Instant,
+    ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
+        let step = StepKind::Verify;
+        match (self.route_device(policy, deadline), self.drivers.as_slice()) {
+            (Err(error), [driver])
+                if driver.backend() == BackendKind::Android
+                    && matches!(
+                        error.code,
+                        DriverErrorCode::MissingCapability | DriverErrorCode::MissingTool
+                    )
+                    && !policy.require_apple_hardware_for.contains(&step) =>
+            {
+                // Without a list, nothing could tell what still runs.
+                driver.list_devices(deadline)?;
+                Ok((driver.as_ref(), driver.probe(deadline)))
+            }
+            (routed, _) => routed,
+        }
     }
 
     /// Preserve admission decisions but report a selected driver's host/tool
@@ -635,6 +671,13 @@ impl DriverRegistry {
                     source: None,
                 });
             }
+            // The checks were cut short, so what they found missing may be there.
+            Err(RouteError::Unavailable) if crate::cancellation::is_cancelled() => {
+                return Err(DriverError::new(
+                    DriverErrorCode::CommandFailed,
+                    "stopped before it began",
+                ));
+            }
             Err(RouteError::Unavailable) => {
                 let restricted =
                     step.requires_apple() || policy.require_apple_hardware_for.contains(&step);
@@ -657,9 +700,16 @@ impl DriverRegistry {
                         "Route restricted Apple steps to a verified genuine Apple hardware node.",
                     )
                 } else {
+                    // With several candidates the reasons would not say whose they are.
+                    let reason = match reports.as_slice() {
+                        [report] if !report.warnings.is_empty() => {
+                            format!(": {}", report.warnings.join(" "))
+                        }
+                        _ => String::new(),
+                    };
                     (
                         DriverErrorCode::MissingCapability,
-                        format!("no ready node is available with capability for {step:?}"),
+                        format!("no ready node is available with capability for {step:?}{reason}"),
                         "Install the required host toolchain/runtime or enroll a node supporting this step.",
                     )
                 };

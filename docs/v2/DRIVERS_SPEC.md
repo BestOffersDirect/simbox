@@ -1202,7 +1202,9 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 
 #### Host & Tool Probing
 - **Platforms:** Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
-- **Lazy discovery:** Inspect `ANDROID_HOME`, `ANDROID_SDK_ROOT`, and `PATH` for `adb` and `emulator` (optional `avdmanager`). Missing `adb` or `emulator` -> `DriverReadiness::Unsupported`, `node.ready = false`, `DriverErrorCode::MissingTool` on mutating calls.
+- **Lazy discovery:** Inspect `ANDROID_HOME`, `ANDROID_SDK_ROOT`, and `PATH` for `adb` and `emulator` (optional `avdmanager`). Missing `adb` or `emulator` -> `DriverReadiness::Unsupported`, `node.ready = false`, `DriverErrorCode::MissingTool` on mutating calls. The exception is an emulator that is already running: `adb` alone is enough to use it, so without `emulator`, acceleration or AVD boot files the node is `Degraded` and `ready` for `Verify` only. That covers playback, capture, restore and teardown. Starting an emulator still needs everything.
+- **Local `adb` server only:** The console is always reached on this computer, so refuse with `CapabilityUnsupported` when `ADB_SERVER_SOCKET` or `ANDROID_ADB_SERVER_ADDRESS` names another one. `probe()` then reports `ready = false` with the reason.
+- **Recovery:** `reconcile` needs only `adb`, even when no emulator runs. An emulator counts as gone only when `adb devices -l` does not list it, nothing listed is unresolved and `127.0.0.1:<port>` refuses a connection. Otherwise report `Observation::Unknown`.
 - **CPU acceleration & GPU fallback:**
   - Linux: check `/dev/kvm` read/write accessibility and `emulator -accel-check`.
   - macOS: check Hypervisor.framework via `emulator -accel-check`.
@@ -1275,6 +1277,8 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 4. **Bind shutdown to the live transport.** Require console shutdown to be enabled and a confirmed, nonempty expected transport ID. Otherwise return `UnconfirmedEffect` with ownership unconfirmed. Open `127.0.0.1:<port>` from the verified serial, authenticate if required and verify `avd name`. Keep that socket open while refreshing `adb devices -l` immediately before `kill`. Require the original serial in state `device` with the same transport ID, even for an identical AVD name. On mismatch return `IdentityMismatch`. On failed verification send nothing destructive. Send `kill` only on that same socket, never reconnect or fall back to `adb emu kill`.
 5. Poll `adb devices -l` until `(serial, transport_id)` disappears within `timeout`; only then return `LifecycleTransition::Stopped` and `Observation::AllEffectsCleared`.
 6. On interrupted boot (timeout or signal), terminate the spawned process group (`SIGTERM`, 2s grace, then `SIGKILL`) and reap. If termination fails or serial ownership is uncertain, mark `ownership_unconfirmed = true` and `Observation::Unknown`.
+
+**Motion playback.** `play` holds one verified console socket for the whole recording. Read each sensor with `sensor get` before the first `sensor set`, and send nothing if either read is refused. Send readings on the recorded clock, a late one at once. At the end, after a refused reading and after cancellation, put back the earlier value of each sensor that was moved. A lost reply requires reconciliation, and nothing more is sent on that socket. The console cannot clear an override, so the sensors stay fixed until the virtual phone is moved, even across Quick Boot.
 
 ---
 

@@ -15,7 +15,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
@@ -43,6 +43,7 @@ use simbox_kernel::{
 use super::*;
 use crate::cow;
 
+mod motion;
 mod qcow2;
 use qcow2::L1Digest;
 #[cfg(test)]
@@ -111,6 +112,8 @@ pub struct AndroidDriverConfig {
     pub gpu_override: Option<Option<String>>,
     /// Explicit paths searched for emulator console auth token (tests).
     pub console_auth_token_paths: Option<Vec<PathBuf>>,
+    /// Treat `adb` as set to use another computer, whatever the environment says (tests).
+    pub assume_remote_adb: bool,
     /// Allow shutdown over a verified, bound loopback TCP console only.
     pub console_shutdown_enabled: bool,
     /// When `true`, launch `emulator` through the injected `ToolRunner` (used
@@ -132,6 +135,7 @@ impl Default for AndroidDriverConfig {
             kvm_override: None,
             gpu_override: None,
             console_auth_token_paths: None,
+            assume_remote_adb: false,
             console_shutdown_enabled: true,
             launch_via_tool_runner: false,
             poll_interval: Duration::from_millis(250),
@@ -309,6 +313,38 @@ fn parse_emulator_port(serial: &str) -> Option<u16> {
     }
     let port = port_str.parse::<u16>().ok()?;
     (port > 0).then_some(port)
+}
+
+/// Whether nothing answers where this emulator's console would be. An empty list
+/// from `adb` is not enough, as the emulator may be known to another `adb` server.
+fn console_is_closed(serial: &str, deadline: Instant) -> bool {
+    let (Some(port), Ok(timeout)) = (
+        parse_emulator_port(serial),
+        remaining_budget(deadline, Duration::from_secs(2)),
+    ) else {
+        return false;
+    };
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)
+        .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+}
+
+/// Whether the settings that `adb` reads keep it on this computer's server.
+fn is_local_adb_server(socket: &str, address: &str) -> bool {
+    let is_local_host = |host: &str| {
+        let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        matches!(host, "" | "localhost")
+            || address
+                .unwrap_or(host)
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    let is_port = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    let is_local_socket = match socket.strip_prefix("tcp:") {
+        Some(port) if is_port(port) => true,
+        Some(server) => is_local_host(server.rsplit_once(':').map_or(server, |(host, _)| host)),
+        None => socket.is_empty() || socket.starts_with("local"),
+    };
+    is_local_socket && is_local_host(address)
 }
 
 fn is_valid_transport_id(tid: &str) -> bool {
@@ -1363,7 +1399,27 @@ impl AndroidDriver {
         None
     }
 
+    /// The console is always reached on this computer. A server elsewhere would
+    /// list its own emulators under the same names and ports.
+    fn require_local_adb_server(&self) -> DriverResult<()> {
+        let [socket, address] = ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS"]
+            .map(|name| std::env::var_os(name).unwrap_or_default());
+        if self.config.assume_remote_adb
+            || !is_local_adb_server(&socket.to_string_lossy(), &address.to_string_lossy())
+        {
+            return Err(err(
+                DriverErrorCode::CapabilityUnsupported,
+                "adb is set to use another computer, and Simbox can only use emulators on this one",
+                Some(
+                    "Unset ADB_SERVER_SOCKET and ANDROID_ADB_SERVER_ADDRESS, or run Simbox on the computer that runs the emulator.",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn adb_devices(&self, adb: &Path, deadline: Instant) -> DriverResult<Vec<RawAdbDevice>> {
+        self.require_local_adb_server()?;
         let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
         let out = self.run_cmd(
             adb,
@@ -2081,7 +2137,7 @@ impl AndroidDriver {
 
     // Setup and snapshot listing are read-only. Both the flag and
     // UnconfirmedEffect independently trigger lease recovery.
-    fn before_quick_boot_effect(mut error: DriverError) -> DriverError {
+    fn before_effect(mut error: DriverError) -> DriverError {
         error.ownership_unconfirmed = false;
         if error.code == DriverErrorCode::UnconfirmedEffect {
             error.code = DriverErrorCode::IoError;
@@ -2089,7 +2145,7 @@ impl AndroidDriver {
         error
     }
 
-    fn quick_boot_command(
+    fn console_command(
         console: &mut BufReader<TcpStream>,
         dev: &ResolvedEmulator,
         line: &str,
@@ -2107,10 +2163,13 @@ impl AndroidDriver {
         if status == ConsoleStatus::Ok {
             return Ok(lines);
         }
-        let message = format!(
+        let mut message = format!(
             "bound console {line} failed for '{}' ({status:?})",
             dev.serial
         );
+        if !lines.is_empty() {
+            message = format!("{message}: {}", sanitize_single_line(&lines.join(" "), 256));
+        }
         Err(match status {
             ConsoleStatus::Ko => err(refusal, message, None),
             ConsoleStatus::Timeout => unconfirmed_err(DriverErrorCode::Timeout, message, None),
@@ -2127,7 +2186,7 @@ impl AndroidDriver {
         deadline: Instant,
         pin: impl FnOnce() -> DriverResult<QuickBootPin>,
     ) -> DriverResult<QuickBootPin> {
-        Self::quick_boot_command(
+        Self::console_command(
             console,
             dev,
             "avd stop",
@@ -2139,7 +2198,7 @@ impl AndroidDriver {
         // hash may have consumed the entire operation budget.
         let result = pin();
         let resume_deadline = Instant::now() + self.quick_boot_resume_timeout;
-        if let Err(mut error) = Self::quick_boot_command(
+        if let Err(mut error) = Self::console_command(
             console,
             dev,
             "avd start",
@@ -2543,15 +2602,15 @@ impl AndroidDriver {
         // authenticated connection for every console command in this capture.
         let mut console = self
             .bind_console(adb, dev, deadline)
-            .map_err(Self::before_quick_boot_effect)?;
-        let list = Self::quick_boot_command(
+            .map_err(Self::before_effect)?;
+        let list = Self::console_command(
             &mut console,
             dev,
             "avd snapshot list",
             deadline.min(Instant::now() + Duration::from_secs(15)),
             DriverErrorCode::CommandFailed,
         )
-        .map_err(Self::before_quick_boot_effect)?;
+        .map_err(Self::before_effect)?;
         let existing = parse_snapshot_list_tags(&list.join("\n"));
         let snapshots_name = OsStr::new("snapshots");
         let snapshots = match cow::tree_subdir(&avd, snapshots_name) {
@@ -2580,7 +2639,7 @@ impl AndroidDriver {
         // Recheck transport after the shell round trip, still holding the
         // original socket. Never reconnect to a replacement on this port.
         self.verify_transports(adb, std::slice::from_ref(dev), deadline)
-            .map_err(Self::before_quick_boot_effect)?;
+            .map_err(Self::before_effect)?;
         cow::ensure_owned(&avd, snapshots_name, &snapshots)?;
         // AOSP Saver uses mkdir-if-needed. Publish a private, already open
         // directory with NOREPLACE so save cannot confer ownership of a
@@ -2593,7 +2652,7 @@ impl AndroidDriver {
             cow::ensure_owned(&snapshots, name, &reservation.dir)
         };
         let saved = check_owner().map_err(DriverError::from).and_then(|()| {
-            Self::quick_boot_command(
+            Self::console_command(
                 &mut console,
                 dev,
                 &format!("avd snapshot save {tag}"),
@@ -2633,7 +2692,7 @@ impl AndroidDriver {
                 if !acknowledged && cow::names(&reservation.dir)?.is_empty() {
                     return reservation.cleanup_published();
                 }
-                let delete = Self::quick_boot_command(
+                let delete = Self::console_command(
                     &mut console,
                     dev,
                     &format!("avd snapshot delete {tag}"),
@@ -2741,7 +2800,7 @@ impl AndroidDriver {
 
         let mut console = self
             .bind_console(adb, dev, deadline)
-            .map_err(Self::before_quick_boot_effect)?;
+            .map_err(Self::before_effect)?;
         let actual = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
             let read = |mode| {
                 self.quick_boot_pin(&avd_dir, &pin.qb_tag, mode, deadline)
@@ -3368,6 +3427,8 @@ fn read_console_reply(
             {
                 return (lines, ConsoleStatus::Timeout);
             }
+            // A handled Ctrl-C interrupts a read with a timeout. The reply is still coming.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return (lines, ConsoleStatus::Error),
         }
     }
@@ -3432,15 +3493,20 @@ impl WorldDriver for AndroidDriver {
         &self.id
     }
 
-    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+    fn check_tools(&self, deadline: Instant) -> DriverResult<()> {
         if !is_supported_host(&self.config.host_os, &self.config.host_arch) {
             return Err(DriverError::new(
                 DriverErrorCode::UnsupportedHost,
                 "unsupported Android emulator host",
             ));
         }
-        self.require_adb()?;
-        self.require_emulator().map(|_| ())
+        let adb = self.require_adb()?;
+        self.require_local_adb_server()?;
+        // An emulator that is already there explains more than the missing program.
+        if self.find_emulator().is_none() && self.adb_devices(&adb, deadline)?.is_empty() {
+            self.require_emulator()?;
+        }
+        Ok(())
     }
 
     fn probe(&self, deadline: Instant) -> CapabilityReport {
@@ -3457,31 +3523,46 @@ impl WorldDriver for AndroidDriver {
             return report;
         }
 
-        let adb = self.find_adb();
+        // One that already runs is used through adb alone. The rest is for starting one.
+        let none_running = |adb: &Path| {
+            self.adb_devices(adb, deadline)
+                .is_ok_and(|devices| devices.is_empty())
+        };
         let emulator = self.find_emulator();
-        if adb.is_none() || emulator.is_none() {
-            let mut missing = Vec::new();
-            if adb.is_none() {
-                missing.push("adb");
+        let adb = match self.find_adb() {
+            Some(adb) if emulator.is_none() && none_running(&adb) => Err("emulator"),
+            Some(adb) => Ok(adb),
+            None if emulator.is_none() => Err("adb, emulator"),
+            None => Err("adb"),
+        };
+        let adb = match adb {
+            Ok(adb) => adb,
+            Err(missing) => {
+                let mut report = CapabilityReport::unavailable(
+                    self,
+                    false,
+                    &format!(
+                        "Missing required Android SDK tools: {missing} (set ANDROID_HOME/ANDROID_SDK_ROOT or install to PATH)"
+                    ),
+                );
+                report.host_os = host_os;
+                report.host_arch = host_arch;
+                report.readiness = DriverReadiness::Unsupported;
+                return report;
             }
-            if emulator.is_none() {
-                missing.push("emulator");
-            }
-            let mut report = CapabilityReport::unavailable(
-                self,
-                false,
-                &format!(
-                    "Missing required Android SDK tools: {} (set ANDROID_HOME/ANDROID_SDK_ROOT or install to PATH)",
-                    missing.join(", ")
-                ),
-            );
-            report.host_os = host_os;
-            report.host_arch = host_arch;
-            report.readiness = DriverReadiness::Unsupported;
-            return report;
-        }
-        let (Some(adb), Some(emulator)) = (adb, emulator) else {
-            unreachable!("checked both adb and emulator are Some above");
+        };
+        let run_emulator = |argument: &str| {
+            let timeout = remaining_budget(deadline, Duration::from_secs(5)).ok()?;
+            let arguments = vec![argument.to_owned()];
+            self.run_cmd(
+                emulator.as_ref()?,
+                arguments,
+                None,
+                0,
+                timeout,
+                DEFAULT_STDIO_LIMIT,
+            )
+            .ok()
         };
 
         let engine_version = remaining_budget(deadline, Duration::from_secs(5))
@@ -3506,34 +3587,23 @@ impl WorldDriver for AndroidDriver {
             });
 
         let kvm_available = self.probe_kvm();
-        let (accel_ok, accel_msg) = remaining_budget(deadline, Duration::from_secs(5))
-            .ok()
-            .and_then(|t| {
-                self.run_cmd(
-                    &emulator,
-                    vec!["-accel-check".to_owned()],
-                    None,
-                    0,
-                    t,
-                    DEFAULT_STDIO_LIMIT,
+        let (accel_ok, accel_msg) = run_emulator("-accel-check").map_or_else(
+            || {
+                let reason = if emulator.is_some() {
+                    "emulator -accel-check timed out or failed"
+                } else {
+                    "The 'emulator' program was not found, so Simbox can use running emulators but not start one."
+                };
+                (false, Some(reason.to_owned()))
+            },
+            |o| {
+                parse_accel_check_output(
+                    o.status_code,
+                    &String::from_utf8_lossy(&o.stdout),
+                    &String::from_utf8_lossy(&o.stderr),
                 )
-                .ok()
-            })
-            .map_or_else(
-                || {
-                    (
-                        false,
-                        Some("emulator -accel-check timed out or failed".to_owned()),
-                    )
-                },
-                |o| {
-                    parse_accel_check_output(
-                        o.status_code,
-                        &String::from_utf8_lossy(&o.stdout),
-                        &String::from_utf8_lossy(&o.stderr),
-                    )
-                },
-            );
+            },
+        );
         let effective_accel = if host_os == "linux" {
             kvm_available && accel_ok
         } else {
@@ -3542,19 +3612,7 @@ impl WorldDriver for AndroidDriver {
 
         let (gpu_available, gpu_name) = self.probe_gpu(deadline);
 
-        let avds = remaining_budget(deadline, Duration::from_secs(5))
-            .ok()
-            .and_then(|t| {
-                self.run_cmd(
-                    &emulator,
-                    vec!["-list-avds".to_owned()],
-                    None,
-                    0,
-                    t,
-                    DEFAULT_STDIO_LIMIT,
-                )
-                .ok()
-            })
+        let avds = run_emulator("-list-avds")
             .filter(|o| o.status_code == Some(0) && !o.stdout_truncated)
             .map(|o| parse_list_avds_output(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or_default();
@@ -3570,12 +3628,6 @@ impl WorldDriver for AndroidDriver {
         }
 
         let mut warnings = Vec::new();
-        if !gpu_available {
-            warnings.push(
-                "cpu-only: no hardware Vulkan/GPU detected; defaulting to -gpu swiftshader_indirect (swiftshader)"
-                    .to_owned(),
-            );
-        }
         if host_os == "linux" && !kvm_available {
             warnings.push(
                 "/dev/kvm is not readable/writable; hardware acceleration unavailable".to_owned(),
@@ -3587,9 +3639,15 @@ impl WorldDriver for AndroidDriver {
 
         let has_avd = supported_runtimes.iter().any(|r| r.starts_with("avd:"));
         if !has_avd {
-            warnings.push("No compatible AVD with verified local boot files was found.".to_owned());
+            let mut warning =
+                "No compatible AVD with verified local boot files was found.".to_owned();
+            if self.configured_sdk_roots().is_empty() {
+                warning += " Set ANDROID_HOME to the Android SDK folder.";
+            }
+            warnings.push(warning);
         }
-        let (readiness, ready, supported_steps) = if effective_accel && has_avd {
+        let can_start = effective_accel && has_avd && self.require_local_adb_server().is_ok();
+        let (readiness, ready, supported_steps) = if can_start {
             (
                 DriverReadiness::Ready,
                 true,
@@ -3602,8 +3660,30 @@ impl WorldDriver for AndroidDriver {
                 ],
             )
         } else {
-            (DriverReadiness::Degraded, false, vec![])
+            let reason = match self.adb_devices(&adb, deadline) {
+                Ok(devices) if devices.iter().any(|d| d.adb_state == "device") => None,
+                Ok(devices) if devices.is_empty() => Some("No Android emulator is running.".into()),
+                Ok(_) => Some(
+                    "An Android emulator is starting or not responding. Wait for it and try again."
+                        .into(),
+                ),
+                Err(error) => Some(error.message),
+            };
+            let is_running = reason.is_none();
+            warnings.extend(reason);
+            let steps = is_running.then_some(StepKind::Verify);
+            (
+                DriverReadiness::Degraded,
+                is_running,
+                steps.into_iter().collect(),
+            )
         };
+        if !gpu_available {
+            warnings.push(
+                "cpu-only: no hardware Vulkan/GPU detected; defaulting to -gpu swiftshader_indirect (swiftshader)"
+                    .to_owned(),
+            );
+        }
 
         CapabilityReport {
             node: NodeCapabilities {
@@ -3642,7 +3722,9 @@ impl WorldDriver for AndroidDriver {
 
     fn list_devices(&self, deadline: Instant) -> DriverResult<Vec<DeviceRecord>> {
         let adb = self.require_adb()?;
-        let inv = self.scan_adb_inventory(&adb, deadline)?;
+        let inv = self
+            .scan_adb_inventory(&adb, deadline)
+            .map_err(Self::before_effect)?;
         let mut records = Vec::with_capacity(inv.resolved.len() + inv.unresolved.len());
         for dev in inv.resolved {
             records.push(DeviceRecord {
@@ -4015,6 +4097,10 @@ impl WorldDriver for AndroidDriver {
         Ok(dev.identity())
     }
 
+    fn play(&self, req: &PlayRequest) -> DriverResult<PlayOutcome> {
+        self.play_motion(req)
+    }
+
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {
         if req.timeout.is_zero() || req.quiesce_timeout.is_zero() {
             return Err(err(
@@ -4327,10 +4413,10 @@ impl WorldDriver for AndroidDriver {
                 } else {
                     Observation::Unknown
                 }
-            } else if !inv.unresolved.is_empty() {
-                Observation::Unknown
-            } else {
+            } else if inv.unresolved.is_empty() && console_is_closed(&exp.serial, deadline) {
                 Observation::AllEffectsCleared
+            } else {
+                Observation::Unknown
             }
         } else if inv.resolved.iter().any(|d| d.avd_name == selector.name) {
             Observation::RunningAndUnfrozen
@@ -5626,6 +5712,35 @@ mod tests {
             tags,
             BTreeSet::from(["gate".to_owned(), "other".to_owned()])
         );
+    }
+
+    #[test]
+    fn only_an_adb_server_on_this_computer_is_local() {
+        for (socket, address) in [
+            ("", ""),
+            ("tcp:5037", ""),
+            ("tcp:localhost:5038", ""),
+            ("tcp:127.0.0.1:5038", ""),
+            ("tcp:127.0.0.2:5037", ""),
+            ("tcp:[::1]:5038", ""),
+            ("localfilesystem:/tmp/adb.sock", ""),
+            ("", "localhost"),
+            ("", "::1"),
+        ] {
+            assert!(is_local_adb_server(socket, address), "{socket} {address}");
+        }
+        for (socket, address) in [
+            ("tcp:192.0.2.7:5037", ""),
+            ("tcp:build-host:5037", ""),
+            ("tcp:build-host", ""),
+            ("tcp:localhost.example.com:5037", ""),
+            ("tcp:127.0.0.1.example.com:5037", ""),
+            ("vsock:2:5037", ""),
+            ("", "192.0.2.7"),
+            ("tcp:5037", "build-host"),
+        ] {
+            assert!(!is_local_adb_server(socket, address), "{socket} {address}");
+        }
     }
 
     #[test]
