@@ -325,6 +325,10 @@ fn an_iphone_gets_the_whole_recording_and_then_its_earlier_state() {
     assert_eq!(outcome.readings, 3);
     assert!(outcome.duration_ms >= 500);
     assert_eq!(outcome.worst_delay_ms, None);
+    // An app reads the turn too small, so "played" alone would mislead.
+    let shown = serde_json::to_value(&outcome).unwrap();
+    let warning = shown["warning"].as_str().unwrap();
+    assert!(warning.contains("57 times too low"), "{warning}");
     let again = Phone::new("iOS 27.2").play();
     assert_ne!(again.recording, played.recording);
 }
@@ -563,6 +567,7 @@ fn a_command_stopped_for_taking_too_long_may_still_have_worked() {
     phone.x86sim.holds(&earlier);
     let error = phone.play().result.unwrap_err();
     assert!(error.message.contains("something else changed"), "{error}");
+    assert!(error.message.contains("57 times too low"), "{error}");
 }
 
 #[test]
@@ -597,6 +602,8 @@ fn a_failure_says_whether_the_phone_still_holds_the_recording() {
     let played = phone.play();
     let error = played.result.unwrap_err();
     assert!(error.message.contains("could not be put back"), "{error:?}");
+    // It was played, so an app has read the turn too small.
+    assert!(error.message.contains("57 times too low"), "{error}");
     let clear = format!("--phone '{}' motion stop", folder.display());
     assert!(error.hint.unwrap().ends_with(&clear));
     assert_eq!(played.held.unwrap()["mode"], "play");

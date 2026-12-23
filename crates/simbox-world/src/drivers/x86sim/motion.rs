@@ -18,6 +18,16 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// moment it is over, so both ends are held for longer than that.
 const HOLD: Duration = Duration::from_millis(200);
 
+/// An app read π/180 of the rad/s that x86Sim documents and Simbox sends. Not
+/// scaled here: that could break `CMDeviceMotion`, which was not looked at.
+const SLOW_GYROSCOPE: &str = "Turning speed (raw gyroscope) reads about 57 times too low in apps. Seen with a made-up tilt on x86Sim 0.18.0; device motion was not tested";
+
+fn turns(motion: &Motion) -> bool {
+    motion.readings().iter().any(|reading| {
+        reading.sensor == Sensor::Gyroscope && reading.value.iter().any(|axis| *axis != 0.0)
+    })
+}
+
 /// What `x86sim motion` last wrote for the apps to read.
 #[derive(Deserialize)]
 struct State {
@@ -459,10 +469,13 @@ impl X86SimDriver {
                 .map_or_else(|| vec!["stop".into()], Held::arguments);
             self.motion(&binary, &folder, arguments, String::new(), COMMAND_TIMEOUT)
         });
-        let cause = played
-            .as_ref()
-            .err()
-            .map_or(String::new(), |error| format!("{}, and ", error.message));
+        let slow = turns(&req.motion).then_some(SLOW_GYROSCOPE);
+        let cause = match (&played, slow) {
+            (Err(error), _) => format!("{}, and ", error.message),
+            // The app has seen the recording, so its reader needs the warning too.
+            (Ok(()), Some(slow)) => format!("The recording was played. {slow}. Afterwards, "),
+            (Ok(()), None) => String::new(),
+        };
         if let Err(mut error) = put_back {
             error.message = format!(
                 "{cause}the earlier sensor values could not be put back: {}",
@@ -482,7 +495,11 @@ impl X86SimDriver {
                     error.hint = Some(clear);
                     return Err(error);
                 }
-                (Ok(_), _) => return Err(taken_over()),
+                (Ok(_), _) => {
+                    let mut error = taken_over();
+                    error.message.insert_str(0, &cause);
+                    return Err(error);
+                }
                 (Err(reason), _) => return Err(unreadable(Some(error), reason)),
             }
         }
@@ -504,6 +521,7 @@ impl X86SimDriver {
                 readings: req.motion.readings().len(),
                 duration_ms: duration.as_millis() as u64,
                 worst_delay_ms: None,
+                warning: slow.map(Into::into),
             }),
             Err(error) => {
                 let mut error = settled(error);
@@ -524,6 +542,20 @@ mod tests {
             sensor,
             value: [x, 0.0, -1.0],
         }
+    }
+
+    #[test]
+    fn only_a_recording_that_turns_gets_the_gyroscope_warning() {
+        let turning = |gyroscope| {
+            let still = Reading {
+                value: gyroscope,
+                ..reading(0, Sensor::Gyroscope, 0.0)
+            };
+            let readings = vec![reading(0, Sensor::Accelerometer, 1.0), still];
+            turns(&Motion::new(Platform::Ios, readings).unwrap())
+        };
+        assert!(!turning([0.0, -0.0, 0.0]));
+        assert!(turning([0.0, 0.0, -0.01]));
     }
 
     #[test]

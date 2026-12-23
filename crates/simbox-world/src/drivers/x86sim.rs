@@ -1974,20 +1974,24 @@ impl WorldDriver for X86SimDriver {
         };
 
         report.engine_version = check.version.clone();
-        for asset in &check.missing_assets {
+        // What stops use goes into `warnings`, which the routing error repeats.
+        if !check.ready {
             report
-                .limitations
-                .push(format!("missing x86sim asset: {asset}"));
+                .warnings
+                .push("x86Sim is not ready, see `x86sim check`.".into());
+        }
+        for asset in &check.missing_assets {
+            report.warnings.push(format!("x86Sim is missing: {asset}."));
         }
         for blocker in &check.boot_blockers {
             report
-                .limitations
-                .push(format!("x86sim boot blocker: {blocker}"));
+                .warnings
+                .push(format!("x86Sim cannot start another phone: {blocker}."));
         }
         if check.darling_failed {
             report
-                .limitations
-                .push("rootless Darling check failed".into());
+                .warnings
+                .push("x86Sim's rootless Darling check failed.".into());
         } else if !check.rootless_darling {
             let darling_bin = self
                 .cfg
@@ -2021,8 +2025,8 @@ impl WorldDriver for X86SimDriver {
         }
         if downloaded_runtimes.is_empty() {
             report
-                .limitations
-                .push("no downloaded Apple Simulator runtimes found".into());
+                .warnings
+                .push("No downloaded Apple Simulator runtime was found.".into());
         }
         report.supported_runtimes = downloaded_runtimes;
         report.supported_platforms = platforms.into_iter().collect();
@@ -2060,13 +2064,18 @@ impl WorldDriver for X86SimDriver {
         let is_ready = check.ready
             && !check.darling_failed
             && check.missing_assets.is_empty()
-            && check.boot_blockers.is_empty()
             && !report.supported_runtimes.is_empty();
 
         if is_ready {
             report.node.ready = true;
-            report.node.supported_steps = SUPPORTED_STEPS.to_vec();
-            report.readiness = if report.gpu_available && cgroup_available {
+            // No room for another phone must not hide the ones already running.
+            let can_start = check.boot_blockers.is_empty();
+            report.node.supported_steps = if can_start {
+                SUPPORTED_STEPS.to_vec()
+            } else {
+                vec![StepKind::Verify]
+            };
+            report.readiness = if can_start && report.gpu_available && cgroup_available {
                 DriverReadiness::Ready
             } else {
                 DriverReadiness::Degraded
