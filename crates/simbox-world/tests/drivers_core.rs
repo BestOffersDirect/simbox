@@ -60,6 +60,8 @@ fn teardown(name: &str) -> TeardownRequest {
     }
 }
 
+type Check = Box<dyn FnMut() -> DriverResult<()> + Send>;
+
 struct Mock {
     id: SafeSegment,
     backend: BackendKind,
@@ -71,6 +73,8 @@ struct Mock {
     restore_identity: Option<DeviceIdentity>,
     calls: AtomicUsize,
     failure: Mutex<Option<DriverError>>,
+    time_given: Mutex<Duration>,
+    check: Mutex<Option<Check>>,
     observation: Mutex<Observation>,
     scan: Option<Arc<Barrier>>,
 }
@@ -88,6 +92,8 @@ impl Mock {
             restore_identity: None,
             calls: AtomicUsize::new(0),
             failure: Mutex::new(None),
+            time_given: Mutex::new(Duration::ZERO),
+            check: Mutex::new(None),
             observation: Mutex::new(Observation::RunningAndUnfrozen),
             scan: None,
         }
@@ -125,6 +131,9 @@ impl WorldDriver for Mock {
             _ => unreachable!(),
         };
         r
+    }
+    fn check_teardown(&self, _: &TeardownRequest) -> DriverResult<()> {
+        self.check.lock().unwrap().as_mut().map_or(Ok(()), |f| f())
     }
     fn list_devices(&self, _: Instant) -> DriverResult<Vec<DeviceRecord>> {
         unreachable!()
@@ -211,6 +220,7 @@ impl WorldDriver for Mock {
     }
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.time_given.lock().unwrap() = req.timeout;
         if let Some(error) = self.failure.lock().unwrap().take() {
             return Err(error);
         }
@@ -630,6 +640,106 @@ fn wrong_active_target_and_unconfirmed_request_retain_the_grant() {
 }
 
 #[test]
+fn a_teardown_the_driver_refuses_never_starts_cooling() {
+    let driver = Mock::new("linux", LinuxX86Sim);
+    let c = coordinator(&driver, "a");
+    let mut grant = acquire(&c, &driver, "a");
+    let mut short = teardown("a");
+    short.timeout = Duration::from_nanos(1);
+    let refusal = || {
+        Err(DriverError::new(
+            DriverErrorCode::CapabilityUnsupported,
+            "no",
+        ))
+    };
+    let checks: [(Check, _, _); 2] = [
+        (
+            Box::new(refusal),
+            teardown("a"),
+            DriverErrorCode::CapabilityUnsupported,
+        ),
+        // The check used up all the time there was.
+        (Box::new(|| Ok(())), short, DriverErrorCode::Timeout),
+    ];
+    for (check, request, code) in checks {
+        *driver.check.lock().unwrap() = Some(check);
+        let Err(TeardownLeaseError::RetainedActive { grant: kept, error }) =
+            c.cool_and_teardown(&driver, grant, &request)
+        else {
+            panic!()
+        };
+        assert_eq!(error.code, code);
+        assert_eq!(driver.calls(), 0);
+        assert!(matches!(c.snapshot().unwrap().state, SlotState::Leased(_)));
+        grant = kept;
+    }
+    // The lease can be given back and taken again.
+    c.release_leased(grant).unwrap();
+    *driver.check.lock().unwrap() = None;
+    let grant = acquire(&c, &driver, "a");
+    c.cool_and_teardown(&driver, grant, &teardown("a")).unwrap();
+    assert_eq!(driver.calls(), 1);
+}
+
+/// A journal on a disk that is busy until the given moment.
+struct BusyLog(Log, Arc<Mutex<Instant>>);
+impl Journal for BusyLog {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        self.0.load()
+    }
+    fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        let until = *self.1.lock().unwrap();
+        while Instant::now() < until {
+            std::thread::yield_now();
+        }
+        self.0.append(entry)
+    }
+}
+
+#[test]
+fn time_spent_on_the_lease_counts_against_a_teardown() {
+    let busy = Duration::from_millis(500);
+    for timeout in [TIMEOUT, busy] {
+        let driver = Mock::new("linux", LinuxX86Sim);
+        let until = Arc::new(Mutex::new(Instant::now()));
+        let c = LeaseCoordinator::new(
+            SlotBinding {
+                node_id: driver.node_id().clone(),
+                backend: driver.backend(),
+                device: selector("a").expected_identity.unwrap(),
+            },
+            LeaseFencingTable::open(id("a"), BusyLog(Log::default(), until.clone())).unwrap(),
+        );
+        let owner = RunId::new("owner").unwrap();
+        let grant = c
+            .acquire_leased(&driver, &selector("a"), owner, deadline())
+            .unwrap();
+        *driver.check.lock().unwrap() = Some(Box::new(move || {
+            *until.lock().unwrap() = Instant::now() + busy;
+            Ok(())
+        }));
+        let request = TeardownRequest {
+            timeout,
+            ..teardown("a")
+        };
+        let result = c.cool_and_teardown(&driver, grant, &request);
+        if timeout > busy {
+            result.unwrap();
+            assert!(*driver.time_given.lock().unwrap() <= timeout - busy);
+        } else {
+            let Err(TeardownLeaseError::RetainedCooling { grant, error }) = result else {
+                panic!()
+            };
+            assert_eq!(error.code, DriverErrorCode::Timeout);
+            assert_eq!(driver.calls(), 0);
+            c.finish_cooling_teardown(&driver, grant, &request).unwrap();
+        }
+        assert_eq!(driver.calls(), 1);
+        assert_eq!(c.snapshot().unwrap().state, SlotState::Idle);
+    }
+}
+
+#[test]
 fn cooling_grant_cannot_dispatch_to_another_slot_and_can_retry() {
     let a = Mock::new("first", LinuxX86Sim);
     let b = Mock::new("second", LinuxX86Sim);
@@ -845,6 +955,31 @@ fn released_grant_retries_begin_cool_and_completes_teardown() {
     assert_eq!(error.code, DriverErrorCode::LeaseFenced);
     assert_eq!(b.calls(), 0);
     assert!(matches!(cb.snapshot().unwrap().state, SlotState::Leased(_)));
+
+    *a.check.lock().unwrap() = Some(Box::new(|| {
+        Err(DriverError::new(
+            DriverErrorCode::CapabilityUnsupported,
+            "no",
+        ))
+    }));
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        ca.cool_released_and_teardown(&a, grant, &teardown("a"))
+    else {
+        panic!("expected RetainedReleased when the driver refuses");
+    };
+    assert_eq!(error.code, DriverErrorCode::CapabilityUnsupported);
+    assert_eq!(a.calls(), 0);
+    *a.check.lock().unwrap() = None;
+
+    let mut short = teardown("a");
+    short.timeout = Duration::from_nanos(1);
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        ca.cool_released_and_teardown(&a, grant, &short)
+    else {
+        panic!("expected RetainedReleased when no time is left");
+    };
+    assert_eq!(error.code, DriverErrorCode::Timeout);
+    assert_eq!(a.calls(), 0);
 
     ca.cool_released_and_teardown(&a, grant, &teardown("a"))
         .unwrap();
