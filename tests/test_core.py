@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.client
 import io
@@ -24,10 +25,13 @@ from simbox.core.archive import (
     verify_sha256,
 )
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_json,
     atomic_write_text,
     ensure_free_disk_space,
+    open_locked,
     read_bounded_regular_bytes,
+    unlock_and_close,
 )
 from simbox.core.host import is_software_vulkan_gpu, parse_mount_fstype
 from simbox.core.net import (
@@ -1194,3 +1198,40 @@ class TestCoreSubprocAndHost:
                 resume=False,
             )
         assert not dest4.exists() and not part4.exists() and not meta4.exists()
+
+
+def test_open_locked_refuses_unsafe_files_and_tightens_private_ones(tmp_path: Path) -> None:
+    lock = tmp_path / "lock"
+    os.mkfifo(lock)
+    with pytest.raises(LockFileTypeError):
+        open_locked(lock)
+    lock.unlink()
+    lock.touch()
+    lock.chmod(0o666)
+
+    fd = open_locked(lock, private=True)
+    try:
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+        with pytest.raises(BlockingIOError):
+            open_locked(lock, blocking=False)
+    finally:
+        unlock_and_close(fd)
+    unlock_and_close(open_locked(lock, blocking=False))
+
+
+def test_open_locked_refuses_a_lock_file_replaced_while_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "lock"
+    real_flock = fcntl.flock
+
+    def flock_after_removal(fd: int, operation: int) -> None:
+        monkeypatch.setattr(fcntl, "flock", real_flock)
+        lock.unlink()
+        lock.touch()
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock_after_removal)
+    with pytest.raises(OSError, match="Lock file was replaced"):
+        open_locked(lock)
+    unlock_and_close(open_locked(lock, blocking=False))
