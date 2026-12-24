@@ -21,12 +21,14 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from simbox.core.fs import (
     atomic_write_json,
     fsync_dir,
+    fsync_dir_strict,
     read_bounded_regular_bytes,
     remove_path_force,
 )
@@ -1837,18 +1839,6 @@ def find_held_simlock_cooling_barriers(
     return held
 
 
-def is_simlock_cooling_barrier_held(
-    paths: SimboxPaths,
-    resource: str,
-    *,
-    timeout_seconds: float = 10.0,
-) -> bool:
-    """Return True if ``resource`` currently has an unbroken in-flight cooling barrier held."""
-    return bool(
-        find_held_simlock_cooling_barriers(paths, (resource,), timeout_seconds=timeout_seconds)
-    )
-
-
 class _TombstoneWriteError(OSError):
     """Structured error raised when writing/syncing a released-lease tombstone fails."""
 
@@ -1881,19 +1871,7 @@ def _is_released_tombstone_present(leases_dir: Path, lease_id: str) -> bool:
     return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
 
 
-def _fsync_dir_strict(directory: Path) -> None:
-    """Sync ``directory`` to disk and propagate any open or ``fsync`` ``OSError``."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    dir_fd = os.open(directory, flags)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+_fsync_dir_strict = partial(fsync_dir_strict, follow_symlinks=False)
 
 
 def _write_released_tombstone_locked(
@@ -2238,11 +2216,6 @@ def _read_lease_file_status(
         detail="Expired or stale lease." if is_expired else "Active lease.",
     )
     return ("ok", lease, None)
-
-
-def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
-    _status, lease, _err = _read_lease_file_status(lease_path, now)
-    return lease
 
 
 @dataclass(frozen=True)
