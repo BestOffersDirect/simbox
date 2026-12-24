@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -167,10 +167,6 @@ _CALLSTACK_APPLE_PLATFORMS: frozenset[str] = frozenset(
     {"ios", "ipados", "watchos", "tvos", "visionos", "xros"}
 )
 
-VALID_XTOOL_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"dev", "build", "test", "setup", "sdk", "version", "release", "sign", "deploy"}
-)
-
 _XTOOL_SUBCOMMAND_STEPS: dict[str, StepKind] = {
     "dev": StepKind.BUILD,
     "build": StepKind.BUILD,
@@ -182,6 +178,8 @@ _XTOOL_SUBCOMMAND_STEPS: dict[str, StepKind] = {
     "release": StepKind.RELEASE,
     "deploy": StepKind.RELEASE,
 }
+
+VALID_XTOOL_SUBCOMMANDS: frozenset[str] = frozenset(_XTOOL_SUBCOMMAND_STEPS)
 
 _SEMVER_RE = re.compile(
     r"(?<![\w.])v?([0-9]{1,9})\.([0-9]{1,9})(?:\.([0-9]{1,9}))?(?![\w.]|\.[0-9])"
@@ -253,28 +251,36 @@ def _validate_safe_arg(value: object, label: str, *, max_len: int = 512) -> str:
     return value
 
 
-def _discover_nodes_for_interop(
+def _interop_candidates(
     paths: SimboxPaths,
     *,
-    spec: SimboxProjectSpec | None = None,
-    remote_client: RemoteMeshClient | None = None,
-    registry: DriverRegistry | None = None,
-    executors: Mapping[str, tuple[NodeCapabilityManifest, SimboxDriver]] | None = None,
-    nodes: Sequence[NodeCapabilityManifest] | None = None,
-) -> tuple[dict[str, SimboxDriver], list[NodeCapabilityManifest]]:
-    if executors is not None:
-        executor_map: dict[str, SimboxDriver] = {nid: drv for nid, (_, drv) in executors.items()}
-        raw_manifests = list(nodes) if nodes is not None else [m for m, _ in executors.values()]
-        return executor_map, apply_spec_policies_to_manifests(spec, raw_manifests)
-    executor_map, discovered = discover_fabric_executors(
-        paths,
-        registry=registry,
-        remote_client=remote_client,
-        spec=spec,
+    spec: SimboxProjectSpec | None,
+    policy: PolicyConfig | None,
+    remote_client: RemoteMeshClient | None,
+    registry: DriverRegistry | None,
+    executors: Mapping[str, tuple[NodeCapabilityManifest, SimboxDriver]] | None,
+    nodes: Sequence[NodeCapabilityManifest] | None,
+    target_node_id: str | None,
+) -> tuple[PolicyRouter, dict[str, SimboxDriver], list[NodeCapabilityManifest]]:
+    router = PolicyRouter(
+        policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    if nodes is not None:
-        return executor_map, apply_spec_policies_to_manifests(spec, nodes)
-    return executor_map, discovered
+    if executors is not None:
+        drivers = {nid: drv for nid, (_, drv) in executors.items()}
+        raw = list(nodes) if nodes is not None else [m for m, _ in executors.values()]
+        manifests = apply_spec_policies_to_manifests(spec, raw)
+    else:
+        drivers, manifests = discover_fabric_executors(
+            paths, registry=registry, remote_client=remote_client, spec=spec
+        )
+        if nodes is not None:
+            manifests = apply_spec_policies_to_manifests(spec, nodes)
+    if target_node_id is not None:
+        target = validate_fabric_slug(target_node_id, "target_node_id")
+        manifests = [m for m in manifests if m.node_id == target]
+        if not manifests:
+            raise FabricError(f"Target node {target!r} not found among fabric nodes")
+    return router, drivers, manifests
 
 
 # ---------------------------------------------------------------------------
@@ -357,35 +363,23 @@ def probe_interop_status(
         metadata=simlock_meta,
     )
 
-    ad_bin = shutil.which("agent-device")
-    ad_ver = _probe_tool_version(ad_bin) if ad_bin else None
-    tools["agent-device"] = InteropToolStatus(
-        tool="agent-device",
-        available=ad_bin is not None,
-        binary_path=ad_bin,
-        version=ad_ver,
-        fallback_available=True,
-        detail=(
-            f"agent-device CLI available at {ad_bin}"
-            if ad_bin
-            else "agent-device CLI not installed; session binding and dry-run argv builders work."
-        ),
-    )
-
-    maestro_bin = shutil.which("maestro")
-    maestro_ver = _probe_tool_version(maestro_bin) if maestro_bin else None
-    tools["maestro"] = InteropToolStatus(
-        tool="maestro",
-        available=maestro_bin is not None,
-        binary_path=maestro_bin,
-        version=maestro_ver,
-        fallback_available=True,
-        detail=(
-            f"Maestro CLI available at {maestro_bin}"
-            if maestro_bin
-            else "Maestro CLI not installed; stdlib flow validator & native subset runner active."
-        ),
-    )
+    for tool, label, fallback in (
+        ("agent-device", "agent-device", "session binding and dry-run argv builders work."),
+        ("maestro", "Maestro", "stdlib flow validator & native subset runner active."),
+    ):
+        binary = shutil.which(tool)
+        tools[tool] = InteropToolStatus(
+            tool=tool,
+            available=binary is not None,
+            binary_path=binary,
+            version=_probe_tool_version(binary) if binary else None,
+            fallback_available=True,
+            detail=(
+                f"{label} CLI available at {binary}"
+                if binary
+                else f"{label} CLI not installed; {fallback}"
+            ),
+        )
 
     xt = probe_xtool_status(paths, env_overrides=env_overrides)
     tools["xtool"] = InteropToolStatus(
@@ -2357,36 +2351,27 @@ def _format_simlock_duration(seconds: int | float) -> str:
 
 
 def _parse_simlock_duration_value(raw: Any, *, default_unit: str = "s") -> float | None:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        try:
-            num = float(raw)
-        except OverflowError:
-            return None
-        if not math.isfinite(num) or num <= 0.0:
-            return None
-        return num / 1000.0 if default_unit == "ms" else num
+    unit = "ms" if default_unit == "ms" else "s"
     if isinstance(raw, str):
         match = _DURATION_TOKEN_RE.match(raw.strip())
         if match is None:
             return None
-        try:
-            num = float(match.group(1))
-        except (OverflowError, ValueError):
-            return None
-        if not math.isfinite(num) or num <= 0.0:
-            return None
-        unit = (match.group(2) or default_unit).lower()
-        if unit == "ms":
-            return num / 1000.0
-        if unit == "s":
-            return num
-        if unit == "m":
-            return num * 60.0
-        if unit == "h":
-            return num * 3600.0
-    return None
+        raw, unit = match[1], (match[2] or default_unit).lower()
+    elif isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        num = float(raw)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    if unit == "ms":
+        return num / 1000.0
+    if unit == "m":
+        return num * 60.0
+    if unit == "h":
+        return num * 3600.0
+    return num if unit == "s" else None
 
 
 def _has_cli_flag(help_text: str, flag: str) -> bool:
@@ -2394,41 +2379,26 @@ def _has_cli_flag(help_text: str, flag: str) -> bool:
 
 
 def _parse_simlock_deadline_value(raw: Any, *, epoch_unit: str = "auto") -> datetime | None:
-    if isinstance(raw, bool):
-        return None
     if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
+        raw = raw.strip()
+        if not raw:
             return None
-        parsed_iso = _parse_iso_utc(stripped)
+        parsed_iso = _parse_iso_utc(raw)
         if parsed_iso is not None:
             return parsed_iso
-        if epoch_unit == "ms" and re.match(r"^[0-9]+(?:\.[0-9]+)?\Z", stripped):
-            try:
-                num = float(stripped)
-            except (OverflowError, ValueError):
-                return None
-            if not math.isfinite(num):
-                return None
-            try:
-                return datetime.fromtimestamp(num / 1000.0, tz=UTC)
-            except (OverflowError, OSError, ValueError):
-                return None
-        return None
-    if isinstance(raw, (int, float)):
-        try:
-            num = float(raw)
-        except OverflowError:
+        if epoch_unit != "ms" or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
             return None
+    elif isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        num = float(raw)
         if not math.isfinite(num):
             return None
         if epoch_unit == "ms" or num >= 1e11:
             num /= 1000.0
-        try:
-            return datetime.fromtimestamp(num, tz=UTC)
-        except (OverflowError, OSError, ValueError):
-            return None
-    return None
+        return datetime.fromtimestamp(num, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _probe_external_simlock_cli(
@@ -2440,45 +2410,26 @@ def _probe_external_simlock_cli(
 ) -> _ExternalSimlockProbe:
     """Probe ``<simlock_bin> --help`` under ``LC_ALL=C`` to verify Callstack simlock CLI."""
     probe_timeout = min(max(timeout, 0.5), 5.0)
+
+    def unsupported(reason: str) -> _ExternalSimlockProbe:
+        warning = sanitize_warning(f"{reason}; using built-in flock lease manager.")
+        return _ExternalSimlockProbe(False, None, simlock_bin, warning=warning)
+
     try:
         proc = run_argv(
-            [simlock_bin, "--help"],
-            timeout=probe_timeout,
-            c_locale=True,
-            error_cls=FabricError,
+            [simlock_bin, "--help"], timeout=probe_timeout, c_locale=True, error_cls=FabricError
         )
     except (SimboxError, OSError) as exc:
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter=None,
-            binary_path=simlock_bin,
-            warning=sanitize_warning(
-                f"Failed to probe external simlock CLI at {simlock_bin} ({exc}); "
-                "using built-in flock lease manager."
-            ),
-        )
+        return unsupported(f"Failed to probe external simlock CLI at {simlock_bin} ({exc})")
     if proc.returncode != 0:
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter=None,
-            binary_path=simlock_bin,
-            warning=sanitize_warning(
-                f"External simlock --help exited {proc.returncode} at {simlock_bin}; "
-                "using built-in flock lease manager."
-            ),
-        )
+        return unsupported(f"External simlock --help exited {proc.returncode} at {simlock_bin}")
     help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    has_lease = _SIMLOCK_SUBCMD_LEASE_RE.search(help_text) is not None
-    has_release = _SIMLOCK_SUBCMD_RELEASE_RE.search(help_text) is not None
-    if not (has_lease and has_release):
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter=None,
-            binary_path=simlock_bin,
-            warning=sanitize_warning(
-                f"External simlock CLI at {simlock_bin} does not advertise supported "
-                "Callstack 'lease' and 'release' subcommands; using built-in flock lease manager."
-            ),
+    if not (
+        _SIMLOCK_SUBCMD_LEASE_RE.search(help_text) and _SIMLOCK_SUBCMD_RELEASE_RE.search(help_text)
+    ):
+        return unsupported(
+            f"External simlock CLI at {simlock_bin} does not advertise supported "
+            "Callstack 'lease' and 'release' subcommands"
         )
     flag_text = help_text
     if require_detach and not _has_cli_flag(flag_text, "--detach"):
@@ -2493,26 +2444,9 @@ def _probe_external_simlock_cli(
                 flag_text = f"{flag_text}\n{lease_help.stdout or ''}\n{lease_help.stderr or ''}"
     supports_detach = _has_cli_flag(flag_text, "--detach")
     version = _probe_tool_version(simlock_bin) if include_version else None
-    if require_detach and not supports_detach:
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter="callstack-simlock",
-            binary_path=simlock_bin,
-            version=version,
-            supports_json=_has_cli_flag(flag_text, "--json"),
-            supports_timeout=_has_cli_flag(flag_text, "--timeout"),
-            supports_ttl=_has_cli_flag(flag_text, "--ttl"),
-            supports_duration=_has_cli_flag(flag_text, "--duration"),
-            supports_detach=False,
-            supports_device=_has_cli_flag(flag_text, "--device"),
-            supports_platform=_has_cli_flag(flag_text, "--platform"),
-            warning=sanitize_warning(
-                f"External simlock CLI at {simlock_bin} does not advertise '--detach' "
-                "required for one-shot lease acquisition; using built-in flock lease manager."
-            ),
-        )
+    missing_detach = require_detach and not supports_detach
     return _ExternalSimlockProbe(
-        supported=True,
+        supported=not missing_detach,
         adapter="callstack-simlock",
         binary_path=simlock_bin,
         version=version,
@@ -2523,57 +2457,57 @@ def _probe_external_simlock_cli(
         supports_detach=supports_detach,
         supports_device=_has_cli_flag(flag_text, "--device"),
         supports_platform=_has_cli_flag(flag_text, "--platform"),
+        warning=(
+            sanitize_warning(
+                f"External simlock CLI at {simlock_bin} does not advertise '--detach' "
+                "required for one-shot lease acquisition; using built-in flock lease manager."
+            )
+            if missing_detach
+            else None
+        ),
     )
 
 
-def _is_explicit_deadline_value(raw: Any) -> bool:
-    """Return True when a deadline field carries an explicit non-null, non-blank value."""
-    if raw is None:
-        return False
-    return not (isinstance(raw, str) and not raw.strip())
+def _lease_deadline(lease_id: str, raw: Any, unit: str) -> _ExternalSimlockLeaseInfo:
+    deadline = _parse_simlock_deadline_value(raw, epoch_unit=unit)
+    return _ExternalSimlockLeaseInfo(
+        lease_id, expires_at=deadline, invalid_deadline=deadline is None
+    )
 
 
-def _extract_lease_metadata_from_mapping(
-    sources: Sequence[Mapping[str, Any]],
-) -> tuple[datetime | None, float | None, bool]:
-    """Return ``(expires_at, ttl_seconds, invalid_deadline)`` from parsed JSON lease mappings."""
+def _lease_duration(lease_id: str, raw: Any, unit: str) -> _ExternalSimlockLeaseInfo:
+    ttl = _parse_simlock_duration_value(raw, default_unit=unit)
+    return _ExternalSimlockLeaseInfo(
+        lease_id, ttl_seconds=ttl, invalid_deadline=ttl is None and raw is not None
+    )
+
+
+def _json_lease(lease_id: str, sources: Sequence[Mapping[str, Any]]) -> _ExternalSimlockLeaseInfo:
+    # Deadline kind takes priority over nesting. Durations prefer the nested lease first.
+    for unit, keys in (
+        ("ms", ("ttlDeadline", "ttl_deadline")),
+        ("auto", ("expiresAt", "expires_at", "deadline", "expiration", "expires")),
+    ):
+        for src in sources:
+            for key in keys:
+                value = src.get(key)
+                if value is not None and not (isinstance(value, str) and not value.strip()):
+                    return _lease_deadline(lease_id, value, unit)
+    milliseconds = ("ttlMs", "ttl_ms", "durationMs", "duration_ms")
+    seconds = (
+        "ttlSeconds",
+        "ttl_seconds",
+        "durationSeconds",
+        "duration_seconds",
+        "ttl",
+        "duration",
+    )
     for src in sources:
-        for dl_key in ("ttlDeadline", "ttl_deadline"):
-            if dl_key in src:
-                raw_dl = src[dl_key]
-                if not _is_explicit_deadline_value(raw_dl):
-                    continue
-                parsed_dl = _parse_simlock_deadline_value(raw_dl, epoch_unit="ms")
-                if parsed_dl is not None:
-                    return parsed_dl, None, False
-                return None, None, True
-    for src in sources:
-        for exp_key in ("expiresAt", "expires_at", "deadline", "expiration", "expires"):
-            if exp_key in src:
-                raw_exp = src[exp_key]
-                if not _is_explicit_deadline_value(raw_exp):
-                    continue
-                parsed_exp = _parse_simlock_deadline_value(raw_exp)
-                if parsed_exp is not None:
-                    return parsed_exp, None, False
-                return None, None, True
-    for src in sources:
-        for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
-            if ms_key in src:
-                parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
-                return None, parsed_ttl, parsed_ttl is None and src[ms_key] is not None
-        for sec_key in (
-            "ttlSeconds",
-            "ttl_seconds",
-            "durationSeconds",
-            "duration_seconds",
-            "ttl",
-            "duration",
-        ):
-            if sec_key in src:
-                parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
-                return None, parsed_ttl, parsed_ttl is None and src[sec_key] is not None
-    return None, None, False
+        for unit, duration_keys in (("ms", milliseconds), ("s", seconds)):
+            for key in duration_keys:
+                if key in src:
+                    return _lease_duration(lease_id, src[key], unit)
+    return _ExternalSimlockLeaseInfo(lease_id)
 
 
 def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseInfo | None:
@@ -2582,92 +2516,47 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
     if not text:
         return None
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    json_candidates = [text]
+    candidates = [text]
     if len(lines) > 1:
-        json_candidates.extend(reversed(lines))
-    for blob in json_candidates:
+        candidates.extend(reversed(lines))
+    for blob in candidates:
         if not blob.startswith("{"):
             continue
         with contextlib.suppress(ValueError, RecursionError):
             parsed = strict_json_loads(blob)
-            if isinstance(parsed, Mapping):
-                nested_lease = parsed.get("lease")
-                sources: list[Mapping[str, Any]] = []
-                if isinstance(nested_lease, Mapping):
-                    sources.append(nested_lease)
-                sources.append(parsed)
-                raw_id: Any = None
-                for src in sources:
-                    raw_id = src.get("lease_id") or src.get("leaseId") or src.get("id")
-                    if isinstance(raw_id, str) and raw_id.strip():
-                        break
-                    raw_id = None
-                if isinstance(raw_id, str):
-                    candidate = raw_id.strip()
-                    if _LEASE_ID_RE.match(candidate):
-                        expires_at, ttl_seconds, invalid_deadline = (
-                            _extract_lease_metadata_from_mapping(sources)
-                        )
-                        return _ExternalSimlockLeaseInfo(
-                            lease_id=candidate,
-                            expires_at=expires_at,
-                            ttl_seconds=ttl_seconds,
-                            invalid_deadline=invalid_deadline,
-                        )
-    lease_id: str | None = None
+            if not isinstance(parsed, Mapping):
+                continue
+            nested = parsed.get("lease")
+            sources = [nested, parsed] if isinstance(nested, Mapping) else [parsed]
+            for src in sources:
+                raw = src.get("lease_id") or src.get("leaseId") or src.get("id")
+                if not isinstance(raw, str) or not (candidate := raw.strip()):
+                    continue
+                if _LEASE_ID_RE.match(candidate):
+                    return _json_lease(candidate, sources)
+                break
+
     match = _SIMLOCK_TEXT_LEASE_ID_RE.search(text)
-    if match is not None:
-        candidate = match.group(1).strip()
-        if _LEASE_ID_RE.match(candidate):
-            lease_id = candidate
-    elif len(lines) == 1 and _LEASE_ID_RE.match(lines[0]):
-        lease_id = lines[0]
-    if lease_id is None:
+    lease_id = match[1].strip() if match else text
+    if not _LEASE_ID_RE.match(lease_id):
         return None
 
-    expires_at = None
-    invalid_deadline = False
-    ttl_dl_matches = list(_SIMLOCK_TEXT_TTL_DEADLINE_RE.finditer(text))
-    ttl_dl_spans = [(m.start(), m.end()) for m in ttl_dl_matches]
-    for ttl_dl_match in ttl_dl_matches:
-        raw_tok = ttl_dl_match.group(1)
-        if raw_tok.lower() == "null":
+    # A null ttl-deadline still owns its span, including the embedded "deadline".
+    spans: list[tuple[int, int]] = []
+    for match in _SIMLOCK_TEXT_TTL_DEADLINE_RE.finditer(text):
+        if match[1].lower() != "null":
+            return _lease_deadline(lease_id, match[1], "ms")
+        spans.append(match.span())
+    for match in _SIMLOCK_TEXT_EXPIRES_RE.finditer(text):
+        if any(match.start() < end and match.end() > start for start, end in spans):
             continue
-        expires_at = _parse_simlock_deadline_value(raw_tok, epoch_unit="ms")
-        if expires_at is None:
-            invalid_deadline = True
-        break
-    if expires_at is None and not invalid_deadline:
-        for exp_match in _SIMLOCK_TEXT_EXPIRES_RE.finditer(text):
-            if any(
-                exp_match.start() < span_end and exp_match.end() > span_start
-                for span_start, span_end in ttl_dl_spans
-            ):
-                continue
-            raw_tok = exp_match.group(1)
-            if raw_tok.lower() == "null":
-                continue
-            expires_at = _parse_simlock_deadline_value(raw_tok)
-            if expires_at is None:
-                invalid_deadline = True
-            break
-    ttl_seconds = None
-    if expires_at is None and not invalid_deadline:
-        ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
-        if ttl_ms_match is not None:
-            ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
-            invalid_deadline = ttl_seconds is None
-        else:
-            ttl_match = _SIMLOCK_TEXT_TTL_RE.search(text)
-            if ttl_match is not None:
-                ttl_seconds = _parse_simlock_duration_value(ttl_match.group(1), default_unit="s")
-                invalid_deadline = ttl_seconds is None
-    return _ExternalSimlockLeaseInfo(
-        lease_id=lease_id,
-        expires_at=expires_at,
-        ttl_seconds=ttl_seconds,
-        invalid_deadline=invalid_deadline,
-    )
+        if match[1].lower() != "null":
+            return _lease_deadline(lease_id, match[1], "auto")
+    for pattern, unit in ((_SIMLOCK_TEXT_TTL_MS_RE, "ms"), (_SIMLOCK_TEXT_TTL_RE, "s")):
+        match = pattern.search(text)
+        if match:
+            return _lease_duration(lease_id, match[1], unit)
+    return _ExternalSimlockLeaseInfo(lease_id)
 
 
 def acquire_simlock_lease(
@@ -3902,10 +3791,10 @@ def list_simlock_leases(
 ) -> tuple[SimlockLease, ...]:
     """List current built-in simlock leases stored under ``SIMBOX_HOME/interop/leases``."""
     leases_dir = _simlock_leases_dir(paths)
-    found: list[SimlockLease] = []
     with _simlock_dir_lock(leases_dir):
         now = datetime.now(UTC)
-        parsed_entries: list[tuple[Path, SimlockLease]] = []
+        canonical: set[tuple[str, str, str]] = set()
+        entries: list[tuple[SimlockLease, tuple[str, str, str], bool]] = []
         for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
             if not entry.name.endswith(".json"):
                 continue
@@ -3917,29 +3806,19 @@ def list_simlock_leases(
                 )
             if status != "ok" or lease is None:
                 continue
-            parsed_entries.append((entry, lease))
-        # CodeRabbit R34 #2: Canonical records are authoritative over surviving non-canonical
-        # legacy duplicates carrying the exact same `(canonical_key, lease_id, backend_mode)`.
-        canonical_keys: set[tuple[str, str, str]] = {
-            (
-                canonical_simlock_resource_key(lease.resource),
-                lease.lease_id,
-                lease.backend_mode,
-            )
-            for entry, lease in parsed_entries
-            if entry.name == f"{canonical_simlock_resource_key(lease.resource)}.json"
-        }
-        for entry, lease in parsed_entries:
-            canon_key = canonical_simlock_resource_key(lease.resource)
-            if (
-                entry.name != f"{canon_key}.json"
-                and (canon_key, lease.lease_id, lease.backend_mode) in canonical_keys
-            ):
-                continue
-            if lease.expired and not include_expired:
-                continue
-            found.append(lease)
-    return tuple(found)
+            resource = canonical_simlock_resource_key(lease.resource)
+            key = (resource, lease.lease_id, lease.backend_mode)
+            primary = entry.name == f"{resource}.json"
+            if primary:
+                canonical.add(key)
+            entries.append((lease, key, primary))
+
+        # An expired canonical record also supersedes a surviving legacy duplicate.
+        return tuple(
+            lease
+            for lease, key, primary in entries
+            if (primary or key not in canonical) and (not lease.expired or include_expired)
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -4095,26 +3974,18 @@ def bind_agent_device_session(
                 preset = dspec.preset
                 break
 
-    router = PolicyRouter(
-        policy if policy is not None else (spec.policy if spec is not None else None)
-    )
-    executor_map, manifests = _discover_nodes_for_interop(
+    router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
+        policy=policy,
         remote_client=remote_client,
         registry=registry,
         executors=executors,
         nodes=nodes,
+        target_node_id=target_node_id,
     )
-    route_manifests = manifests
-    if target_node_id is not None:
-        clean_target = validate_fabric_slug(target_node_id, "target_node_id")
-        route_manifests = [m for m in manifests if m.node_id == clean_target]
-        if not route_manifests:
-            raise FabricError(f"Target node {clean_target!r} not found among fabric nodes")
-
     decision = router.select_node(
-        route_manifests,
+        manifests,
         RouteRequirements(step=StepKind.DEV_RUN, platform=clean_plat),
     )
     selected = decision.selected_node
@@ -4156,19 +4027,7 @@ def bind_agent_device_session(
         ),
     )
     suggested = build_agent_device_command("status", binding=binding)
-    return AgentDeviceBinding(
-        device_name=binding.device_name,
-        node_id=binding.node_id,
-        backend=binding.backend,
-        platform=binding.platform,
-        preset=binding.preset,
-        udid=binding.udid,
-        transport=binding.transport,
-        binary_path=binding.binary_path,
-        available=binding.available,
-        suggested_open_argv=suggested,
-        detail=binding.detail,
-    )
+    return replace(binding, suggested_open_argv=suggested)
 
 
 def run_agent_device_command(
@@ -4183,16 +4042,14 @@ def run_agent_device_command(
     """Execute (or dry-run) an allowlisted ``agent-device`` command against a resolved binding."""
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
     argv = build_agent_device_command(action, binding=binding, app=app, args=args)
+    report = partial(AgentDeviceExecResult, action=action, argv=argv, binding=binding)
     if dry_run:
-        return AgentDeviceExecResult(
+        return report(
             ok=True,
-            action=action,
-            argv=argv,
             exit_code=None,
             stdout="",
             stderr="",
             dry_run=True,
-            binding=binding,
             detail=f"Dry-run prepared agent-device command: {' '.join(argv)}",
         )
     if binding.transport != "local":
@@ -4208,15 +4065,12 @@ def run_agent_device_command(
         )
     proc = run_argv(argv, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
     ok = proc.returncode == 0
-    return AgentDeviceExecResult(
+    return report(
         ok=ok,
-        action=action,
-        argv=argv,
         exit_code=proc.returncode,
         stdout=sanitize_detail(proc.stdout),
         stderr=sanitize_detail(proc.stderr),
         dry_run=False,
-        binding=binding,
         detail=(
             f"agent-device {action} succeeded."
             if ok
@@ -4238,6 +4092,11 @@ class MaestroStep:
     command: str
     args: Any
     raw_line: int
+
+    def _result(
+        self, detail: str, *, ok: bool = False, skipped: bool = False, **data: Any
+    ) -> MaestroRunStepResult:
+        return MaestroRunStepResult(self.index, self.command, ok, skipped, detail, data)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -5203,116 +5062,50 @@ def _resolve_external_maestro_device_id(
     return clean_id
 
 
-def _normalize_a11y_tree_payload(tree_res: DriverActionResult) -> Any:
-    raw_tree = tree_res.data.get("elements")
-    if raw_tree is None:
-        raw_tree = tree_res.data.get("tree", [])
-    return sanitize_json_data(raw_tree)
+def _a11y_elements(result: DriverActionResult) -> Any:
+    elements = result.data.get("elements")
+    return result.data.get("tree", []) if elements is None else elements
+
+
+def _a11y_unsupported(result: DriverActionResult) -> bool:
+    return result.data.get("supported") is False or result.data.get("unsupported") is True
 
 
 def _run_native_assertion_step(
     step: MaestroStep,
     driver: SimboxDriver,
-    selected: NodeCapabilityManifest,
-    clean_dev: str,
-    clean_timeout: float,
+    backend: BackendKind,
+    device: str,
+    timeout: float,
 ) -> MaestroRunStepResult:
-    selector, selector_err = _validate_native_assertion_selector(step.command, step.args)
-    if selector_err is not None or selector is None:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=selector_err or f"Invalid selector for {step.command!r}.",
-        )
-    field, needle = selector
+    selector, error = _validate_native_assertion_selector(step.command, step.args)
+    if error is not None or selector is None:
+        return step._result(error or f"Invalid selector for {step.command!r}.")
     if not isinstance(driver, SweepCapableDriver):
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=(
-                f"Backend {selected.backend.value!r} does not support accessibility "
-                f"assertions for {step.command!r}; install Maestro CLI for full support"
-            ),
+        return step._result(
+            f"Backend {backend.value!r} does not support accessibility "
+            f"assertions for {step.command!r}; install Maestro CLI for full support"
         )
-    tree_res = driver.capture_accessibility_tree(clean_dev, timeout=clean_timeout)
-    if (
-        not tree_res.ok
-        or tree_res.data.get("supported") is False
-        or tree_res.data.get("unsupported") is True
-        or tree_res.data.get("parse_failed") is True
-    ):
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=sanitize_detail(tree_res.detail or "Failed to read UI tree"),
-        )
-    raw_tree = tree_res.data.get("elements")
-    if raw_tree is None:
-        raw_tree = tree_res.data.get("tree", [])
-    matched, truncated = _tree_matches_selector(raw_tree, field, needle)
-    sel_desc = f"{needle!r}" if field == "any" else f"{field}={needle!r}"
-    if step.command == "assertNotVisible":
-        if matched:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
-                skipped=False,
-                detail=f"{step.command}({sel_desc}) failed: element was visible.",
-            )
-        if truncated:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
-                skipped=False,
-                detail=(
-                    f"{step.command}({sel_desc}) failed: accessibility tree exceeded traversal "
-                    f"budget ({_MAX_A11Y_TREE_NODES} nodes); assertNotVisible is inconclusive."
-                ),
-                data={"truncated": True},
-            )
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=True,
-            skipped=False,
-            detail=f"{step.command}({sel_desc}) passed.",
-        )
+    tree = driver.capture_accessibility_tree(device, timeout=timeout)
+    if not tree.ok or _a11y_unsupported(tree) or tree.data.get("parse_failed") is True:
+        return step._result(sanitize_detail(tree.detail or "Failed to read UI tree"))
 
-    if matched:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=True,
-            skipped=False,
-            detail=f"{step.command}({sel_desc}) passed.",
-        )
+    field, needle = selector
+    matched, truncated = _tree_matches_selector(_a11y_elements(tree), field, needle)
+    description = repr(needle) if field == "any" else f"{field}={needle!r}"
+    assertion = f"{step.command}({description})"
+    negative = step.command == "assertNotVisible"
     if truncated:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=(
-                f"{step.command}({sel_desc}) failed: accessibility tree exceeded traversal "
-                f"budget ({_MAX_A11Y_TREE_NODES} nodes) before a match was found."
-            ),
-            data={"truncated": True},
+        reason = "; assertNotVisible is inconclusive." if negative else " before a match was found."
+        return step._result(
+            f"{assertion} failed: accessibility tree exceeded traversal "
+            f"budget ({_MAX_A11Y_TREE_NODES} nodes){reason}",
+            truncated=True,
         )
-    return MaestroRunStepResult(
-        index=step.index,
-        command=step.command,
-        ok=False,
-        skipped=False,
-        detail=f"{step.command}({sel_desc}) failed: element not visible.",
-    )
+    if matched != negative:
+        return step._result(f"{assertion} passed.", ok=True)
+    reason = "element was visible." if negative else "element not visible."
+    return step._result(f"{assertion} failed: {reason}")
 
 
 def _parse_wait_animation_seconds(
@@ -5348,111 +5141,126 @@ def _parse_wait_animation_seconds(
 def _run_native_wait_for_animation(
     step: MaestroStep,
     driver: SimboxDriver,
-    selected: NodeCapabilityManifest,
-    clean_dev: str,
-    clean_timeout: float,
+    backend: BackendKind,
+    device: str,
+    timeout: float,
 ) -> MaestroRunStepResult:
-    wait_seconds, err = _parse_wait_animation_seconds(step.args, clean_timeout)
-    if err is not None or wait_seconds is None:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=err or "Invalid waitForAnimationToEnd arguments.",
-        )
+    wait_seconds, error = _parse_wait_animation_seconds(step.args, timeout)
+    if error is not None or wait_seconds is None:
+        return step._result(error or "Invalid waitForAnimationToEnd arguments.")
     if not isinstance(driver, SweepCapableDriver):
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
+        return step._result(
+            f"Backend {backend.value!r} does not support accessibility-tree "
+            "stability polling for 'waitForAnimationToEnd'; install Maestro CLI for full support.",
             skipped=True,
-            detail=(
-                f"Backend {selected.backend.value!r} does not support accessibility-tree "
-                "stability polling for 'waitForAnimationToEnd'; "
-                "install Maestro CLI for full support."
-            ),
         )
-    poll_interval = 0.05
+    interval = 0.05
     deadline = time.monotonic() + wait_seconds
-    prev_tree: Any = None
-    has_prev = False
+    previous: Any = None
     polls = 0
     while True:
         remaining = deadline - time.monotonic()
-        if polls > 0 and remaining <= 0:
+        if polls and remaining <= 0:
             break
-        per_call_timeout = max(0.05, min(clean_timeout, remaining if remaining > 0 else 0.05))
-        tree_res = driver.capture_accessibility_tree(clean_dev, timeout=per_call_timeout)
-        if tree_res.data.get("supported") is False or tree_res.data.get("unsupported") is True:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
+        tree = driver.capture_accessibility_tree(
+            device, timeout=max(interval, min(timeout, remaining))
+        )
+        if _a11y_unsupported(tree):
+            return step._result(
+                sanitize_detail(
+                    tree.detail
+                    or f"waitForAnimationToEnd requires accessibility-tree stability polling, "
+                    f"which is unsupported on {backend.value!r}; install Maestro CLI."
+                ),
                 skipped=True,
-                detail=sanitize_detail(
-                    tree_res.detail
-                    or (
-                        f"waitForAnimationToEnd requires accessibility-tree stability polling, "
-                        f"which is unsupported on {selected.backend.value!r}; install Maestro CLI."
+            )
+        if not tree.ok or tree.data.get("parse_failed") is True:
+            if tree.data.get("timed_out") is not True:
+                return step._result(
+                    sanitize_detail(
+                        tree.detail or "Failed to capture accessibility tree during animation wait."
                     )
-                ),
-            )
-        if not tree_res.ok or tree_res.data.get("parse_failed") is True:
-            if tree_res.data.get("timed_out") is True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(poll_interval, remaining))
-                continue
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
-                skipped=False,
-                detail=sanitize_detail(
-                    tree_res.detail or "Failed to capture accessibility tree during animation wait."
-                ),
-            )
-        cur_tree = _normalize_a11y_tree_payload(tree_res)
-        polls += 1
-        now_mono = time.monotonic()
-        if has_prev and cur_tree == prev_tree and now_mono <= deadline:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=True,
-                skipped=False,
-                detail=f"Accessibility tree stabilized after {polls} poll(s).",
-                data={
-                    "polls": polls,
-                    "stabilized": True,
-                    "timed_out": False,
-                    "status": "stabilized",
-                },
-            )
-        prev_tree = cur_tree
-        has_prev = True
-        remaining = deadline - now_mono
+                )
+            remaining = deadline - time.monotonic()
+        else:
+            current = sanitize_json_data(_a11y_elements(tree))
+            polls += 1
+            now = time.monotonic()
+            if polls > 1 and current == previous and now <= deadline:
+                return step._result(
+                    f"Accessibility tree stabilized after {polls} poll(s).",
+                    ok=True,
+                    polls=polls,
+                    stabilized=True,
+                    timed_out=False,
+                    status="stabilized",
+                )
+            previous = current
+            remaining = deadline - now
         if remaining <= 0:
             break
-        time.sleep(min(poll_interval, remaining))
-    return MaestroRunStepResult(
-        index=step.index,
-        command=step.command,
+        time.sleep(min(interval, remaining))
+    return step._result(
+        f"waitForAnimationToEnd timed out after {wait_seconds:.2f}s ({polls} poll(s)) "
+        "before accessibility tree stabilized; continuing flow.",
         ok=True,
-        skipped=False,
-        detail=(
-            f"waitForAnimationToEnd timed out after {wait_seconds:.2f}s ({polls} poll(s)) "
-            "before accessibility tree stabilized; continuing flow."
-        ),
-        data={
-            "polls": polls,
-            "timeout_seconds": round(wait_seconds, 3),
-            "stabilized": False,
-            "timed_out": True,
-            "status": "timed_out",
-        },
+        polls=polls,
+        timeout_seconds=round(wait_seconds, 3),
+        stabilized=False,
+        timed_out=True,
+        status="timed_out",
+    )
+
+
+def _run_native_step(
+    step: MaestroStep,
+    driver: SimboxDriver,
+    backend: BackendKind,
+    device: str,
+    timeout: float,
+    bundle_id: str | None,
+    screenshot_dir: Path,
+) -> MaestroRunStepResult:
+    command, args = step.command, step.args
+    if command in ("launchApp", "stopApp"):
+        override = args.get("appId") if isinstance(args, Mapping) else None
+        target = override if isinstance(override, str) else bundle_id
+        if not target:
+            return step._result(f"{command} requires appId in flow frontmatter or --bundle-id.")
+        if command == "launchApp":
+            result = driver.launch_app(device, validate_driver_bundle_id(target), timeout=timeout)
+            fallback = f"Launched {target}"
+        elif isinstance(driver, AppTerminateCapableDriver):
+            result = driver.terminate_app(
+                device, validate_driver_bundle_id(target), timeout=timeout
+            )
+            fallback = f"Terminated {target}"
+        else:
+            return step._result(
+                f"Backend {backend.value!r} does not support scoped app "
+                "termination (stopApp) without shutting down the simulator.",
+                skipped=True,
+            )
+        return step._result(sanitize_detail(result.detail or fallback), ok=result.ok)
+    if command == "takeScreenshot":
+        name = args if isinstance(args, str) and args else f"step-{step.index}"
+        stem = validate_fabric_slug(name.removesuffix(".png"), "screenshot_name")
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        path = screenshot_dir / f"{stem}.png"
+        result = driver.screenshot(device, path, timeout=timeout)
+        return step._result(
+            sanitize_detail(result.detail or f"Saved screenshot to {path}"),
+            ok=result.ok,
+            path=str(path),
+        )
+    if command in ("assertVisible", "assertNotVisible"):
+        return _run_native_assertion_step(step, driver, backend, device, timeout)
+    if command == "waitForAnimationToEnd":
+        return _run_native_wait_for_animation(step, driver, backend, device, timeout)
+    return step._result(
+        f"Native subset runner does not implement {command!r}; "
+        "install Maestro CLI to execute interactive gesture steps.",
+        skipped=True,
     )
 
 
@@ -5496,26 +5304,18 @@ def run_maestro_flow(
         else (paths.home / "interop" / "maestro-screenshots")
     )
 
-    router = PolicyRouter(
-        policy if policy is not None else (spec.policy if spec is not None else None)
-    )
-    executor_map, manifests = _discover_nodes_for_interop(
+    router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
+        policy=policy,
         remote_client=remote_client,
         registry=registry,
         executors=executors,
         nodes=nodes,
+        target_node_id=target_node_id,
     )
-    route_manifests = manifests
-    if target_node_id is not None:
-        clean_target = validate_fabric_slug(target_node_id, "target_node_id")
-        route_manifests = [m for m in manifests if m.node_id == clean_target]
-        if not route_manifests:
-            raise FabricError(f"Target node {clean_target!r} not found among fabric nodes")
-
     decision = router.select_node(
-        route_manifests,
+        manifests,
         RouteRequirements(step=StepKind.TEST, platform=validate_fabric_slug(platform, "platform")),
     )
     selected = decision.selected_node
@@ -5544,15 +5344,18 @@ def run_maestro_flow(
                     "other launch options. Use external Maestro for these options."
                 )
 
+    report = partial(
+        MaestroRunResult,
+        mode=mode,
+        flow=flow,
+        node_id=selected.node_id,
+        backend=selected.backend,
+        device=clean_dev,
+        dry_run=bool(dry_run),
+    )
     if dry_run:
-        return MaestroRunResult(
+        return report(
             ok=True,
-            mode=mode,
-            flow=flow,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            device=clean_dev,
-            dry_run=True,
             exit_code=None,
             steps_executed=0,
             step_results=(),
@@ -5569,28 +5372,20 @@ def run_maestro_flow(
                 hint=("Target a local node or pass --native to run portable steps via the driver."),
             )
         resolved_device_id = _resolve_external_maestro_device_id(selected, driver, clean_dev)
-        if not allow_run_script:
-            with _materialize_maestro_snapshot(paths, bundle) as snapshot_flow_path:
-                flow_arg = str(snapshot_flow_path)
-                if flow_arg.startswith("-"):
-                    flow_arg = os.path.abspath(flow_arg)
-                cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
-                proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
-        else:
-            flow_arg = flow.path or str(flow_path)
+        source = (
+            contextlib.nullcontext(flow.path or str(flow_path))
+            if allow_run_script
+            else _materialize_maestro_snapshot(paths, bundle)
+        )
+        with source as verified_path:
+            flow_arg = str(verified_path)
             if flow_arg.startswith("-"):
                 flow_arg = os.path.abspath(flow_arg)
             cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
             proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
         ok = proc.returncode == 0
-        return MaestroRunResult(
+        return report(
             ok=ok,
-            mode="external",
-            flow=flow,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            device=clean_dev,
-            dry_run=False,
             exit_code=proc.returncode,
             steps_executed=len(flow.steps),
             step_results=(),
@@ -5603,150 +5398,24 @@ def run_maestro_flow(
             ),
         )
 
-    # Built-in portable native runner over SimboxDriver + SweepCapableDriver
     step_results: list[MaestroRunStepResult] = []
-    all_ok = True
     for step in flow.steps:
-        if step.command == "launchApp":
-            target_app = (
-                step.args.get("appId")
-                if isinstance(step.args, Mapping) and isinstance(step.args.get("appId"), str)
-                else effective_bundle
-            )
-            if not target_app:
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=False,
-                        detail="launchApp requires appId in flow frontmatter or --bundle-id.",
-                    )
-                )
-                all_ok = False
-                break
-            res = driver.launch_app(
-                clean_dev, validate_driver_bundle_id(target_app), timeout=clean_timeout
-            )
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=res.ok,
-                    skipped=False,
-                    detail=sanitize_detail(res.detail or f"Launched {target_app}"),
-                )
-            )
-            if not res.ok:
-                all_ok = False
-                break
-        elif step.command == "stopApp":
-            target_app = (
-                step.args.get("appId")
-                if isinstance(step.args, Mapping) and isinstance(step.args.get("appId"), str)
-                else effective_bundle
-            )
-            if not target_app:
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=False,
-                        detail="stopApp requires appId in flow frontmatter or --bundle-id.",
-                    )
-                )
-                all_ok = False
-                break
-            if not isinstance(driver, AppTerminateCapableDriver):
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=True,
-                        detail=(
-                            f"Backend {selected.backend.value!r} does not support scoped app "
-                            "termination (stopApp) without shutting down the simulator."
-                        ),
-                    )
-                )
-                all_ok = False
-                break
-            res = driver.terminate_app(
-                clean_dev, validate_driver_bundle_id(target_app), timeout=clean_timeout
-            )
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=res.ok,
-                    skipped=False,
-                    detail=sanitize_detail(res.detail or f"Terminated {target_app}"),
-                )
-            )
-            if not res.ok:
-                all_ok = False
-                break
-        elif step.command == "takeScreenshot":
-            raw_name = (
-                step.args if isinstance(step.args, str) and step.args else f"step-{step.index}"
-            )
-            safe_stem = validate_fabric_slug(raw_name.removesuffix(".png"), "screenshot_name")
-            clean_shot_dir.mkdir(parents=True, exist_ok=True)
-            out_png = clean_shot_dir / f"{safe_stem}.png"
-            res = driver.screenshot(clean_dev, out_png, timeout=clean_timeout)
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=res.ok,
-                    skipped=False,
-                    detail=sanitize_detail(res.detail or f"Saved screenshot to {out_png}"),
-                    data={"path": str(out_png)},
-                )
-            )
-            if not res.ok:
-                all_ok = False
-                break
-        elif step.command in ("assertVisible", "assertNotVisible"):
-            step_res = _run_native_assertion_step(step, driver, selected, clean_dev, clean_timeout)
-            step_results.append(step_res)
-            if not step_res.ok:
-                all_ok = False
-                break
-        elif step.command == "waitForAnimationToEnd":
-            step_res = _run_native_wait_for_animation(
-                step, driver, selected, clean_dev, clean_timeout
-            )
-            step_results.append(step_res)
-            if not step_res.ok:
-                all_ok = False
-                break
-        else:
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=False,
-                    skipped=True,
-                    detail=(
-                        f"Native subset runner does not implement {step.command!r}; "
-                        "install Maestro CLI to execute interactive gesture steps."
-                    ),
-                )
-            )
-            all_ok = False
+        result = _run_native_step(
+            step,
+            driver,
+            selected.backend,
+            clean_dev,
+            clean_timeout,
+            effective_bundle,
+            clean_shot_dir,
+        )
+        step_results.append(result)
+        if not result.ok:
             break
 
-    return MaestroRunResult(
+    all_ok = not step_results or bool(step_results[-1].ok)
+    return report(
         ok=all_ok,
-        mode="native",
-        flow=flow,
-        node_id=selected.node_id,
-        backend=selected.backend,
-        device=clean_dev,
-        dry_run=False,
         exit_code=0 if all_ok else 1,
         steps_executed=len(step_results),
         step_results=tuple(step_results),
@@ -5861,7 +5530,6 @@ def probe_xtool_status(
     env_overrides: Mapping[str, str] | None = None,
 ) -> XtoolProbe:
     """Probe ``xtool`` version (detecting 2.0+), Swift toolchain, and XCTest platform files."""
-    _ = paths
     xtool_bin = shutil.which("xtool")
     raw_ver = _probe_tool_version(xtool_bin) if xtool_bin else None
     semver = _parse_semver(raw_ver)
@@ -5873,16 +5541,15 @@ def probe_xtool_status(
     swift_str = str(swift_path_obj) if swift_path_obj is not None else shutil.which("swift")
 
     xctest = probe_xctest_platform(env_overrides)
-    detail_parts: list[str] = []
-    if xtool_bin:
-        ver_label = raw_ver or "unknown version"
-        detail_parts.append(f"xtool found ({ver_label})")
-        if is_v2:
-            detail_parts.append("v2+ supported")
-    else:
-        detail_parts.append("xtool not installed on PATH")
-    detail_parts.append("swift ready" if swift_str else "swift missing")
-    detail_parts.append(
+    details = [
+        f"xtool found ({raw_ver or 'unknown version'})"
+        if xtool_bin
+        else "xtool not installed on PATH"
+    ]
+    if is_v2:
+        details.append("v2+ supported")
+    details.append("swift ready" if swift_str else "swift missing")
+    details.append(
         "XCTest platform ready" if xctest.available else "XCTest platform not configured"
     )
     return XtoolProbe(
@@ -5895,7 +5562,7 @@ def probe_xtool_status(
         swift_path=swift_str,
         xctest_platform_available=xctest.available,
         xctest_platform_dir=str(xctest.platform_dir) if xctest.platform_dir is not None else None,
-        detail="; ".join(detail_parts) + ".",
+        detail="; ".join(details) + ".",
     )
 
 
@@ -5907,33 +5574,30 @@ def inspect_xtool_workspace(workspace_dir: Path | str) -> XtoolWorkspace:
     if not root.is_dir():
         raise FabricError(f"Workspace directory does not exist: {root}")
 
-    config_path: Path | None = None
-    for name in ("xtool.yml", "xtool.yaml"):
-        cand = root / name
-        if os.path.lexists(cand):
-            if cand.is_symlink():
-                raise FabricError(f"Refusing to read symlink config: {cand}")
-            if cand.is_file():
-                config_path = cand
-                break
+    def find_file(label: str, *names: str) -> Path | None:
+        for name in names:
+            path = root / name
+            if os.path.lexists(path):
+                if path.is_symlink():
+                    raise FabricError(f"Refusing to read symlink {label}: {path}")
+                if path.is_file():
+                    return path
+        return None
 
-    pkg_path = root / "Package.swift"
-    has_pkg = False
-    if os.path.lexists(pkg_path):
-        if pkg_path.is_symlink():
-            raise FabricError(f"Refusing to read symlink Package.swift: {pkg_path}")
-        has_pkg = pkg_path.is_file()
+    def read(path: Path) -> str:
+        return read_bounded_regular_bytes(path, MAX_XTOOL_CONFIG_BYTES).decode(
+            "utf-8", errors="replace"
+        )
 
+    config_path = find_file("config", "xtool.yml", "xtool.yaml")
+    pkg_path = find_file("Package.swift", "Package.swift")
     product_name: str | None = None
     bundle_id: str | None = None
     deployment_target: str | None = None
     warnings: list[str] = []
 
     if config_path is not None:
-        raw_cfg = read_bounded_regular_bytes(config_path, MAX_XTOOL_CONFIG_BYTES).decode(
-            "utf-8", errors="replace"
-        )
-        for line in raw_cfg.splitlines():
+        for line in read(config_path).splitlines():
             clean = _strip_yaml_comment(line).strip()
             match = _YAML_KEY_RE.match(clean)
             if match is None:
@@ -5947,20 +5611,16 @@ def inspect_xtool_workspace(workspace_dir: Path | str) -> XtoolWorkspace:
             elif key in ("deploymentTarget", "deployment_target", "iosVersion") and val:
                 deployment_target = sanitize_detail(val)[:64]
 
-    if has_pkg:
-        raw_pkg = read_bounded_regular_bytes(pkg_path, MAX_XTOOL_CONFIG_BYTES).decode(
-            "utf-8", errors="replace"
-        )
+    if pkg_path is not None:
+        raw_pkg = read(pkg_path)
         if product_name is None:
             m = _SWIFT_PKG_NAME_STRICT_RE.search(raw_pkg)
             if m is not None:
                 product_name = sanitize_detail(m.group(1))[:128]
 
-    if config_path is not None and has_pkg:
-        fmt = "xtool-swiftpm"
-    elif config_path is not None:
-        fmt = "xtool-only"
-    elif has_pkg:
+    if config_path is not None:
+        fmt = "xtool-swiftpm" if pkg_path is not None else "xtool-only"
+    elif pkg_path is not None:
         fmt = "swiftpm-only"
         warnings.append("Found Package.swift without xtool.yml; run 'xtool dev' or add xtool.yml.")
     else:
@@ -5970,7 +5630,7 @@ def inspect_xtool_workspace(workspace_dir: Path | str) -> XtoolWorkspace:
     return XtoolWorkspace(
         root=str(root),
         config_path=str(config_path) if config_path is not None else None,
-        package_swift_path=str(pkg_path) if has_pkg else None,
+        package_swift_path=str(pkg_path) if pkg_path is not None else None,
         product_name=product_name,
         bundle_id=bundle_id,
         deployment_target=deployment_target,
@@ -6013,25 +5673,17 @@ def run_xtool_command(
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
 
     step = _XTOOL_SUBCOMMAND_STEPS[subcommand]
-    router = PolicyRouter(
-        policy if policy is not None else (spec.policy if spec is not None else None)
-    )
-    executor_map, manifests = _discover_nodes_for_interop(
+    router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
+        policy=policy,
         remote_client=remote_client,
         registry=registry,
         executors=executors,
         nodes=nodes,
+        target_node_id=target_node_id,
     )
-    route_manifests = manifests
-    if target_node_id is not None:
-        clean_target = validate_fabric_slug(target_node_id, "target_node_id")
-        route_manifests = [m for m in manifests if m.node_id == clean_target]
-        if not route_manifests:
-            raise FabricError(f"Target node {clean_target!r} not found among fabric nodes")
-
-    decision = router.select_node(route_manifests, RouteRequirements(step=step))
+    decision = router.select_node(manifests, RouteRequirements(step=step))
     selected = decision.selected_node
     if selected is None:
         raise FabricError(f"No policy-compliant node available for xtool {subcommand!r}")
@@ -6042,17 +5694,20 @@ def run_xtool_command(
     xtool_bin = os.path.abspath(raw_xtool_bin) if raw_xtool_bin is not None else None
     xtool_arg = "--version" if subcommand == "version" else subcommand
     argv = (xtool_bin or "xtool", xtool_arg, *clean_extra)
+    report = partial(
+        XtoolRunResult,
+        subcommand=subcommand,
+        step=step,
+        node_id=selected.node_id,
+        backend=selected.backend,
+        provenance=selected.provenance,
+        policy_rule=applied_rule,
+        argv=argv,
+    )
     if dry_run:
-        return XtoolRunResult(
+        return report(
             ok=True,
-            subcommand=subcommand,
-            step=step,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            provenance=selected.provenance,
-            policy_rule=applied_rule,
             dry_run=True,
-            argv=argv,
             exit_code=None,
             detail=(
                 f"Dry-run routed 'xtool {subcommand}' (step={step.value}) to "
@@ -6081,16 +5736,9 @@ def run_xtool_command(
             error_cls=FabricError,
         )
     except SubprocessError as exc:
-        return XtoolRunResult(
+        return report(
             ok=False,
-            subcommand=subcommand,
-            step=step,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            provenance=selected.provenance,
-            policy_rule=applied_rule,
             dry_run=False,
-            argv=argv,
             exit_code=exc.returncode,
             stdout=sanitize_detail(exc.stdout),
             stderr=sanitize_detail(exc.stderr),
@@ -6098,16 +5746,9 @@ def run_xtool_command(
         )
 
     ok = proc.returncode == 0
-    return XtoolRunResult(
+    return report(
         ok=ok,
-        subcommand=subcommand,
-        step=step,
-        node_id=selected.node_id,
-        backend=selected.backend,
-        provenance=selected.provenance,
-        policy_rule=applied_rule,
         dry_run=False,
-        argv=argv,
         exit_code=proc.returncode,
         stdout=sanitize_detail(proc.stdout),
         stderr=sanitize_detail(proc.stderr),
