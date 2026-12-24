@@ -73,12 +73,22 @@ def test_deletions_moves_and_uncounted_files_are_free(repo: Path) -> None:
         "docs/a.html",
         "README.md",
         "Cargo.lock",
+        "web/package-lock.json",
+        "web/pnpm-lock.yaml",
         "examples/motion/a.jsonl",
     ):
         write(repo, path, 600, path)
     result = check(repo)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "adds 0 lines" in result.stdout
+
+
+@pytest.mark.parametrize("path", ["deploy/block.yaml", "src/unlock.json"])
+def test_names_that_only_end_like_a_lockfile_count(repo: Path, path: str) -> None:
+    write(repo, path, 501)
+    result = check(repo)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "adds 501 lines" in result.stdout
 
 
 @pytest.mark.parametrize(
