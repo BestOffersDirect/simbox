@@ -1321,6 +1321,22 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
     assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
     assert get_x86sim_status(paths).tag == "v0.12.6"
 
+    # Interrupt after the manifest is saved: the link and the manifest must still agree, even
+    # when the saved manifest is damaged.
+    manifest_v1 = paths.x86sim_manifest_file.read_bytes() + b"damaged"
+    paths.x86sim_manifest_file.write_bytes(manifest_v1)
+
+    def interrupt_result(**_kw: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.native.installer.X86SimInstallStatus", interrupt_result)
+        with pytest.raises(KeyboardInterrupt):
+            install_x86sim(paths, tag="v0.12.7")
+    assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
+    assert paths.x86sim_manifest_file.read_bytes() == manifest_v1
+    paths.x86sim_manifest_file.write_bytes(manifest_v1.removesuffix(b"damaged"))
+
     def fail_top_manifest(path: Path, data: object) -> None:
         if path == paths.x86sim_manifest_file:
             raise OSError("simulated ENOSPC")
@@ -1730,16 +1746,16 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
         "simbox.native.installer", fromlist=["atomic_write_json"]
     ).atomic_write_json
     real_swap = __import__(
-        "simbox.native.installer", fromlist=["_atomic_swap_symlink"]
-    )._atomic_swap_symlink
+        "simbox.core.dirswap", fromlist=["atomic_update_symlink"]
+    ).atomic_update_symlink
     swap_calls = 0
 
-    def swap_fail_on_rollback(link_path: Path, target: Path) -> None:
+    def swap_fail_on_rollback(link_path: Path, target: Path, **kwargs: type) -> None:
         nonlocal swap_calls
         swap_calls += 1
         if swap_calls == 2:
             raise EngineInstallError("simulated rollback symlink EIO")
-        real_swap(link_path, target)
+        real_swap(link_path, target, **kwargs)
 
     def fail_top_manifest(path: Path, data: object) -> None:
         if path == rel_paths.x86sim_manifest_file:
@@ -1748,7 +1764,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
 
     with monkeypatch.context() as mp:
         mp.setattr("simbox.native.installer.atomic_write_json", fail_top_manifest)
-        mp.setattr("simbox.native.installer._atomic_swap_symlink", swap_fail_on_rollback)
+        mp.setattr("simbox.core.dirswap.atomic_update_symlink", swap_fail_on_rollback)
         with pytest.raises(EngineInstallError, match="active link still points to"):
             install_x86sim(rel_paths, tag="v0.12.7")
     # Release C is still intact because `current` still points to it!

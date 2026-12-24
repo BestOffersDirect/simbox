@@ -542,8 +542,8 @@ class TestStageHybridDriverOverlay:
             real_rename(s, d)
 
         with (
-            patch("simbox.drivers._try_atomic_dir_exchange", return_value=False),
-            patch("simbox.drivers.os.rename", side_effect=failing_swap_and_restore),
+            patch("simbox.core.dirswap.try_atomic_dir_exchange", return_value=False),
+            patch("simbox.core.dirswap.os.rename", side_effect=failing_swap_and_restore),
             pytest.raises(DriverError, match="remains preserved at") as exc_info,
         ):
             stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
@@ -778,8 +778,8 @@ class TestStageHybridDriverOverlay:
                 raise KeyboardInterrupt("simulated ctrl-c right after backup rename")
 
         with (
-            patch("simbox.drivers._try_atomic_dir_exchange", return_value=False),
-            patch("simbox.drivers.os.rename", side_effect=interrupt_after_backup_rename),
+            patch("simbox.core.dirswap.try_atomic_dir_exchange", return_value=False),
+            patch("simbox.core.dirswap.os.rename", side_effect=interrupt_after_backup_rename),
             pytest.raises(KeyboardInterrupt),
         ):
             stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)

@@ -161,14 +161,17 @@ def atomic_update_symlink(
     error_cls: type[SimboxError] = EngineInstallError,
 ) -> None:
     """Atomically replace a symlink via temp-symlink + os.replace."""
-    link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = link_path.parent / f".simbox-link-{secrets.token_hex(6)}.tmp"
     try:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(target, tmp_link)
         os.replace(tmp_link, link_path)
         fsync_dir(link_path.parent)
-    except OSError as exc:
-        tmp_link.unlink(missing_ok=True)
+    except BaseException as exc:
+        with contextlib.suppress(OSError):
+            tmp_link.unlink(missing_ok=True)
+        if not isinstance(exc, OSError):
+            raise
         raise error_cls(
             f"Failed to atomically update symlink {link_path} -> {target}: {exc}"
         ) from exc
@@ -182,6 +185,22 @@ def remove_path_force(path: Path) -> None:
         path.unlink(missing_ok=True)
     else:
         shutil.rmtree(path, ignore_errors=True)
+
+
+def remove_tree_writable(path: Path) -> None:
+    """Remove ``path`` even if it holds read-only folders, never following a symlink."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+        return
+    # Python reports a symlink here as NotImplementedError or ValueError, not OSError.
+    unchangeable = (OSError, NotImplementedError, ValueError)
+    with contextlib.suppress(*unchangeable):
+        os.chmod(path, 0o700, follow_symlinks=False)
+    for _, folders, _, dir_fd in os.fwalk(path):
+        for name in folders:
+            with contextlib.suppress(*unchangeable):
+                os.chmod(name, 0o700, dir_fd=dir_fd, follow_symlinks=False)
+    shutil.rmtree(path)
 
 
 def try_atomic_dir_exchange(path_a: Path, path_b: Path) -> bool:
