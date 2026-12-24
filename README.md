@@ -253,14 +253,14 @@ simbox workflow run verify-pr
 | **Set up a Linux iPhone/iPad/Watch/TV simulator** | [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) |
 | **Build once on a Mac, compare on Linux, and replay** | [Linux + Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) (includes a 1-machine fixture test) |
 | **Keep all Apple tools & XCTest on a private company Mac** | [Private iOS QA from Linux](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) |
-| **Check one app revision across all 6 backends** | [Cross-backend acceptance](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) |
+| **Check one app revision across all 5 backends** | [Cross-backend acceptance](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) |
 | **See what each OS, simulator, VM, or device supports** | [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) |
 
 **Good to know up front:** Simbox's build routing sends signing, archiving, releasing, Kotlin/Native iOS linking, and Xcode asset compilation only to Apple hardware. The `simbox dev` commands that sign on Linux are separate, experimental and [at your own risk](https://github.com/anshpay/simbox/blob/main/NOTICE.md#before-signing-or-submitting).
 
-The Rust Tier 0 engine and Tier 1 `android` driver are live-verified on v0.3.0. Android verification covers emulator lifecycle and state. Live sign-off remains pending for the Tier 1 Rust drivers `mac-native` and `linux-x86sim`, Tart and physical iPhone.
+The Rust Tier 0 engine and Tier 1 `android` driver are live-verified on v0.3.0. Android verification covers emulator lifecycle and state. Live sign-off remains pending for the Tier 1 Rust drivers `mac-native` and `linux-x86sim`, and for physical iPhone.
 
-Check [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for current driver limits (for example, `mac-native` lacks accessibility tree capture, `linux-x86sim` lacks appearance/locale/Dynamic Type controls, Tart requires a separate pinned guest session for acceptance, and the Linux USB iPhone controller cannot capture screenshots).
+Check [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for current driver limits (for example, `mac-native` lacks accessibility tree capture, `linux-x86sim` lacks appearance/locale/Dynamic Type controls, and the Linux USB iPhone controller cannot capture screenshots).
 
 ## Optional Linux simulator setup
 

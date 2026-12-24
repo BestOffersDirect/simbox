@@ -1,4 +1,4 @@
-# Verify one source revision across six backends
+# Verify one source revision across five backends
 
 Use a dedicated test target and the same clean Git revision for every build.
 Review [Apple licensing risks](../../NOTICE.md#apple-licensing-risks) and use
@@ -58,11 +58,10 @@ simbox acceptance --revision "$REV" --backend "$BACKEND" --device "$DEVICE" \
 | mac-native | Dedicated Mac simulator, same simulator build when compatible |
 | android | Dedicated AVD, APK package org.example.simboxprobe |
 | linux-kvm-vm | Running registered VM and `--guest-simulator` with its booted simulator UUID |
-| mac-tart-vm | Running Tart VM on bare-metal Apple Silicon, `--tart-user` and `--guest-simulator` |
 | physical-ios | Omit `--device`. Use a fresh development IPA. Add `--manual` only for the Documents challenge. |
 
 For guest sessions independently pin the VM key in `$SIMBOX_HOME/known_hosts`
-for the registered loopback port or the IP reported by Tart. Never reuse host
+for the registered loopback port. Never reuse host
 keys across guests. The VM must already have a working Xcode simulator.
 The harness does not start guests, recover or reset them. Inspect the target
 after any failure before considering another attempt.
@@ -79,6 +78,6 @@ simbox acceptance --revision "$REV" --receipt "$FIRST" --receipt "$SECOND" --jso
 ```
 
 Omit all receipts to see the empty matrix. The offline command returns nonzero
-until all six have live app evidence. Missing, mocked and failed rows cannot
+until all five have live app evidence. Missing, mocked and failed rows cannot
 pass. The separate signing column records policy limits. Even a complete app
 matrix leaves lifecycle, cloud CI and release approval as separate gates.
