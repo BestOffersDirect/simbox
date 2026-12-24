@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -16,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -123,7 +125,7 @@ class TestCoreFs:
         with pytest.raises(ValueError, match=r"NaN|JSON"):
             atomic_write_json(js, {"bad": float("nan")})
 
-    def test_bounded_read_rejects_symlink_by_default(self, tmp_path: Path) -> None:
+    def test_bounded_read_rejects_pipes_and_symlinks_by_default(self, tmp_path: Path) -> None:
         target = tmp_path / "real.txt"
         target.write_text("secret", encoding="utf-8")
         link = tmp_path / "link.txt"
@@ -132,6 +134,16 @@ class TestCoreFs:
         with pytest.raises(OSError, match=r"(?i)too many levels|symlink|loop"):
             read_bounded_regular_bytes(link, 1024)
         assert read_bounded_regular_bytes(link, 1024, follow_symlinks=True) == b"secret"
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        with pytest.raises(OSError, match="Not a regular file"):
+            read_bounded_regular_bytes(pipe, 1024)
+        with (
+            patch("os.fstat", side_effect=OSError(errno.EINVAL, "disk fault")),
+            pytest.raises(OSError, match="disk fault") as fault,
+        ):
+            read_bounded_regular_bytes(target, 1024)
+        assert fault.value.errno == errno.EIO
 
     def test_ensure_disk_space_guard(self, tmp_path: Path) -> None:
         ensure_free_disk_space(tmp_path, 1)
