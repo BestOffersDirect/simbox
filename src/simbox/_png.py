@@ -5,6 +5,7 @@ import stat
 import struct
 import zlib
 from dataclasses import dataclass
+from itertools import accumulate, chain
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,105 @@ def png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[i
         if pw > 0 and ph > 0:
             specs.append((pw, ph))
     return specs
+
+
+_FILTER_BLOCK_BYTES = 64 * 1024
+
+
+def png_up_masks(stride: int) -> tuple[int, int]:
+    """Split off the high bits to add bytes in parallel without carries between them."""
+    stride = min(stride, _FILTER_BLOCK_BYTES)
+    return int.from_bytes(b"\x7f" * stride, "little"), int.from_bytes(b"\x80" * stride, "little")
+
+
+def _add_up(raw: bytes, prev: bytes, masks: tuple[int, int]) -> bytes:
+    low7, high1 = masks
+    a = int.from_bytes(raw, "little")
+    b = int.from_bytes(prev, "little")
+    return (((a & low7) + (b & low7)) ^ ((a ^ b) & high1)).to_bytes(len(raw), "little")
+
+
+def unfilter_scanline(
+    filter_type: int,
+    raw: bytes,
+    prev: bytes,
+    bpp: int,
+    zero_row: bytes,
+    *,
+    zero_tail: bytes | memoryview,
+    prev_uniform_px: bytes | None = None,
+    swar_masks: tuple[int, int] | None = None,
+) -> bytes:
+    """Reconstruct a single PNG scanline for filter types 0 (None) through 4 (Paeth)."""
+    if filter_type == 0:
+        return raw
+    length = len(raw)
+    if filter_type in (2, 4) and raw == zero_row:
+        return prev
+    # Below an all-zero row, Paeth predicts the left byte just like Sub.
+    if filter_type == 1 or (filter_type == 4 and prev == zero_row):
+        if length <= bpp:
+            return raw
+        if raw.endswith(zero_tail):
+            return raw[:bpp] * (length // bpp)
+        out = bytearray(raw)
+        # End each block on a pixel boundary and carry each channel's last sample forward.
+        block = _FILTER_BLOCK_BYTES // bpp * bpp
+        for channel in range(bpp):
+            for start in range(channel, length, block):
+                if start >= block:
+                    out[start] = (out[start] + out[start - bpp]) & 0xFF
+                samples = slice(start, start + block, bpp)
+                out[samples] = bytes([v & 0xFF for v in accumulate(out[samples])])
+        return bytes(out)
+    if filter_type == 2:
+        if prev == zero_row:
+            return raw
+        masks = swar_masks or png_up_masks(length)
+        block = _FILTER_BLOCK_BYTES
+        if length <= block:
+            return _add_up(raw, prev, masks)
+        return b"".join(
+            _add_up(raw[i : i + block], prev[i : i + block], masks) for i in range(0, length, block)
+        )
+
+    if filter_type == 3 and raw == zero_row and prev == zero_row:
+        return zero_row
+    if (
+        filter_type == 3
+        and prev_uniform_px is not None
+        and raw.endswith(zero_tail)
+        and bytes((raw[i] + (prev[i] >> 1)) & 0xFF for i in range(bpp)) == prev_uniform_px
+    ):
+        return prev
+
+    # ``bpp`` zero bytes stand in for the pixel to the left of the first one.
+    out = bytearray(bpp + length)
+    if filter_type == 3:  # Average
+        for i, (value, up) in enumerate(zip(raw, prev, strict=True)):
+            out[i + bpp] = (value + ((out[i] + up) >> 1)) & 0xFF
+    elif filter_type == 4:  # Paeth
+        for i, (value, up, up_left) in enumerate(
+            zip(raw, prev, chain(bytes(bpp), prev), strict=False)
+        ):
+            left = out[i]
+            pa = up - up_left
+            pb = left - up_left
+            pc = pa + pb
+            if pa < 0:
+                pa = -pa
+            if pb < 0:
+                pb = -pb
+            if pc < 0:
+                pc = -pc
+            if pa <= pb and pa <= pc:
+                value += left
+            else:
+                value += up if pb <= pc else up_left
+            out[i + bpp] = value & 0xFF
+    else:
+        raise ValueError(f"Unsupported PNG filter type {filter_type}")
+    return bytes(memoryview(out)[bpp:])
 
 
 def read_regular_png_bytes_with_identity(
