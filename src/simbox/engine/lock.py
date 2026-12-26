@@ -23,6 +23,22 @@ LEGACY_SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
 SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
 
 
+def prepare_engine_dir(paths: SimboxPaths) -> None:
+    """Create the simbox directories, refusing a symlinked engine directory."""
+    if os.path.islink(paths.engine_dir):
+        raise EngineInstallError(
+            f"Refusing symlinked engine directory: {paths.engine_dir}",
+            hint="Use a regular directory for SIMBOX_HOME/engine.",
+        )
+    try:
+        paths.ensure_dirs()
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to prepare simbox directories under {paths.home}: {exc}",
+            hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
+        ) from exc
+
+
 @contextlib.contextmanager
 def acquire_dir_lock(
     lock_dir: Path,

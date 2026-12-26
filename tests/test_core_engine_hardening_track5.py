@@ -19,7 +19,7 @@ from simbox import doctor, drivers, profiles
 from simbox import paths as paths_mod
 from simbox.core import archive, fs, host, net, subproc, validate
 from simbox.engine import patches, prebuilt, source_build
-from simbox.engine.lock import engine_install_lock
+from simbox.engine.lock import engine_install_locks
 from simbox.engine.models import ReleaseAsset, ReleaseInfo
 from simbox.errors import DriverError, EngineInstallError, ProfileError, SubprocessError
 from simbox.paths import SimboxPaths
@@ -244,9 +244,9 @@ def test_engine_install_lock_blocks_concurrent_and_rejects_symlink(tmp_path: Pat
     paths = SimboxPaths(home=tmp_path / "simbox")
     paths.engine_dir.mkdir(parents=True)
     with (
-        engine_install_lock(paths),
+        engine_install_locks(paths),
         pytest.raises(EngineInstallError, match="already in progress"),
-        engine_install_lock(paths),
+        engine_install_locks(paths),
     ):
         pass
 
@@ -257,7 +257,7 @@ def test_engine_install_lock_blocks_concurrent_and_rejects_symlink(tmp_path: Pat
     os.symlink(real_dir, sym_paths.engine_dir)
     with (
         pytest.raises(EngineInstallError, match="Refusing symlinked engine directory"),
-        engine_install_lock(sym_paths),
+        engine_install_locks(sym_paths),
     ):
         pass
 
@@ -337,10 +337,12 @@ def test_legacy_source_lock_excludes_new_installers(tmp_path: Path) -> None:
     paths.ensure_dirs()
     with (paths.engine_dir / ".source-install.lock").open("wb") as legacy:
         fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for acquire in (engine_install_lock, source_build._source_install_locks):
-            with pytest.raises(EngineInstallError, match="already in progress"), acquire(paths):
-                pytest.fail("concurrent install entered the protected section")
-    with engine_install_lock(paths):
+        with (
+            pytest.raises(EngineInstallError, match="already in progress"),
+            engine_install_locks(paths),
+        ):
+            pytest.fail("concurrent install entered the protected section")
+    with engine_install_locks(paths):
         pass
 
 
@@ -357,9 +359,12 @@ def test_source_command_can_inherit_deleted_directory(
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "legacy", "wrong", "deep", "oversized", "symlink", "matching"]
+    "case",
+    ["missing", "legacy", "wrong", "deep", "oversized", "symlink", "denied_lookup", "matching"],
 )
-def test_prebuilt_cache_requires_matching_manifest(tmp_path: Path, case: str) -> None:
+def test_prebuilt_cache_requires_matching_manifest(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox")
     release_dir = paths.engine_releases_dir / "1.0.0"
     bin_dir = release_dir / "bin"
@@ -384,7 +389,22 @@ def test_prebuilt_cache_requires_matching_manifest(tmp_path: Path, case: str) ->
 
     manifest = release_dir / "engine-manifest.json"
     valid = json.dumps({"archive_name": release.archive_asset.name})
-    if case == "symlink":
+    if case == "denied_lookup":
+        manifest.write_text(valid)
+        target = ctl.rename(tmp_path / "executable")
+        ctl.symlink_to(target)
+        lstat = os.lstat
+        denied = False
+
+        def deny_once(path: str | Path, **kwargs: int) -> os.stat_result:
+            nonlocal denied
+            if path == ctl and not denied:
+                denied = True
+                raise PermissionError
+            return lstat(path, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", deny_once)
+    elif case == "symlink":
         target = tmp_path / "manifest"
         target.write_text(valid)
         manifest.symlink_to(target)
@@ -401,7 +421,7 @@ def test_prebuilt_cache_requires_matching_manifest(tmp_path: Path, case: str) ->
     with (
         patch("simbox.engine.prebuilt.platform.system", return_value="Linux"),
         patch("simbox.engine.prebuilt._normalize_host_arch", return_value="x86_64"),
-        patch("simbox.engine.prebuilt._ensure_free_disk_space", return_value=None),
+        patch("simbox.engine.prebuilt.ensure_free_disk_space", return_value=None),
         patch("simbox.engine.prebuilt._fetch_releases", return_value=[]),
         patch("simbox.engine.prebuilt.select_prebuilt_release", return_value=release),
         patch("simbox.engine.prebuilt._download_to_file", side_effect=AssertionError),
@@ -444,7 +464,7 @@ def test_prebuilt_extract_failure_cleans_staging_without_unbound_local(tmp_path:
     with (
         patch("simbox.engine.prebuilt.platform.system", return_value="Linux"),
         patch("simbox.engine.prebuilt._normalize_host_arch", return_value="x86_64"),
-        patch("simbox.engine.prebuilt._ensure_free_disk_space", return_value=None),
+        patch("simbox.engine.prebuilt.ensure_free_disk_space", return_value=None),
         patch("simbox.engine.prebuilt._fetch_releases", return_value=[]),
         patch("simbox.engine.prebuilt.select_prebuilt_release", return_value=release),
         patch("simbox.engine.prebuilt._download_to_file", side_effect=fake_download),
