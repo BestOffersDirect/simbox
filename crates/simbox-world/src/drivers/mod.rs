@@ -1777,6 +1777,9 @@ mod container {
             warnings: Vec<String>,
         ) -> DriverResult<CaptureOutcome> {
             let staged = stage_container(source, stage, &mut self, store.copy_mode())?;
+            if self.backend == BackendKind::LinuxX86Sim {
+                x86sim::validate_exclusions(&self, None)?;
+            }
             let (snapshot, mut copy_stats) =
                 store.snap_with_metadata_and_stats(stage, epoch_ms, self.metadata()?)?;
             copy_stats.reflink_files += staged.copy_stats.reflink_files;
@@ -2114,13 +2117,21 @@ mod container {
         if bytes.len() as u64 > MAX_SIMSTATE_JSON_BYTES {
             return Err(violation("oversized driver manifest"));
         }
-        let manifest: DriverCaptureManifest =
-            serde_json::from_slice(&bytes).map_err(|_| violation("invalid driver manifest"))?;
+        let (mut manifest, recover_defaults) = match serde_json::from_slice(&bytes) {
+            Ok(manifest) => (manifest, false),
+            Err(_) if backend == BackendKind::LinuxX86Sim => {
+                (x86sim::legacy_manifest(&bytes)?, true)
+            }
+            Err(_) => return Err(violation("invalid driver manifest")),
+        };
         if manifest.backend != backend
             || manifest.bundle_id != bundle_id
             || manifest.metadata()? != image.manifest.metadata
         {
             return Err(violation("driver metadata mismatch"));
+        }
+        if backend == BackendKind::LinuxX86Sim {
+            x86sim::validate_exclusions(&manifest, Some(&bytes))?;
         }
         let (mut stage, name) = stage_at(dest)?;
         let mut stats = ContainerStats::default();
@@ -2150,6 +2161,9 @@ mod container {
         }
         if escaped != manifest.escaped_paths.len() {
             return Err(violation("unexpected escaped path entries"));
+        }
+        if recover_defaults {
+            x86sim::recover_defaults(&stage.dir, &mut manifest, &bytes)?;
         }
         cow::sync_tree(&stage.dir)?;
         stage.publish(name)?;

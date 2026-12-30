@@ -30,8 +30,8 @@ use simbox_world::{
     drivers::{
         BootRequest, CaptureRequest, CommandOutput, CommandSpec, ConsistencyBoundary,
         DeviceIdentity, DeviceSelector, DriverCaptureManifest, DriverErrorCode, DriverReadiness,
-        DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, SlotBinding,
-        TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
+        DriverRegistry, LeaseCoordinator, LifecycleTransition, MAX_SIMSTATE_JSON_BYTES,
+        RestoreRequest, SlotBinding, TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
         x86sim::{
             ContainerIo, PinnedProcess, ProcessSignal, ProcessSignaler, X86SimConfig, X86SimDriver,
         },
@@ -1113,6 +1113,12 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
 <dict>
   <key>enabled</key>
   <true/>
+  <key>items</key>
+  <array><dict>
+    <key>a&#13;b</key><string>x&#xD;&#10;y</string>
+    <key>a&#10;b</key><string>second</string>
+    <key>a&#10;b<!-- suffix --> </key><string>third<?pi?> </string>
+  </dict></array>
   <key>retries</key>
   <integer>7</integer>
   <key>title</key>
@@ -1282,6 +1288,13 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
     assert!(restored_plist.contains("<string>Hello &amp; Welcome &lt;v1&gt;</string>"));
     assert!(restored_plist.contains("<integer>7</integer>"));
     assert!(restored_plist.contains("<true/>"));
+    assert!(restored_plist.contains(
+        "<key>items</key>\n<array>\n<dict>\n\
+         <key>a\nb</key>\n<string>second</string>\n\
+         <key>a\nb </key>\n<string>third </string>\n\
+         <key>a&#13;b</key>\n<string>x&#13;\ny</string>\n\
+         </dict>\n</array>"
+    ));
 
     drop(controller);
 }
@@ -2428,7 +2441,7 @@ impl Fixture {
         let snap = self.driver.capture(&self.store, &self.request).unwrap();
         RestoreRequest {
             selector: self.request.selector.clone(),
-            bundle_id: BUNDLE_ID.into(),
+            bundle_id: self.request.bundle_id.clone(),
             snapshot_digest: snap.snapshot_digest,
             strict_permissions: false,
             quiesce_timeout: self.request.quiesce_timeout,
@@ -2826,7 +2839,95 @@ fn inventory_failure_truncates_multibyte_stderr_safely() {
 }
 
 #[test]
-fn plist_typed_values_round_trip_and_deep_arrays_are_rejected() {
+fn keychain_filter_cannot_silently_drop_the_only_preferences_copy() {
+    let mut f = Fixture::new("stopped");
+    let bundle = "com.keychain.demo";
+    f.request.bundle_id = bundle.into();
+    let app = f.env.device_dir("phone").join("app-state").join(bundle);
+    let prefs = app.join("Library/Preferences");
+    fs::create_dir_all(&prefs).unwrap();
+    fs::create_dir_all(app.join("Documents")).unwrap();
+    let doc = app.join("Documents/file");
+    fs::write(&doc, "saved").unwrap();
+    let path = prefs.join("Com.KeyChain.Demo.PLIST");
+    for raw in [
+        "<plist><dict><key>d</key><data/></dict></plist>",
+        "<plist><dict><key>x</key><dict><key>$serde_json::private::Number</key><string>7</string></dict></dict></plist>",
+        "<plist><dict><key>x</key><string>&#13;</string></dict></plist>",
+        "bplist00binary",
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert_eq!(
+            f.driver.capture(&f.store, &f.request).unwrap_err().code,
+            DriverErrorCode::ContainerViolation
+        );
+    }
+    let snapshots = f.env.store_dir.join("snapshots");
+    assert_eq!(fs::read_dir(snapshots).unwrap().count(), 0);
+
+    let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, bundle);
+    let stage = f.env.simbox_home.join("old");
+    simbox_world::drivers::stage_container(&app, &stage, &mut manifest, CopyMode::ForceCopy)
+        .unwrap();
+    let old = f
+        .store
+        .snap_with_metadata(&stage, 1, manifest.metadata().unwrap())
+        .unwrap();
+
+    fs::write(&path, "<plist><dict/></plist>").unwrap();
+    let good = f.restore_request();
+    let request = RestoreRequest {
+        snapshot_digest: old.digest.parse().unwrap(),
+        ..good.clone()
+    };
+    fs::write(&path, "live").unwrap();
+    fs::write(&doc, "live").unwrap();
+    assert_eq!(
+        f.driver.restore(&f.store, &request).unwrap_err().code,
+        DriverErrorCode::ContainerViolation
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "live");
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "live");
+    // With arbitrary_precision this legacy dictionary decodes successfully as 7.
+    manifest.defaults = Some(BTreeMap::from([(
+        "x".into(),
+        json!({"$serde_json::private::Number": "7"}),
+    )]));
+    fs::write(
+        stage.join("driver_manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let tagged = f
+        .store
+        .snap_with_metadata(&stage, 2, manifest.metadata().unwrap())
+        .unwrap();
+    let request = RestoreRequest {
+        snapshot_digest: tagged.digest.parse().unwrap(),
+        ..request
+    };
+    let canonical = prefs.join(format!("{bundle}.plist"));
+    match f.driver.restore(&f.store, &request) {
+        Ok(_) => assert!(
+            fs::read_to_string(&canonical)
+                .unwrap()
+                .contains("<key>$serde_json::private::Number</key>")
+        ),
+        Err(err) => {
+            assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "live");
+            assert_eq!(fs::read_to_string(&doc).unwrap(), "live");
+        }
+    }
+
+    let restored = f.driver.restore(&f.store, &good).unwrap();
+    assert!(restored.defaults_written);
+    assert!(fs::read_to_string(canonical).unwrap().contains("<dict/>"));
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "saved");
+}
+
+#[test]
+fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     let f = Fixture::new("stopped");
     let prefs = f
         .env
@@ -2835,40 +2936,184 @@ fn plist_typed_values_round_trip_and_deep_arrays_are_rejected() {
         .join(BUNDLE_ID)
         .join("Library/Preferences");
     fs::create_dir_all(&prefs).unwrap();
-    let path = prefs.join(format!("{BUNDLE_ID}.plist"));
-    let xml = "<plist><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data></array></dict></plist>";
-    fs::write(&path, xml).unwrap();
-    let snap = f.driver.capture(&f.store, &f.request).unwrap();
-    fs::remove_file(&path).unwrap();
-    let restored = f
-        .driver
-        .restore(
-            &f.store,
-            &RestoreRequest {
-                selector: f.request.selector.clone(),
-                bundle_id: BUNDLE_ID.into(),
-                snapshot_digest: snap.snapshot_digest,
-                strict_permissions: false,
-                quiesce_timeout: f.request.quiesce_timeout,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap();
-    assert!(!restored.defaults_written);
-    assert_eq!(fs::read_to_string(&path).unwrap(), xml);
-    fs::write(
-        path,
-        format!(
-            "<plist><dict><key>a</key>{}<true/>{}</dict></plist>",
-            "<array>".repeat(64),
-            "</array>".repeat(64)
+    let raw_name = "Com.Example.Demo.PLIST";
+    let path = prefs.join(raw_name);
+    let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes'?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data>
+<string>&#x41;]]&gt;&amp;&lt;![CDATA[&lt;]]&gt;<!-- valid --></string></array></dict></plist>"#;
+    let reserved = "<plist><dict><key>items</key><array><dict><key>$serde_json::private::Number</key><string>7</string></dict></array></dict></plist>";
+    for raw in [
+        "bplist00\0binary",
+        reserved,
+        &reserved.replace(">7<", ">abc<"),
+        xml,
+    ] {
+        fs::write(&path, raw).unwrap();
+        let request = f.restore_request();
+        fs::remove_file(&path).unwrap();
+        let restored = f.driver.restore(&f.store, &request).unwrap();
+        assert!(!restored.defaults_written);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    let capture = f.driver.capture(&f.store, &f.request).unwrap();
+    let snapshot = capture.snapshot.unwrap();
+    let fork = f.store.fork_world(&snapshot.digest, "legacy").unwrap();
+    let staged = fork.path().join("state/preferences").join(raw_name);
+    let mut request = f.restore_request();
+    let mut reject_restore = |bad: &str| {
+        fs::write(&staged, bad).unwrap();
+        let legacy = f
+            .store
+            .snap_fork_with_metadata(&fork, 2, snapshot.manifest.metadata.clone())
+            .unwrap();
+        request.snapshot_digest = legacy.digest.parse().unwrap();
+        assert_eq!(
+            f.driver.restore(&f.store, &request).unwrap_err().code,
+            DriverErrorCode::ContainerViolation
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    };
+    for bad in [
+        format!("\u{feff}{xml}"),
+        xml.replace("PropertyList", "Property>List"),
+        xml.replace("&#x41;", "<![CDATA[A]]>"),
+        xml.replace("<!-- valid -->", "<!-- valid -->more"),
+        xml.replace("values", "&#0;"),
+        xml.replace("&#x41;", "&#X41;"),
+        xml.replace("]]&gt;", "]]>"),
+        xml.replace("valid", "\0"),
+        xml.replace("valid", "bad--comment"),
+        xml.replace("<data>", "<data broken>"),
+        xml.replace("<date>", "<!DOCTYPE plist><date>"),
+        xml.replace("<dict>", "<?xml version='1.0'?><dict>"),
+    ] {
+        reject_restore(&bad);
+    }
+
+    let manifest = fork.path().join("driver_manifest.json");
+    let original = fs::read_to_string(&manifest).unwrap();
+    let forbidden = original.replace(r#""defaults":null"#, r#""defaults":{"key":"\u0000"}"#);
+    fs::write(&manifest, forbidden).unwrap();
+    reject_restore("<plist><dict/></plist>");
+
+    let lines = r#""defaults":{"items":[{"a\rb":"c\r\nd\re"}]}"#;
+    fs::write(&manifest, original.replace(r#""defaults":null"#, lines)).unwrap();
+    reject_restore("<plist><dict><key>unrelated</key><string>x\ry</string></dict></plist>");
+    let lf = "<key>k<!--c-->\n</key><string>v<?pi?>\n</string>";
+    for (defaults, body, expected) in [
+        (
+            lines,
+            "<key>a\rb</key><string>c\r\nd&#13;e</string>",
+            "<key>a\nb</key>\n<string>c\nd&#13;e</string>",
         ),
-    )
-    .unwrap();
+        (
+            r#""defaults":{"items":[{"k":"v"}]}"#,
+            lf,
+            "<key>k\n</key>\n<string>v\n</string>",
+        ),
+        (
+            r#""defaults":{"items":[{"k":"edited"}]}"#,
+            lf,
+            "<key>k</key>\n<string>edited</string>",
+        ),
+    ] {
+        fs::write(&manifest, original.replace(r#""defaults":null"#, defaults)).unwrap();
+        let xml = format!(
+            "<plist><dict><key>items</key><array><dict>{body}</dict></array></dict></plist>"
+        );
+        fs::write(&staged, xml).unwrap();
+        let legacy = f
+            .store
+            .snap_fork_with_metadata(&fork, 3, snapshot.manifest.metadata.clone())
+            .unwrap();
+        request.snapshot_digest = legacy.digest.parse().unwrap();
+        let restored = f.driver.restore(&f.store, &request).unwrap();
+        assert!(restored.defaults_written);
+        let canonical = prefs.join(format!("{BUNDLE_ID}.plist"));
+        assert!(fs::read_to_string(&canonical).unwrap().contains(expected));
+        fs::remove_file(canonical).unwrap();
+    }
+
+    // Old snapshots also recorded this dictionary in defaults. Under the CLI's
+    // arbitrary_precision feature it decodes as a number.
+    for (value, suffix) in [
+        ("7", ""),
+        ("abc", ""),
+        ("7", "<!-- c --> "),
+        ("abc", "<?pi?> "),
+        ("a\rb", ""),
+    ] {
+        let raw = reserved.replace("</key><string>7", &format!("{suffix}</key><string>{value}"));
+        fs::write(&staged, &raw).unwrap();
+        let value = serde_json::to_string(value).unwrap();
+        let defaults =
+            format!(r#""defaults":{{"items":[{{"$serde_json::private::Number":{value}}}]}}"#);
+        let json = original.replace(r#""defaults":null"#, &defaults);
+        assert_ne!(json, original);
+        fs::write(&manifest, json).unwrap();
+        let legacy = f
+            .store
+            .snap_fork_with_metadata(&fork, 3, snapshot.manifest.metadata.clone())
+            .unwrap();
+        request.snapshot_digest = legacy.digest.parse().unwrap();
+        fs::write(&path, "live").unwrap();
+        let restored = f.driver.restore(&f.store, &request).unwrap();
+        assert!(!restored.defaults_written);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+    fs::remove_file(&path).unwrap();
+    let path = prefs.join(format!("{BUNDLE_ID}.plist"));
+    let capture = |text: &str| {
+        let xml =
+            format!("<plist><dict><key>k\r\ny</key><string>x\ry{text}</string></dict></plist>");
+        fs::write(&path, xml).unwrap();
+        f.restore_request()
+    };
+    let mut text = "'".repeat(700_000);
+    let request = capture(&text);
+    let restored = f.driver.restore(&f.store, &request).unwrap();
+    assert!(restored.defaults_written);
+    f.driver.capture(&f.store, &f.request).unwrap();
+    let restored = fs::read_to_string(&path).unwrap();
+    assert!(restored.contains("<key>k\ny</key>\n<string>x\ny"));
+    assert!(restored.contains(&text));
+
+    // Entity text leaves room in the JSON manifest for its own metadata.
+    let remaining = MAX_SIMSTATE_JSON_BYTES as usize - restored.len();
+    text.push_str(&"&amp;".repeat(remaining / 5));
+    text.push_str(&"x".repeat(remaining % 5));
+    let exact = capture(&text);
+    f.driver.restore(&f.store, &exact).unwrap();
+    assert_eq!(path.metadata().unwrap().len(), MAX_SIMSTATE_JSON_BYTES);
+    f.driver.capture(&f.store, &f.request).unwrap();
+
+    text.push('x');
+    let oversized = capture(&text);
+    fs::write(&path, "live").unwrap();
     assert_eq!(
-        f.driver.capture(&f.store, &f.request).unwrap_err().code,
+        f.driver.restore(&f.store, &oversized).unwrap_err().code,
         DriverErrorCode::ContainerViolation
     );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "live");
+
+    for value in [
+        format!("{}<true/>{}", "<array>".repeat(64), "</array>".repeat(64)),
+        "<string>&#0;</string>".into(),
+        "<string>&#x1;</string>".into(),
+        "<string>&#+65;</string>".into(),
+        "<string>&#x+41;</string>".into(),
+        "<dict><key>\u{ffff}</key><true/></dict>".into(),
+    ] {
+        let xml = format!("<plist><dict><key>a</key>{value}</dict></plist>");
+        fs::write(&path, &xml).unwrap();
+        assert_eq!(
+            f.driver.capture(&f.store, &f.request).unwrap_err().code,
+            DriverErrorCode::ContainerViolation
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    }
 }
 
 #[test]
